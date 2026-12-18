@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"slices"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
-	"github.com/ctrlaltdek/ctrlaltdek/internal/collect"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
@@ -70,6 +70,9 @@ func (b *Broker) loadTransfers() error {
 	raws, err := b.persist.LoadPolicy(processorSlot)
 	if err != nil {
 		return err
+	}
+	if !b.sim && len(raws) != 0 {
+		return ErrReadOnly
 	}
 	latest := map[string]string{}
 	for _, r := range b.audit.List(math.MaxInt) {
@@ -205,9 +208,10 @@ func (b *Broker) TransferTo(id string, views *view.Service) TransferSink {
 	return TransferSink{b, id, views}
 }
 
-func (s ProposalSink) FixtureRequests(views *view.Service, sched *collect.Scheduler, log *audit.Log) TransferSink {
+func (s ProposalSink) FixtureRequests(views *view.Service, sched ItemLookup, log *audit.Log) TransferSink {
 	b := s.broker
-	if b == nil || b.items != sched || b.audit != log {
+	v := reflect.ValueOf(sched)
+	if b == nil || !b.sim || v.Kind() != reflect.Pointer || v.IsNil() || b.items != sched || b.audit != log {
 		return TransferSink{}
 	}
 	if f := b.org.FixtureRequest; f != nil {
@@ -234,7 +238,7 @@ func (s TransferSink) currentLocked(ws, op string) *processorGrant {
 func (s TransferSink) deny() error {
 	if s.b != nil {
 		// Never echo a caller's selector, identifier or validation error.
-		if _, err := s.b.audit.Append(audit.Record{Kind: "transfer.denied", Actor: "broker", Simulated: true}); err != nil {
+		if _, err := s.b.audit.Append(audit.Record{Kind: "transfer.denied", Actor: "broker", Simulated: s.b.sim}); err != nil {
 			s.b.mu.Lock()
 			if s.b.fault == nil {
 				s.b.fault = err

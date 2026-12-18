@@ -49,7 +49,7 @@ var errIdentity = errors.New("missing or invalid fixture authority")
 func (b *Broker) bind(cfg Config) error {
 	id := cfg.Identity
 	if !b.sim {
-		if len(cfg.Handlers) != 0 || len(b.org.Processors) != 0 ||
+		if len(cfg.Handlers) != 0 || len(b.org.Processors) != 0 || b.org.FixtureRequest != nil ||
 			id.Installation != "" || id.Principal != "" || id.ControlClient != "" || len(id.Workspaces) != 0 || id.Processor != (FixtureProcessor{}) {
 			return ErrReadOnly
 		}

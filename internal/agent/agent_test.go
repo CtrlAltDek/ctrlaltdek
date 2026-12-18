@@ -109,7 +109,7 @@ func TestUnregisteredProcessorReceivesNothing(t *testing.T) {
 	delete(org.Processors, "agent:fake")
 	b, err := broker.New(broker.Config{
 		Connections: fixture.Connections(), Org: org, Simulated: true,
-		Identity: broker.FixtureIdentity{Installation: a.Store.InstallID(), Principal: "operator", ControlClient: "fixture-browser", Workspaces: app.Workspaces,
+		Identity: broker.FixtureIdentity{Installation: string(a.Profile.Profile), Principal: "operator", ControlClient: "fixture-browser", Workspaces: app.FixtureWorkspaces,
 			Processor: broker.FixtureProcessor{ID: "fake-v1", Provider: "fixture", Host: "in-process", Client: "fake-runner",
 				Principal: "fixture-agent", Account: "fixture-account", Workspace: "fixture-workspace", Evidence: "simulated",
 				TrustProfile: "local-fixture", HandlingPolicy: "no-egress-v1"}},

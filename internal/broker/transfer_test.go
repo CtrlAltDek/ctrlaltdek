@@ -134,6 +134,22 @@ func TestRequestProjectionIsNotItemFiltering(t *testing.T) {
 	}
 }
 
+func TestReadOnlyProfileCannotAcquireFixtureTransfer(t *testing.T) {
+	e := setup(t)
+	cfg := broker.Config{Audit: e.log, Persist: e.pol, Org: broker.OrgPolicy{Version: 1}}
+	b, err := broker.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.GrantFixtureTransfer(e.cfg.Org.FixtureRequest.Scope); !errors.Is(err, broker.ErrTransferDenied) {
+		t.Fatalf("read-only profile admitted processor: %v", err)
+	}
+	grantTransfer(t, e, scopeFor(broker.SourcesOp))
+	if _, err := broker.New(cfg); !errors.Is(err, broker.ErrReadOnly) {
+		t.Fatalf("read-only profile accepted a persisted fixture grant: %v", err)
+	}
+}
+
 func TestProcessorConsentDoesNotFollowRegistration(t *testing.T) {
 	for name, change := range map[string]func(*env){
 		"registration":   func(e *env) { e.cfg.Identity.Processor.ID = "new-registration" },

@@ -105,6 +105,7 @@ func TestReadOnlyBindingRejectsOperationalAuthority(t *testing.T) {
 		"identity":   func(c *broker.Config) { c.Identity = e.cfg.Identity },
 		"handler":    func(c *broker.Config) { c.Handlers = e.cfg.Handlers },
 		"processor":  func(c *broker.Config) { c.Org.Processors = e.cfg.Org.Processors },
+		"bootstrap":  func(c *broker.Config) { c.Org.FixtureRequest = e.cfg.Org.FixtureRequest },
 		"simulated":  func(c *broker.Config) { c.Connections[0].Simulated = true },
 		"credential": func(c *broker.Config) { c.Connections[0].CredentialRef = "synthetic" },
 		"write":      func(c *broker.Config) { c.Connections[0].WriteOps = []string{"publish"} },
