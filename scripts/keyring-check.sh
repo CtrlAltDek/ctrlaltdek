@@ -77,13 +77,14 @@ echo "ok: sentinel absent from $(find "$RUN" -type f | wc -l) files"
 say "keyring holds the root key entry (value not printed)"
 INSTALL=$(sed -n 's/.*"installId": *"\([^"]*\)".*/\1/p' "$RUN/install.json")
 [ -n "$INSTALL" ] || { echo "no installId in install.json" >&2; exit 1; }
-secret-tool search --all service ctrlaltdek 2>&1 | grep -E '^(label|attribute\.)' | grep -v secret || true
-secret-tool lookup service ctrlaltdek username "root/$INSTALL" >/dev/null && echo "ok: root key present for install $INSTALL"
+secret-tool lookup service ctrlaltdek username "root/$INSTALL" >/dev/null
+echo "ok: root key present"
 
 say "restart: view persists and decrypts"
 start
 pair >/dev/null
-curl -fsS -b /tmp/jar "$B/v1/read/snapshot?workspace=personal" | grep -q "$SENTINEL" && echo "ok: view restored after restart"
+curl -fsS -b /tmp/jar "$B/v1/read/snapshot?workspace=personal" | grep -F "$SENTINEL" >/dev/null
+echo "ok: view restored after restart"
 stop
 
 say "fail closed when the root key is missing"
@@ -93,6 +94,7 @@ if "$BIN" serve --store disk --vault os --runtime-dir "$RUN" --listen "127.0.0.1
   exit 1
 fi
 cat /tmp/serve2.log
-grep -qi "root key" /tmp/serve2.log && echo "ok: refused to start without the root key"
+grep -qi "root key" /tmp/serve2.log
+echo "ok: refused to start without the root key"
 
 say "keyring checks passed"
