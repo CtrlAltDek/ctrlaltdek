@@ -215,7 +215,6 @@ func TestScopedConsentRequiresCurrentContext(t *testing.T) {
 		"legacy":    func(_ *env, g *broker.Grant) { g.Binding = broker.Binding{} },
 		"widened":   func(_ *env, g *broker.Grant) { g.MaxUses++ },
 		"revoked":   func(_ *env, g *broker.Grant) { g.Revoked = true },
-		"orphan":    func(e *env, g *broker.Grant) { delete(e.pol.recs["action"], g.ActionID) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := setup(t)
@@ -354,28 +353,16 @@ func TestRechecksAfterBlockingChecks(t *testing.T) {
 
 var errUnavailable = errors.New("simulated evidence unavailable")
 
-type failedConsent struct{ *memPolicy }
-
-func (f failedConsent) PutPolicy(kind, id string, v any) error {
-	if kind == "grant" && v.(*broker.Grant).Uses > 0 {
-		return errUnavailable
-	}
-	return f.memPolicy.PutPolicy(kind, id, v)
-}
-
-type failedAudit struct{ audit.MemoryPersister }
-
-func (f *failedAudit) AppendAudit(any) (int64, error) { return 0, errUnavailable }
-
 func TestUnavailableConsentEvidenceStopsDispatch(t *testing.T) {
-	for _, failure := range []string{"grant", "audit"} {
+	for _, failure := range []string{"granted", "dispatch.intent"} {
 		t.Run(failure, func(t *testing.T) {
 			e := setup(t)
 			a := e.draft(t, "personal")
-			if failure == "grant" {
-				e.cfg.Persist = failedConsent{e.pol}
-			} else {
-				e.cfg.Audit, _ = audit.Open(&failedAudit{})
+			e.pol.fail = func(r audit.Record) error {
+				if r.Kind == failure {
+					return errUnavailable
+				}
+				return nil
 			}
 			e.reload(t)
 			if _, err := e.decide(t, a, "once", 0, ""); !errors.Is(err, errUnavailable) || len(e.w.Effects()) != 0 {

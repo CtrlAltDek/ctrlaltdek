@@ -127,7 +127,7 @@ type Runner struct {
 	views     *view.Service
 	proposals broker.ProposalSink
 	sched     *collect.Scheduler
-	audit     *audit.Log
+	record    func(audit.Record) (audit.Record, error)
 	calls     atomic.Int64
 	Timeout   time.Duration
 	MaxOutput int
@@ -135,7 +135,7 @@ type Runner struct {
 
 // NewRunner wires the only enabled adapter to its fixture-only proposal sink.
 func NewRunner(a Fake, views *view.Service, proposals broker.ProposalSink, s *collect.Scheduler, l *audit.Log) *Runner {
-	return &Runner{adapter: a, processor: "agent:fake", views: views, proposals: proposals, sched: s, audit: l, Timeout: 30 * time.Second, MaxOutput: 32 << 10}
+	return &Runner{adapter: a, processor: "agent:fake", views: views, proposals: proposals, sched: s, record: l.Append, Timeout: 30 * time.Second, MaxOutput: 32 << 10}
 }
 
 // Calls returns the number of agent invocations (never incremented by refreshes).
@@ -191,8 +191,10 @@ func (r *Runner) Run(ctx context.Context, ws, viewID, prompt string) (*Result, e
 		return nil, err
 	}
 	res := &Result{Agent: info.Name, Simulated: info.Simulated, Sent: len(req.Items), Withheld: withheld, At: time.Now().UTC(), Applied: []string{}, Rejected: []string{}, ActionIDs: []string{}}
-	r.audit.Append(audit.Record{Kind: "model.transfer", Actor: "operator", Operation: "model.transfer", Destination: r.processor,
-		Reasons: []string{fmt.Sprintf("%d items sent, %d withheld by classification policy", len(req.Items), withheld)}, Simulated: info.Simulated})
+	if _, err := r.record(audit.Record{Kind: "model.transfer", Actor: "operator", Operation: "model.transfer", Destination: r.processor,
+		Reasons: []string{fmt.Sprintf("%d items selected, %d withheld by classification policy", len(req.Items), withheld)}, Simulated: info.Simulated}); err != nil {
+		return nil, err
+	}
 
 	r.calls.Add(1)
 	start := time.Now()

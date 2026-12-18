@@ -21,6 +21,18 @@ var (
 
 func TestStoreIsBoundToOneProfile(t *testing.T) {
 	ctx := context.Background()
+	seedGrant := func(s *Store) {
+		t.Helper()
+		log, err := audit.Open(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Commit(audit.Record{Kind: "test.grant", GrantID: "g1"}, []audit.Change{
+			{Kind: "grant", ID: "g1", After: json.RawMessage(`{"id":"g1"}`)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dir := tempDir(t)
 	v := vault.NewFixture()
 	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
@@ -30,9 +42,7 @@ func TestStoreIsBoundToOneProfile(t *testing.T) {
 	if s.Profile() != testDiskProfile || s.InstallID() != string(testDiskProfile.Profile) {
 		t.Fatalf("profile %+v install %s", s.Profile(), s.InstallID())
 	}
-	if err := s.PutPolicy("grant", "g1", map[string]string{"id": "g1"}); err != nil {
-		t.Fatal(err)
-	}
+	seedGrant(s)
 	s.Close()
 
 	other := testDiskProfile
@@ -61,7 +71,7 @@ func TestStoreIsBoundToOneProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m1.Close()
-	m1.PutPolicy("grant", "g1", map[string]string{"id": "g1"})
+	seedGrant(m1)
 	m2, err := Open(ctx, Config{Mode: Memory, Vault: v, Profile: testMemoryProfile})
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +102,9 @@ func legacyStore(t *testing.T, v vault.Vault) (base string, id profile.ProfileID
 	if _, err := log.Append(audit.Record{Kind: "refresh", ConnectionID: "http-ext"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PutPolicy("connection-mode", "http-ext", map[string]string{"ID": "http-ext", "Mode": "disabled"}); err != nil {
+	if _, err := log.Commit(audit.Record{Kind: "admin.connection-mode", ConnectionID: "http-ext", ConnectionMode: "disabled"}, []audit.Change{
+		{Kind: "connection-mode", ID: "http-ext", After: json.RawMessage(`{"ID":"http-ext","Mode":"disabled"}`)},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, src := range []string{"forge-prs", "ext-status"} {
@@ -136,7 +148,7 @@ func TestMigrateLegacyIntoFixtureProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Profile.Profile != legacyID || rep.Profile.Mode != profile.Fixture || rep.ViewRevisions != 1 || rep.AuditRecords != 1 || rep.PolicyRecords != 1 || rep.ObservationsPurged != 2 {
+	if rep.Profile.Profile != legacyID || rep.Profile.Mode != profile.Fixture || rep.ViewRevisions != 1 || rep.AuditRecords != 2 || rep.PolicyRecords != 1 || rep.ObservationsPurged != 2 {
 		t.Fatalf("report %+v", rep)
 	}
 	if legacy, _ := profile.DetectLegacy(base); legacy {
@@ -216,7 +228,12 @@ func TestMigrateLegacyRefusesAndRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AppendAudit(audit.Record{Seq: 2, Kind: "inserted", PrevHash: "forged"}); err != nil {
+	log, err := audit.Open(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := log.List(1)[0]
+	if _, err := s.AppendAudit(audit.Record{Seq: last.Seq + 1, Kind: "inserted", PrevHash: last.Hash, Hash: "forged"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 )
@@ -72,6 +73,21 @@ func TestFakeAgentFlows(t *testing.T) {
 	}
 	if a.Agent.Calls() != 6 {
 		t.Fatalf("agent calls %d", a.Agent.Calls())
+	}
+}
+
+func TestAuditFailureStopsSubmission(t *testing.T) {
+	a := newApp(t)
+	other, err := audit.Open(a.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Append(audit.Record{Kind: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Agent.Run(t.Context(), "personal", "release-watch", "Draft a Discord release update"); err == nil ||
+		a.Agent.Calls() != 0 || len(a.Broker.Actions()) != 0 {
+		t.Fatal("stale audit chain did not stop agent submission")
 	}
 }
 

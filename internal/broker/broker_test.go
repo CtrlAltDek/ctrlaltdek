@@ -2,6 +2,7 @@ package broker_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -17,18 +18,54 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/fixture"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 )
 
 type memPolicy struct {
+	audit.MemoryPersister
 	mu   sync.Mutex
 	recs map[string]map[string]json.RawMessage
+	fail func(audit.Record) error
+}
+
+func (m *memPolicy) CommitPolicy(r audit.Record, changes []audit.Change) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fail != nil {
+		if err := m.fail(r); err != nil {
+			return err
+		}
+	}
+	for _, c := range changes {
+		var version [sha256.Size]byte
+		if raw := m.recs[c.Kind][c.ID]; raw != nil {
+			version = sha256.Sum256(raw)
+		}
+		if version != c.Before {
+			return errors.New("stale fixture write")
+		}
+	}
+	if _, err := m.AppendAudit(r); err != nil {
+		return err
+	}
+	for _, c := range changes {
+		if c.After != nil {
+			m.set(c.Kind, c.ID, c.After)
+		}
+	}
+	return nil
 }
 
 func (m *memPolicy) PutPolicy(kind, id string, v any) error {
 	b, _ := json.Marshal(v)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.set(kind, id, b)
+	return nil
+}
+
+func (m *memPolicy) set(kind, id string, b json.RawMessage) {
 	if m.recs == nil {
 		m.recs = map[string]map[string]json.RawMessage{}
 	}
@@ -36,7 +73,6 @@ func (m *memPolicy) PutPolicy(kind, id string, v any) error {
 		m.recs[kind] = map[string]json.RawMessage{}
 	}
 	m.recs[kind][id] = b
-	return nil
 }
 
 func (m *memPolicy) LoadPolicy(kind string) ([]json.RawMessage, error) {
@@ -71,22 +107,26 @@ func setup(t *testing.T) *env {
 	}
 	hk := fixture.Hooks(w)
 	hk.Timeout = 100 * time.Millisecond
-	log, _ := audit.Open(&audit.MemoryPersister{})
 	pol := &memPolicy{}
-	e := &env{w: w, v: v, hk: hk, log: log, pol: pol}
+	e := &env{w: w, v: v, hk: hk, pol: pol}
 	e.sched = collect.NewScheduler(hub, func(source.Descriptor) (bool, string) { return true, "" }, nil)
 	e.cfg = broker.Config{Connections: fixture.Connections(), Org: fixture.Org(), Handlers: []broker.Handler{fixture.ApproveHandler{W: w}, fixture.PublishHandler{W: w}},
 		Identity: broker.FixtureIdentity{Installation: "fixture-install", Principal: "operator", ControlClient: "browser", Workspaces: []string{"personal", "release-team"},
 			Processor: broker.FixtureProcessor{ID: "registration-a", Provider: "fixture", Host: "host-a", Client: "client-a",
 				Principal: "agent-a", Account: "account-a", Workspace: "workspace-a", Evidence: "simulated",
 				TrustProfile: "trust-a", HandlingPolicy: "policy-a"}},
-		Hooks: hk, Vault: v, Items: e.sched, Audit: log, Persist: pol, Hub: hub, Simulated: true}
+		Hooks: hk, Vault: v, Items: e.sched, Persist: pol, Hub: hub, Simulated: true}
 	e.reload(t)
 	return e
 }
 
 func (e *env) reload(t *testing.T) {
 	t.Helper()
+	log, err := audit.Open(e.cfg.Persist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.log, e.cfg.Audit = log, log
 	b, err := broker.New(e.cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -425,6 +465,8 @@ func TestConcurrentDecisionsExecuteOnce(t *testing.T) {
 
 func TestConcurrentSavedGrantConsumption(t *testing.T) {
 	e := setup(t)
+	s := useSQLite(t, e, store.Config{Mode: store.Memory, Vault: vault.NewFixture()})
+	defer s.Close()
 	e.decide(t, e.publish(t, "fx-releases", "same"), "exact", 3, "1h")
 	var wg sync.WaitGroup
 	for i := 0; i < 24; i++ {
@@ -435,6 +477,11 @@ func TestConcurrentSavedGrantConsumption(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	e.reload(t)
+	claims, err := s.LoadPolicy("dispatch-claim")
+	if err != nil || len(claims) != 3 {
+		t.Fatalf("claims=%d, err=%v", len(claims), err)
+	}
 	if n := len(e.w.Effects()); n != 3 {
 		t.Fatalf("exact grant with 3 uses produced %d effects", n)
 	}
