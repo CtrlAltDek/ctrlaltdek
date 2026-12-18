@@ -36,6 +36,7 @@ const usage = `CtrlAltDek — give your agents a screen of their own without giv
 
 Usage:
   ctrlaltdek serve   [flags]   Run the broker and browser client (fixture mode)
+  ctrlaltdek pairing-token <socket>  Request one fresh code from a local broker
   ctrlaltdek doctor  [flags]   Report platform capabilities (credential store, runtime dir, agents)
   ctrlaltdek routes            Print the activity route and egress manifest (JSON)
   ctrlaltdek version           Print build information
@@ -52,6 +53,12 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve(os.Args[2:])
+	case "pairing-token":
+		if len(os.Args) != 3 {
+			err = errors.New("usage: ctrlaltdek pairing-token <socket>")
+		} else {
+			err = requestPairingToken(os.Args[2], os.Stdout)
+		}
 	case "doctor":
 		err = doctor(os.Args[2:], os.Stdout)
 	case "routes":
@@ -92,8 +99,13 @@ func serve(args []string) error {
 	extra := fs.Int("fixture-sources", 0, "additional synthetic fixture sources (benchmarks)")
 	speed := fs.Duration("fixture-speed", time.Second, "fixture collector interval unit")
 	tokenFile := fs.String("pairing-token-file", "", "also write the pairing token to this file (mode 0600)")
+	pairSocket := fs.String("pairing-socket", "", "issue codes on demand via a private Unix socket instead of printing a startup link")
 	logLevel := fs.String("log-level", "warn", "log level: debug, info, warn, error")
 	fs.Parse(args)
+
+	if *pairSocket != "" && *tokenFile != "" {
+		return errors.New("--pairing-socket and --pairing-token-file are mutually exclusive")
+	}
 
 	var lvl slog.Level
 	if err := lvl.UnmarshalText([]byte(*logLevel)); err != nil {
@@ -153,13 +165,17 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	a.Start(ctx)
-	token := srv.IssuePairingToken()
-	if *tokenFile != "" {
-		if err := os.WriteFile(*tokenFile, []byte(token+"\n"), 0o600); err != nil {
+	defer ln.Close()
+	errCh := make(chan error, 2)
+	if *pairSocket != "" {
+		local, err := listenPairing(*pairSocket)
+		if err != nil {
 			return err
 		}
+		defer local.Close()
+		go func() { errCh <- servePairing(local, srv.IssuePairingToken, logger) }()
 	}
+	a.Start(ctx)
 	v := version.Get()
 	fmt.Printf("CtrlAltDek %s (%s) — %s\n", v.Version, v.Platform, a.ModeInfo(ctx).Label)
 	fmt.Printf("Storage: %s", mode)
@@ -172,10 +188,17 @@ func serve(args []string) error {
 		fmt.Printf("LIVE read-only sources: %s — egress: %s\n", strings.Join(m.LiveSources, ", "), m.Egress)
 	}
 	fmt.Printf("Listening on http://%s\n", ln.Addr())
-	fmt.Printf("Pair this browser (single use, 15 min): http://127.0.0.1:%s/#pair=%s\n", port, token)
+	if *pairSocket == "" {
+		token := srv.IssuePairingToken()
+		if *tokenFile != "" {
+			if err := os.WriteFile(*tokenFile, []byte(token+"\n"), 0o600); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("Pair this browser (single use, 15 min): http://127.0.0.1:%s/#pair=%s\n", port, token)
+	}
 
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn)}
-	errCh := make(chan error, 1)
 	go func() { errCh <- hs.Serve(ln) }()
 	select {
 	case <-ctx.Done():

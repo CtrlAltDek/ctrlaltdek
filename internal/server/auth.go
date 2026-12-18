@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/subtle"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -40,8 +41,15 @@ func newAuth() *auth {
 func (a *auth) IssuePairingToken() string {
 	tok := crypt.RandomToken(32)
 	a.mu.Lock()
-	a.pairing[tok] = a.now().Add(pairingTTL)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	now := a.now()
+	if a.failures >= maxPairFailure {
+		// Only operator issuance can recover a lockout. Never revive a locked-out code.
+		clear(a.pairing)
+		a.failures = 0
+	}
+	maps.DeleteFunc(a.pairing, func(_ string, expiry time.Time) bool { return !now.Before(expiry) })
+	a.pairing[tok] = now.Add(pairingTTL)
 	return tok
 }
 
@@ -59,7 +67,7 @@ func (a *auth) Pair(token string) (id, csrf string, ok bool) {
 		}
 	}
 	exp, found := a.pairing[match]
-	if match == "" || !found || a.now().After(exp) {
+	if match == "" || !found || !a.now().Before(exp) {
 		a.failures++
 		return "", "", false
 	}

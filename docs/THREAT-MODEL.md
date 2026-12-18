@@ -58,6 +58,12 @@ Everything below runs in fixture mode unless marked **live**. "Simulated" means 
 | Malicious repository (**live** Git source) | Fixed `git log` with hooks, fsmonitor, pager, signature programs, external diff/textconv, credential helpers and protocols disabled. System/global config ignored. Bounded output and time. | `gitlocal.TestHostileRepoConfigDoesNotExecute` (includes a positive control), `TestOversizedOutputFailsClosed` |
 | Egress | No outbound requests unless the operator registers live sources; the manifest lists every egress host. | `app.TestFixtureOnlyHasNoEgress`, `TestHTTPSourcesAreLiveReadOnlyAndListedInEgress`, `server.TestManifestMatchesRegisteredRoutes` |
 
+### Development container pairing
+
+`scripts/container.sh token` requires Docker exec access to the running development container. Its broker issues one fresh code per connection to a `0600` Unix socket in a private `0700` tmpfs directory. Socket access is operator authority: never share or forward this socket. This mode replaces the startup link, so no pairing code is written to the development container's logs or volume. HTTP issuance still requires a paired operator session, origin and CSRF checks.
+
+Codes expire at 15 minutes and are consumed once. After 20 failed exchanges, pairing stays locked until an operator issues a fresh code, invalidating all outstanding codes without closing existing sessions. See `TestLocalPairing`, `TestPairingRenewalAfterExpiry` and `TestPairingLockoutRequiresFreshCode`.
+
 ### Not yet enforced or not yet verified
 
 - **Agent execution isolation.** Only the in-process fake agent exists. The Copilot adapter is disabled pending credential-custody and isolation approval ([ADR 0003](adr/0003-agent-transport.md)). Detected agent CLIs are never executed unless `doctor --probe-agents` is used, and then only with `--version` and an empty environment.

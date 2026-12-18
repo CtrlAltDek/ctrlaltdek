@@ -57,7 +57,7 @@ go install github.com/zricethezav/gitleaks/v8@v8.30.1
 ```sh
 ./scripts/container.sh build            # build the app image
 ./scripts/container.sh up               # run ctrlaltdek-dev (fixture mode), published on $CAD_BIND:$CAD_PORT
-./scripts/container.sh token            # print a pairing link for the running container
+./scripts/container.sh token            # issue a fresh link without restarting the running app
 ./scripts/container.sh logs
 ./scripts/container.sh down
 ./scripts/container.sh keyring debian   # OS vault + encrypted disk store against GNOME Keyring (also: ubuntu)
@@ -65,6 +65,14 @@ go install github.com/zricethezav/gitleaks/v8@v8.30.1
 ```
 
 The app container runs as uid 10001 with a read-only root filesystem, all capabilities dropped and `no-new-privileges`. In the e2e run the browser container sits on an internal network that can reach only the app.
+
+### Pairing a browser
+
+`up` and each `token` command request a new code from the running development broker. The links printed together are **alternatives for the same code**. Open just one, using a host reachable from your browser, or paste only the part after `#pair=` into the pairing form. The code expires after 15 minutes or its first use. Bookmark the base URL, not the pairing link.
+
+If you see **invalid or expired pairing token**, run `./scripts/container.sh token` again. It reads the host names and port from the running container; you don't need to repeat `CAD_ALLOW_HOSTS`. Existing browser sessions and views stay intact. Restarting the container instead clears its in-memory sessions and data.
+
+When upgrading from the old startup-token file, run `up` once with the original bind, port and host settings to install the new image. The development container now uses a private Unix socket on tmpfs, not a token file or a public token-issuing endpoint.
 
 ### Ports
 

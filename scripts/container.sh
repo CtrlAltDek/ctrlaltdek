@@ -4,7 +4,7 @@
 #
 #   scripts/container.sh build            build images (app, keyring, keyring-ubuntu)
 #   scripts/container.sh up               run the fixture app, port published (see CAD_BIND)
-#   scripts/container.sh token            print a pairing URL for the running app
+#   scripts/container.sh token            issue a fresh pairing link without restarting the app
 #   scripts/container.sh logs | down      follow logs / stop and remove the app
 #   scripts/container.sh keyring [debian|ubuntu]   OS-vault + encrypted disk-store checks
 #   scripts/container.sh e2e              Playwright browser tests against an isolated app
@@ -28,6 +28,7 @@ VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
 COMMIT=$(git rev-parse HEAD 2>/dev/null || true)
 # mcr.microsoft.com/playwright:v1.66.1-noble (multi-arch index digest)
 PW_IMAGE=mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
+PAIR_SOCKET=/shared/pairing.sock
 
 d() { "${DOCKER[@]}" "$@"; }
 
@@ -51,33 +52,43 @@ build() {
 up() {
   build app
   d rm -f ctrlaltdek-dev >/dev/null 2>&1 || true
-  d volume create ctrlaltdek-dev-shared >/dev/null
   local hf
   hf=$(host_flags "$PORT") || return 1
   mapfile -t hf <<<"$hf"
   d run -d --name ctrlaltdek-dev --restart unless-stopped \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-    -v ctrlaltdek-dev-shared:/shared \
+    --tmpfs /shared:rw,noexec,nosuid,nodev,mode=0700,uid=10001 \
     -p "$BIND:$PORT:7317" \
     "ctrlaltdek-app:$TAG" serve --listen 0.0.0.0:7317 --allow-nonloopback "${hf[@]}" \
-    --pairing-token-file /shared/token >/dev/null
+    --pairing-socket "$PAIR_SOCKET" >/dev/null
   for _ in $(seq 50); do
-    if d exec ctrlaltdek-dev test -s /shared/token 2>/dev/null; then break; fi
+    if d exec ctrlaltdek-dev test -S "$PAIR_SOCKET" 2>/dev/null; then
+      echo "ctrlaltdek-dev running: published on $BIND:$PORT (fixture mode, memory store)"
+      token
+      return
+    fi
     sleep 0.2
   done
-  echo "ctrlaltdek-dev running: published on $BIND:$PORT (fixture mode, memory store)"
-  token
+  echo "ctrlaltdek-dev did not start its pairing socket; check 'scripts/container.sh logs'" >&2
+  return 1
 }
 
 token() {
-  local tok
-  tok=$(d exec ctrlaltdek-dev ctrlaltdek version >/dev/null && d exec ctrlaltdek-dev sh -c 'cat /shared/token' 2>/dev/null || true)
-  if [ -z "$tok" ]; then echo "no pairing token available (is ctrlaltdek-dev running?)" >&2; return 1; fi
-  echo "Pairing link (single use, 15 min); open exactly one of:"
-  echo "  http://127.0.0.1:$PORT/#pair=$tok"
-  local h
-  for h in ${ALLOW//,/ }; do echo "  http://$h/#pair=$tok"; done
-  echo "Pairing tokens are single use. Restart with 'up' for a fresh token, or issue one from a paired browser."
+  local args tok arg
+  # Use the running container's actual host allowlist, including its published port.
+  args=$(d inspect --format '{{range .Args}}{{println .}}{{end}}' ctrlaltdek-dev)
+  if ! tok=$(d exec ctrlaltdek-dev ctrlaltdek pairing-token "$PAIR_SOCKET"); then
+    echo "Could not issue a code. For a pre-upgrade container, run 'up' once with your original network settings." >&2
+    return 1
+  fi
+  echo "Fresh pairing code (single use, 15 min). Open ONE of these links:"
+  while IFS= read -r arg; do
+    if [ "$arg" = --allow-host ]; then
+      IFS= read -r arg
+      printf '  http://%s/#pair=%s\n' "$arg" "$tok"
+    fi
+  done <<<"$args"
+  echo "Run 'scripts/container.sh token' again for another browser or if the link expires."
 }
 
 keyring() {
