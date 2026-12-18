@@ -30,6 +30,13 @@ type Record struct {
 	TargetRevision    string    `json:"targetRevision,omitempty"`
 	PayloadDigest     string    `json:"payloadDigest,omitempty"`
 	EffectiveDigest   string    `json:"effectiveDigest,omitempty"`
+	Registration      string    `json:"registration,omitempty"`
+	ProcessorDigest   string    `json:"processorDigest,omitempty"`
+	GrantDigest       string    `json:"grantDigest,omitempty"`
+	TransferState     string    `json:"transferState,omitempty"`
+	Classification    string    `json:"classification,omitempty"`
+	DistinctItems     int       `json:"distinctItems,omitempty"`
+	DistinctFields    int       `json:"distinctFields,omitempty"`
 	GrantUse          int       `json:"grantUse,omitempty"`
 	PayloadLength     int       `json:"payloadLength,omitempty"`
 	Decision          string    `json:"decision,omitempty"`

@@ -126,10 +126,6 @@ func receipt(a *Action, err error) (*ProposalReceipt, error) {
 
 func (b *Broker) AgentProposals() ProposalSink { return ProposalSink{broker: b} }
 
-func (s ProposalSink) TransferAllowed(c source.Classification) bool {
-	return s.broker != nil && s.broker.TransferAllowed(fakeAgent, c)
-}
-
 func (s ProposalSink) ProposeApprove(ctx context.Context, workspace string, in *ApproveIntent) (*ProposalReceipt, error) {
 	if s.broker == nil {
 		return nil, errIdentity

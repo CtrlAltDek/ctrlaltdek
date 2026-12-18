@@ -105,10 +105,18 @@ type OrgPolicy struct {
 	// Processors lists model/agent processors and the most sensitive data
 	// classification each may receive.
 	Processors map[string]source.Classification `json:"processors"`
+	// FixtureRequest is a bootstrap consent for one exact in-process fixture
+	// registration. Never derive a grant from the processor ceiling alone.
+	FixtureRequest *FixtureRequestGrant `json:"-"`
 }
 
 func (p OrgPolicy) clone() OrgPolicy {
 	out := p
+	if p.FixtureRequest != nil {
+		g := *p.FixtureRequest
+		g.Scope = g.Scope.clone()
+		out.FixtureRequest = &g
+	}
 	out.DenyOperations = slices.Clone(p.DenyOperations)
 	out.RequireHooks = make(map[string][]string, len(p.RequireHooks))
 	for op, ids := range p.RequireHooks {

@@ -428,9 +428,6 @@ func TestProvenanceRules(t *testing.T) {
 	if !public.Effective.ProvenanceKnown || public.Effective.MaxClassification != "public" || len(public.AllowedChoices) != 4 {
 		t.Fatalf("public %+v %v", public.Effective, public.AllowedChoices)
 	}
-	if !e.b.TransferAllowed("agent:fake", "internal") || e.b.TransferAllowed("agent:fake", "restricted") || e.b.TransferAllowed("agent:unknown", "public") {
-		t.Fatal("transfer policy mismatch")
-	}
 }
 
 func TestAmbiguousOutcomeNotRetried(t *testing.T) {

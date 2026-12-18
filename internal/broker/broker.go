@@ -48,6 +48,7 @@ type Handler interface {
 type ItemLookup interface {
 	Item(sourceID, itemID string) (source.Item, bool)
 	Descriptor(id string) (source.Descriptor, bool)
+	Snapshot() ([]source.Descriptor, []source.State, map[string][]source.Item)
 }
 
 // Config wires a Broker.
@@ -77,6 +78,7 @@ type Broker struct {
 	org        OrgPolicy
 	actions    map[string]*Action
 	grants     map[string]*Grant
+	transfers  map[string]*processorGrant
 	hooks      *hooks.Registry
 	vault      vault.Vault
 	items      ItemLookup
@@ -119,6 +121,9 @@ func New(cfg Config) (*Broker, error) {
 		b.connIDs = append(b.connIDs, c.ID)
 	}
 	if err := b.load(); err != nil {
+		return nil, err
+	}
+	if err := b.bindFixtureRequest(cfg.Identity); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -176,6 +181,9 @@ func (b *Broker) load() error {
 	if err := b.checkClaims(); err != nil {
 		return err
 	}
+	if err := b.loadTransfers(); err != nil {
+		return err
+	}
 	for _, a := range b.actions {
 		if err := b.recoverAction(a); err != nil {
 			return err
@@ -212,17 +220,6 @@ func (b *Broker) ReadAllowed(d source.Descriptor) (bool, string) {
 		return false, "connection is write-only"
 	}
 	return true, ""
-}
-
-// TransferAllowed reports whether a processor may receive data of a classification.
-func (b *Broker) TransferAllowed(processor string, c source.Classification) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	max, ok := b.org.Processors[processor]
-	if !ok || source.ClassificationRank(max) > source.ClassificationRank(source.Restricted) {
-		return false
-	}
-	return source.ClassificationRank(c) <= source.ClassificationRank(max)
 }
 
 // --- proposals ---------------------------------------------------------------
