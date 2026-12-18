@@ -1,8 +1,9 @@
 # ADR 0009 — Headless vault and provider-neutral credential custody
 
-Status: **Proposed**, 18 December 2026. Offline implementation and synthetic
-credential experiments do not make a live deployment supported. Acceptance
-requires the gates below and independent security review.
+Status: **Proposed; experimental local-vault implementation exists but is not
+accepted for production**, 18 December 2026. Offline implementation and
+synthetic credential experiments do not make a live deployment supported.
+Acceptance requires the gates below and independent security review.
 
 ## Context
 
@@ -153,6 +154,39 @@ behaviour when unavailable. No provider SDK is required for the local backend.
 | TPM-backed sealing (`go-tpm`) | Hardware-bound unlock can support unattended startup | Hardware and provisioning are not universal; boot-state, recovery and policy complexity | Optional future provider; never required for Gaia or desktop |
 | Cloud secret-manager SDKs | Mature hosted control planes, audit, workload identity and rotation | Network, IAM, egress, dependency and account lifecycle; outages block access | Separate enterprise adapters after local lifecycle and policy review |
 
+## Prototype evidence and limits
+
+The current branch implements an explicit Linux/desktop-independent local
+storage-key backend and an operator-assisted container wrapper. These are
+experimental; this ADR remains proposed. The local envelope uses Argon2id with
+64 MiB, 3 iterations and one lane, wrapping a random VMK; random per-entry
+DEKs encrypt values, and profile/purpose/identity context is authenticated.
+Synthetic tests cover wrong passphrases, tampering, cross-profile/purpose
+substitution, restart persistence, rotation, vault-only backup/restore,
+concurrent access and pre-/post-commit failures. A three-iteration sample on
+Pi 4-class ARM64 measured about 732 ms per derivation, 761 ms per vault unlock,
+755 ms per app startup/close and 109 us per scoped retrieval. Unlock allocated
+about 67.1 MB. Linux reported 200,568 KiB peak RSS for the benchmark process,
+including the Go test harness/runtime, not an isolated product process.
+Broader workload latency and peak production RSS are not established.
+
+The broker unlocks the local vault from a no-echo terminal at startup and locks
+it on normal close. The application and trusted UI do not currently run in a
+locked state; `doctor` can report locked/missing/error status. This vault
+currently provides application storage-key custody only. Provider connectors,
+external vault adapters, unattended unlock, TPM support and secret-bearing
+agent operations are not implemented. Agents have no vault lifecycle API.
+
+The container wrapper creates a distinct named volume, uses the non-root image,
+read-only root filesystem, dropped capabilities, no host socket mounts, an
+explicit existing Docker network and loopback-only host publishing. It is
+foreground-only and has no restart policy. Docker isolation and egress behavior
+have not yet been verified by container CI. The current backup command exports
+only the encrypted vault file, not a consistent snapshot of SQLite databases,
+audit/policy state and profile metadata; full disaster recovery is therefore
+not supported. OS-specific atomic replacement, Windows behavior and
+crash/race tests remain release gates.
+
 ## Persistence, container and network boundaries
 
 The supported container must remain non-root, unprivileged, without Docker
@@ -175,23 +209,27 @@ and activity-specific policy; never add a generic URL tunnel or fallback route.
 
 ## Phased implementation and release gates
 
-1. **Architecture/contracts:** typed provider-neutral interfaces, lifecycle
-   status, key/credential class separation, threat-model updates and test
-   boundaries. No new live capability.
-2. **Offline local vault:** encrypted file envelope, profile/purpose AAD,
+1. **Architecture/contracts (prototype documented):** typed provider-neutral
+   interfaces, lifecycle status, key/credential class separation,
+   threat-model updates and test boundaries. No new credentialed live
+   capability.
+2. **Offline local vault (experimental implementation):** encrypted file
+   envelope, profile/purpose AAD,
    private atomic persistence, operator-assisted init/unlock/lock, passphrase
    rewrap, VMK rotation, backup/restore and synthetic-credential adversarial
    tests. Run KDF and memory benchmarks on the Gaia-class ARM64 host. Keep
-   external providers and unattended unlock disabled.
-3. **Broker/runtime integration:** select explicit backend, allow locked mode
-   only for safe functionality, wire `doctor` and trusted UI status, add a
-   local-only unlock flow, gate secret resolution to the broker and add profile
-   isolation, restart and concurrent-use tests. Preserve current OS and fixture
-   defaults.
-4. **Container packaging:** publish a documented persistent, loopback-only
-   deployment with operator-assisted unlock, isolated data volume, non-root
-   process, no host sockets, no implicit restart-unlock and teardown/backup
-   guidance. Verify isolation and fresh CI on each supported architecture.
+   external providers and unattended unlock disabled. Full-store backup and
+   recovery and independent review remain open.
+3. **Broker/runtime integration (partial prototype):** explicit backend
+   selection, `doctor` and trusted UI status, startup terminal unlock and
+   profile isolation are implemented. Locked-mode UI, comprehensive secret
+   leakage tests, and proving broker-only credential resolution remain open.
+   Preserve current OS and fixture defaults.
+4. **Container packaging (experimental wrapper):** a persistent, loopback-only
+   foreground command with operator-assisted unlock, isolated data volume,
+   non-root process, no host sockets and no implicit restart-unlock is
+   documented. Verify Docker isolation, egress and fresh CI on each supported
+   architecture before production approval.
 5. **Enterprise and optional unattended providers:** one modular integration
    at a time, workload identity first, reviewed egress/IAM/rotation/recovery,
    with threat-specific acceptance. TPM is optional. No provider is a

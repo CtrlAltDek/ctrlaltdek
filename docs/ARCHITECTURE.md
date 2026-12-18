@@ -190,11 +190,12 @@ No automatic retry, release of reserved uses or claim of exactly-once delivery.
 
 ## Credential and data custody
 
-The additional provider-neutral custody proposal, including headless unlock,
-container boundaries, enterprise workload identity and recovery gates, is
-recorded in [ADR 0009](adr/0009-headless-vault-and-provider-custody.md).
-Its diagram is [vault-custody.mmd](diagrams/vault-custody.mmd). The local
-headless vault is not a currently supported production capability.
+The provider-neutral custody proposal, including headless unlock, container
+boundaries, enterprise workload identity and recovery gates, is recorded in
+[ADR 0009](adr/0009-headless-vault-and-provider-custody.md). Its diagram is
+[vault-custody.mmd](diagrams/vault-custody.mmd). The explicitly selected local
+headless backend and container wrapper are experimental; neither is approved
+for production credentials or network exposure.
 
 This section covers broker custody: connector and source credentials and broker
 signing, encryption and data keys. An external MCP client's own authentication
@@ -209,12 +210,13 @@ broker custody.
 |---|---|---|
 | Windows self-hosted | Windows Credential Manager / platform-protected secret storage | Secure session with broker |
 | macOS self-hosted | macOS Keychain | Secure session with broker |
-| Ubuntu and Debian | Secret Service (libsecret-compatible provider) | Secure session with broker |
+| Ubuntu and Debian desktop | Secret Service (libsecret-compatible provider) | Secure session with broker |
+| Headless Linux | Experimental Argon2id-protected local vault; operator unlock required after restart | Local loopback only; not production-approved |
 | Corporate broker | Approved OS-backed provider or explicitly configured, reviewed enterprise vault/workload identity | SSO/passkey in future; least privilege |
 | Future hosted coordination | Customer-paired broker retains connector secrets; encrypted relay | Scoped session, encrypted sync |
 | Potential hosted execution | Separate design and operator-authorised hosted KMS/HSM/secret store; tenant isolation | Strong identity, session controls and explicit custody disclosure |
 
-MVP platform stores must be functional and unlocked. No fallback to plaintext or an automatically created file vault if a store is unavailable (including headless Linux); fail closed for authenticated operations. Document and test explicit provisioning of any future headless approved store. Secrets are opaque handles outside UI and prompts. Connectors obtain short-lived/scoped tokens where supported. Never put shared provider secrets into browser JS, IndexedDB/localStorage, view documents, environment files, telemetry or audit logs.
+Desktop OS stores must be functional and unlocked. The headless local vault is an explicit opt-in, never an automatic fallback; all backends fail closed when unavailable. No plaintext fallback is permitted. Secrets are opaque handles outside UI and prompts. Connectors obtain short-lived/scoped tokens where supported. Never put shared provider secrets into browser JS, IndexedDB/localStorage, view documents, environment files, telemetry or audit logs.
 
 Encrypt sensitive records, local queues, backups and export data using vetted authenticated encryption (e.g. AES-GCM with unique nonces, associated data binding tenant/workspace, table/record and schema version). Protect independent data keys using OS-backed wrapping keys. Keep metadata minimised; define schema/rotation, backup and loss/recovery behaviour. Verify database, indexes, journaling, temp files, crash logs and backups for plaintext exposure. TLS for remote links. Browser sessions use secure, HttpOnly and SameSite cookies where appropriate, CSRF protection, strict origin/host checks, CSP and no sensitive persistent offline caching. Localhost is also a trust boundary. Bind local by default, require authenticated pairing for remote access, and protect against DNS rebinding.
 

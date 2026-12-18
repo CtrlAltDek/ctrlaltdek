@@ -26,15 +26,71 @@ Useful flags:
 | `--mode fixture\|live` | `fixture` | Profile to run. The value must match exactly. |
 | `--listen` | `127.0.0.1:7317` | Listen address. Non-loopback addresses also need `--allow-nonloopback`. |
 | `--allow-host host:port` | none | Extra exact `Host` header value to accept (repeatable). |
-| `--store memory\|disk` | `memory` | `memory` keeps nothing after exit. `disk` keeps encrypted state under the runtime directory and requires `--vault os`. |
+| `--store memory\|disk` | `memory` | `memory` keeps nothing after exit. `disk` keeps encrypted state under the runtime directory and requires `--vault os` or the experimental `--vault local`. |
 | `--runtime-dir dir` | per-user data directory | Base directory for `--store disk`. Each profile uses its own subdirectory (see below). |
-| `--vault fixture\|memory\|os` | `fixture` (fixture, memory store), `memory` (live, memory store), `os` (disk) | Storage key custody. `fixture` is simulated and fixture-only. `memory` holds a random key in process memory and is live-only. `os` uses the OS credential store and fails closed if it is unavailable. |
+| `--vault fixture\|memory\|os\|local` | `fixture` (fixture, memory store), `memory` (live, memory store), `os` (disk), `local` (live, disk; experimental) | Storage key custody. `fixture` is simulated and fixture-only. `memory` holds a random key in process memory and is live-only. `os` uses the OS credential store and fails closed if it is unavailable. `local` is an operator-unlocked encrypted file vault, restricted to live disk storage. |
 | `--fixture-speed` | `1s` | Fixture profile only: collector interval unit. |
 | `--fixture-sources n` | `0` | Fixture profile only: extra synthetic sources for benchmarks. |
 | `--http-sources file` | none | Live profile only: registered read-only HTTP JSON/RSS/Atom sources. |
 | `--git-repo path` | none | Live profile only: local Git commit metadata (repeatable; no network). |
 
 A flag that belongs to the other profile is refused at startup (`mixed fixture and live inputs`), as is a simulated vault with disk storage. Use `./bin/ctrlaltdek routes --mode fixture|live` to print a profile's default route and egress manifest.
+
+### Experimental headless local vault
+
+The local vault removes the Linux Secret Service/D-Bus dependency for **application
+data-key custody**. It is an experimental, operator-assisted backend, not a
+production-ready credential manager: this build has no credentialed provider
+connectors, and live operations remain disabled. The vault does not make an
+agent or connector available.
+
+Initialize a dedicated runtime directory, then start the live profile. Both
+commands prompt for the passphrase without echo; it is not accepted from argv
+or the environment:
+
+```sh
+./bin/ctrlaltdek vault init --runtime-dir "$HOME/.local/share/ctrlaltdek-live"
+./bin/ctrlaltdek doctor --vault local --mode live --runtime-dir "$HOME/.local/share/ctrlaltdek-live" --json
+./bin/ctrlaltdek serve --mode live --store disk --vault local \
+  --runtime-dir "$HOME/.local/share/ctrlaltdek-live" --listen 127.0.0.1:7317
+```
+
+The encrypted vault is stored at `<runtime-dir>/live/vault.json`; runtime
+databases and profile identity remain under the same live profile directory.
+The fixture profile remains separate and in-memory. On every process restart,
+unlock again at the trusted terminal. Ctrl+C or normal shutdown locks the
+vault. `doctor` can inspect a locked vault without opening it; the broker and
+trusted UI do not currently run in a locked state.
+
+`vault change-passphrase` rewraps the vault master key,
+`vault rotate-master-key` rotates it, and both require the current passphrase.
+An encrypted vault-only export can be created with:
+
+```sh
+./bin/ctrlaltdek vault backup --runtime-dir "$HOME/.local/share/ctrlaltdek-live" \
+  --output /path/on/separate-secure-media/ctrlaltdek-vault.backup
+```
+
+`vault restore --runtime-dir ... --input ...` accepts only a backup bound to
+that same installation and live profile identity. **This is not a complete
+runtime backup**: databases, audit/policy state and profile metadata are not
+included, so full disaster recovery is not yet supported. Keep an independent
+copy of the vault export; losing both the passphrase and that copy is
+unrecoverable. Go cannot guarantee complete zeroisation of passphrases or keys
+from process memory, runtime/GC copies, swap, core dumps or privileged host
+inspection.
+
+The current Argon2id setting is 64 MiB, 3 iterations, 1 lane. On the ARM64
+development host (Raspberry Pi 4-class), a three-iteration sample measured
+about 732 ms per derivation, 761 ms per vault unlock, 755 ms per full app
+startup/close, and 109 us per scoped retrieval. Each unlock allocated about
+67.1 MB. Linux reported a 200,568 KiB peak RSS for the vault unlock benchmark
+process, including the Go test harness and runtime; this is not isolated
+product-process memory or a production limit. These small samples are
+indicative, not guarantees. Security review, broader low-power benchmarking,
+complete consistent backup, crash/race verification and fresh CI remain
+release gates. Do not use this experimental path for real provider
+credentials.
 
 ## Profiles and the runtime directory
 
@@ -141,7 +197,41 @@ CAD_BIND=0.0.0.0 CAD_ALLOW_HOSTS="myhost:7317,192.168.1.20:7317" ./scripts/conta
 ./scripts/container.sh token   # prints http://<host>:7317/#pair=…
 ```
 
-This is **plain HTTP**. Pairing tokens and session cookies cross the network unencrypted, so use it only on a network you trust, for fixture-mode evaluation. TLS termination for LAN use is planned (M2).
+This is **plain HTTP**. Pairing tokens and session cookies cross the network unencrypted. Do not expose this fixture workflow on a LAN; TLS termination for LAN use is planned (M2).
+
+### Experimental persistent live container
+
+The fixture `up` workflow above remains offline and memory-only. A separate
+operator-assisted live-container wrapper is available for synthetic/read-only
+evaluation; it does not start a container during build or setup:
+
+```sh
+DOCKER="sudo docker" ./scripts/container-live.sh build
+DOCKER="sudo docker" ./scripts/container-live.sh init
+DOCKER="sudo docker" ./scripts/container-live.sh doctor
+CAD_LIVE_NETWORK=<existing-operator-managed-network> \
+  DOCKER="sudo docker" ./scripts/container-live.sh serve
+```
+
+`init` creates the distinct named volume `cad-live-data` and prompts to create
+the encrypted live vault. `serve` is foreground and interactive: enter the
+passphrase at startup, and use Ctrl+C to shut down and lock. There is no
+restart policy or unattended unlock. The wrapper requires an existing network
+selected explicitly through `CAD_LIVE_NETWORK`; it does not create networks or
+set firewall/egress policy. The port is published only on host loopback (`127.0.0.1:7317`). An optional
+credential-free HTTP source file can be mounted read-only with
+`CAD_HTTP_SOURCES=/absolute/path/to/sources.json`; it must be readable by the
+container's uid 10001.
+
+The application container runs as uid 10001, with a read-only root filesystem,
+all capabilities dropped, `no-new-privileges`, a PID limit and only the
+explicit runtime volume (plus the optional read-only source file). It has no
+Docker socket, host keychain, D-Bus or other host socket mount. The selected
+Docker network remains an operator-managed boundary: verify its ingress,
+egress, DNS, proxy and trust-root policy before running the container. Never
+attach it to an unrestricted network to work around an egress denial. The
+wrapper has not yet passed container-isolation CI and is not approved for
+production credentials or network exposure.
 
 ## Live profile (opt-in read-only sources)
 
@@ -167,10 +257,9 @@ Earlier builds accepted `--http-sources` and `--git-repo` in the default fixture
 
 Live GitHub reads, provider writes and the Copilot adapter are **not enabled** in this build (see [ADR 0003](adr/0003-agent-transport.md) and the [roadmap](../ROADMAP.md)).
 
-Headless encrypted persistence without Secret Service is under design in
-[ADR 0009](adr/0009-headless-vault-and-provider-custody.md). No persistent
-headless/Docker live deployment is supported yet; do not mount host keychain,
-D-Bus or Docker sockets into the application container as a workaround.
+The provider-neutral custody architecture and current experimental status are
+tracked in [ADR 0009](adr/0009-headless-vault-and-provider-custody.md). Do not
+mount host keychain, D-Bus or Docker sockets into the application container.
 
 ## Benchmarks
 
