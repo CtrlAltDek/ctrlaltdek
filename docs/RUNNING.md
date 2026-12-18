@@ -167,6 +167,11 @@ Earlier builds accepted `--http-sources` and `--git-repo` in the default fixture
 
 Live GitHub reads, provider writes and the Copilot adapter are **not enabled** in this build (see [ADR 0003](adr/0003-agent-transport.md) and the [roadmap](../ROADMAP.md)).
 
+Headless encrypted persistence without Secret Service is under design in
+[ADR 0009](adr/0009-headless-vault-and-provider-custody.md). No persistent
+headless/Docker live deployment is supported yet; do not mount host keychain,
+D-Bus or Docker sockets into the application container as a workaround.
+
 ## Benchmarks
 
 ```sh

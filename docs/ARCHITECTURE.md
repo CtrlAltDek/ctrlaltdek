@@ -190,6 +190,12 @@ No automatic retry, release of reserved uses or claim of exactly-once delivery.
 
 ## Credential and data custody
 
+The additional provider-neutral custody proposal, including headless unlock,
+container boundaries, enterprise workload identity and recovery gates, is
+recorded in [ADR 0009](adr/0009-headless-vault-and-provider-custody.md).
+Its diagram is [vault-custody.mmd](diagrams/vault-custody.mmd). The local
+headless vault is not a currently supported production capability.
+
 This section covers broker custody: connector and source credentials and broker
 signing, encryption and data keys. An external MCP client's own authentication
 credentials and keys, and the OAuth tokens it presents, stay with that client;
