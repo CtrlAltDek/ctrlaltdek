@@ -1,6 +1,6 @@
 # ADR 0006 — Managed network, activity routing and enterprise egress
 
-Status: **proposed**, December 2026. Documentation only: this record changes no code and authorises no live request, proxy configuration, external registration, listener or software installation. Increment N1 of the implementation plan. [ADR 0005](0005-live-read-connectors.md) remains accepted unchanged, including its refusal to run behind a proxy. Implementation follows in N2 (direct transport) and N3 (optional enterprise proxy) only after the operator decisions in [§10](#10-pending-operator-decisions).
+Status: **proposed**, December 2026. Documentation only: this record changes no code and authorises no live request, proxy configuration, external registration, listener or software installation. Increment N1 of the implementation plan. [ADR 0005](0005-live-read-connectors.md) remains accepted unchanged, including its refusal to run behind a proxy. Implementation follows in N2 (direct transport) and N3 (optional enterprise proxy) only after the operator decisions in [§10](#10-pending-operator-decisions) and the refinement gates in [§11](#11-refinements-required-before-n2n3). Merging this record into the repository records a proposal only. It accepts none of the 15 operator decisions in §10 and closes none of the gates in §11.
 
 **Status key** (same as the Phase 1 evidence matrix): **I** implemented in code; **S** simulated (fixture world, fake agent or fixture vault); **T** targeted automated test exists; **V** rerun by hosted CI on `04560eb` (Ubuntu and Windows Go jobs and the Linux containers Playwright job passed; macOS was cancelled without a runner), limited to that check; **P** proposed by this ADR, no code; **O** outstanding, needs an operator decision or evidence. No element below is **independently verified**: there has been no independent security assessment and no test against a real proxy, secure web gateway (SWG), CASB or SASE service. Line references are to `04560eb`; function names locate evidence if lines move.
 
@@ -20,10 +20,10 @@ Inbound clients are first-class and independent of outbound. The inbound MCP / C
 
 ## Decision summary
 
-1. **Two planes, labelled separately.** Every control-plane route and every broker operation gets a stable **operation ID**, an **activity class** (`read`, `process` or `write`) and a **scope** (`local` or `external`). Gateways and policy authors read the manifest. They never infer an egress effect from a browser path.
+1. **Two planes, labelled separately.** Every control-plane route and every broker operation gets a stable **operation ID**, an **activity class** (`read`, `process` or `write`) and a **scope** (`local` or `external`). Gateways and policy authors read the manifest. They never infer an egress effect from a browser path. The manifest describes possible behaviour; it authorises nothing.
 2. **One egress client.** All broker egress goes through a single centralised transport that receives the operation ID, the registered destination and the transport policy. There are no per-connector HTTP clients, no worker egress, and no generic relay or tunnel route in the broker API. Inbound reachability options are separate (§7).
 3. **Direct transport stays the default.** The environment-proxy refusal is retained by default. Proxy variables are never trusted for selection and never bypassed.
-4. **The enterprise proxy is explicit, optional and policy-selected.** It uses HTTP CONNECT to registered destinations only, with managed CA trust and broker-side destination enforcement before every tunnel. It **never falls back** to direct or to another route.
+4. **The enterprise proxy is explicit, optional and policy-selected.** It uses HTTP CONNECT to registered destinations only, with managed CA trust and broker-side name and policy checks before every tunnel. Because the proxy resolves the destination, those checks are **not equivalent** to direct dial-time address validation. Address-level protection needs an explicit enforcement contract with the proxy ([§11](#11-refinements-required-before-n2n3), gate 1). It **never falls back** to direct or to another route.
 5. **Fail closed with typed reasons.** A denial is reported, audited and shown. It is never retried on another route, and a write is never retried automatically.
 6. **Internal destinations are denied by default.** An exception needs exact trusted configuration. Loopback, link-local/metadata and the broker's own listener can never be approved.
 7. **Residency and central policy are data in the policy contract.** Neither needs a CtrlAltDek-hosted service. The free self-hosted core contains every control here; none is a paid gate.
@@ -111,7 +111,7 @@ These paths are why a gateway rule keyed on `/v1/publish/…` or `/v1/review/…
 | Scheduler | None (background) | `app.go:Start` → `scheduler.go:Run`, `loop` (272–305) | `http.get` egress at each source's interval (minimum 60 s), with no browser request |
 | Fixture `stall` control | `POST /v1/fixture/control` | `server.go:fixtureControl` (686–692) validates only that the source exists, then `RefreshNow` | In the mixed fixture + `--http-sources` runtime, an immediate live `http.get`. F1 separates lab routes from live brokers |
 
-Today every write effect is simulated (`internal/fixture/handlers.go:ApproveHandler`, `PublishHandler`), so none of these paths reaches a real provider.
+Today every write effect is simulated (`internal/fixture/handlers.go:ApproveHandler`, `PublishHandler`), so none of these paths reaches a real provider. Listing a trigger here or in the manifest never authorises it. Each write effect is authorised separately at execution time: `broker.go:executeClaimed` rechecks current policy, the grant, the target, required hooks and the credential before every fixture execution (I S T V).
 
 ### 2.3 Broker operations (egress plane)
 
@@ -132,7 +132,7 @@ Today every write effect is simulated (`internal/fixture/handlers.go:ApproveHand
 - **Per route:** `operationId`, `activityClass`, `scope`, and `mayTrigger` (effect operation IDs with the trigger kind: decision, recheck, saved-grant, agent-proposal, schedule).
 - **Per egress entry:** `operationId`, `host:port`, `transport` (`direct` or `proxy`), `trust` (`system`, `managed` or `pinned`), `residency`, `internal`.
 
-A manifest describes configuration. It is not evidence of enforcement.
+A manifest describes configuration and possible behaviour. It is neither authorisation nor evidence of enforcement. `mayTrigger` exists for discovery and observability. Every consequential operation is still authorised separately by the broker at execution time, whatever the manifest says ([§11](#11-refinements-required-before-n2n3), gate 2).
 
 ## 3. Egress policy
 
@@ -178,7 +178,7 @@ A manifest describes configuration. It is not evidence of enforcement.
 
 - **I T V (direct).** Name resolution uses the host's configured resolver through Go's defaults. The address check runs in `net.Dialer.Control` on every connected socket address (`netguard.go:98–107`), so a DNS answer or rebind to a blocked range fails at connect time. Tests: `TestHostnameResolvingToLoopbackBlocked`, `TestLoopbackBlockedAtDialByDefault`, `TestPublicAddr`.
 - **P (direct).** The OS resolver is the only authority. There is no DNS-over-HTTPS, alternative resolver or fallback resolver. NXDOMAIN, SERVFAIL, a timeout or all answers blocked is `resolution_failed`.
-- **P (proxy).** The proxy resolves the CONNECT target, so the broker **cannot verify** the address the proxy dials. The broker checks the name against the registry before CONNECT. Defence in depth is to resolve locally first and refuse if every answer is blocked, but split-horizon DNS may give different answers on the endpoint and the proxy. Internal-address protection in proxy mode therefore depends on proxy policy. N3 must show evidence that the approved proxy denies internal and metadata ranges, or record the residual risk. Connecting by IP literal is rejected: it defeats SNI- and host-based gateway policy.
+- **P (proxy).** The proxy resolves and dials the CONNECT target. The broker's own connection reaches only the proxy, so it **cannot independently guarantee** the destination address. Before CONNECT, the broker checks the name against the registry. It may also resolve locally and refuse if every answer is blocked, but split-horizon DNS may give the endpoint and the proxy different answers. These are name-level checks. They are **not equivalent** to direct dial-time address validation, and they do not protect internal or metadata addresses. That protection needs an explicit enforcement contract with the proxy. The contract is an open gate before N3 ([§11](#11-refinements-required-before-n2n3), gate 1). Connecting by IP literal is rejected: it defeats SNI- and host-based gateway policy.
 - **O.** DNS authority in proxy mode, and whether split horizon applies.
 
 ### 3.5 Direct versus explicit proxy
@@ -192,7 +192,7 @@ A manifest describes configuration. It is not evidence of enforcement.
 | Selection | Only trusted policy (central bundle or local admin configuration) selects proxy mode. Proxy variables, OS proxy settings, PAC/WPAD discovery and agent or view input never select it. |
 | Environment reconciliation | No policy proxy and an environment proxy set: refuse (today's behaviour, `proxy_required`). Policy proxy differs from the environment proxy: refuse (`proxy_mismatch`). Policy proxy equal to the environment proxy, or no environment proxy: use the policy proxy. |
 | Protocol | HTTPS end to end through HTTP CONNECT to a registered `host:port` only. No absolute-form plain-HTTP requests through the proxy. Whether the client→proxy hop uses TLS is an operator decision; if it does, it is verified with the trust mode above. |
-| Destination enforcement | The broker validates operation, registry entry, residency and policy **before** each CONNECT. The proxy's own allowlist is additional, not a replacement. |
+| Destination enforcement | The broker validates operation, registry entry (by name), residency and policy **before** each CONNECT. Only the proxy can enforce the resolved destination address, under the contract in [§11](#11-refinements-required-before-n2n3) (gate 1). The two sets of checks complement each other and neither replaces the other. |
 | Tunnels | Connection pools keyed by operation ID, so one tunnel carries one operation and an HTTP/2 connection never multiplexes a read with a write. |
 | Authentication to the proxy | Operator choice among: none (network-identified); Basic over TLS with the credential in the OS vault by reference; Negotiate/Kerberos or mutual TLS, each needing a separate dependency and platform evidence. Credentials never come from environment variables or URLs. |
 | Failure | Proxy unreachable, `407`, `403`, refused CONNECT, TLS failure or timeout → deny with a typed reason. **No fallback** to direct, another proxy or another route. No automatic retry of a write. |
@@ -244,7 +244,7 @@ Rules:
   - permitted operation IDs
   - the CIDRs the resolved address must fall within
 
-  Loopback, link-local/metadata (`169.254.0.0/16`, `fe80::/10`) and the broker's own listener can never be approved. There are no wildcards. Approvals carry the policy epoch and are audited. An agent, view or inbound client cannot request one.
+  In direct mode the broker checks the CIDR condition at dial time. In proxy mode only the proxy can enforce it, under the §11 gate 1 contract. Loopback, link-local/metadata (`169.254.0.0/16`, `fe80::/10`) and the broker's own listener can never be approved. There are no wildcards. Approvals carry the policy epoch and are audited. An agent, view or inbound client cannot request one.
 - **O.** Whether any internal targets exist, and who owns them.
 
 ## 4. CASB, SASE and SWG observability
@@ -292,6 +292,7 @@ Rules:
 - **P (contract owned by F4).**
   - **Delivery.** A signed, versioned policy bundle is placed by existing endpoint management (MDM, group policy or configuration management) as an admin-owned, read-only file. The broker verifies it against a public key pinned through the same channel.
   - **Rejection.** The broker rejects an unsigned bundle, unknown fields or an older epoch (rollback). If a configured bundle is missing, invalid or older than its maximum age, live operations are denied; fixture mode is unaffected.
+  - **Rollback protection depends on durable storage.** Comparing epochs protects only if the highest accepted epoch is kept in durable, protected storage that restoring older local state cannot lower. That storage is not yet defined; it is an open gate ([§11](#11-refinements-required-before-n2n3), gate 3).
   - **Contents (network).**
     - transport mode, proxy endpoint and proxy-auth reference
     - trust bundle and pins
@@ -370,18 +371,19 @@ This leaves commercial hosting possible later without a rewrite, and does not st
 | Hosted coordination relay | P (not built) | Separate approval |
 | Inbound client reachability | First-class, independent of outbound; options retained (local MCP, customer-managed connectivity, supported private tunnel; directory distribution not ruled out); fixture-only spike; no ingress approved yet | M1a, separate inbound ADR |
 | Gateway, proxy or inspection evidence | O | N3 with an approved gateway |
+| Refinement gates: proxy DNS contract, manifest not authorisation, durable epoch storage | O, open | [§11](#11-refinements-required-before-n2n3) |
 
 ## 9. Consequences
 
-- **N2:** builds the destination registry, the single egress client with operation IDs, typed deny reasons, the egress log, manifest v2 and their negative tests. It keeps the proxy refusal.
-- **N3:** may add the proxy only as specified here, and only with demonstrated destination enforcement, managed CA, no fallback and observed gateway records.
+- **N2:** builds the destination registry, the single egress client with operation IDs, typed deny reasons, the egress log, manifest v2 and their negative tests. It keeps the proxy refusal. Gates 2 and 3 in §11 must be closed first.
+- **N3:** may add the proxy only as specified here, and only with demonstrated destination enforcement, managed CA, no fallback and observed gateway records. All three gates in §11 must be closed first.
 - **F3, F4, A3b and M1a:** consume this record for TLS, the policy bundle, the inference egress operation and inbound exposure respectively.
 - **Gateway rules:** keyed on browser path alone remain insufficient until manifest v2 exists. Even then, the broker's own policy is the enforcement point.
 - **Fixture control:** the fixture `stall` control's ability to refresh a live source in the mixed runtime is a classification fact recorded here for F1's lab/live separation, not a new capability.
 
 ## 10. Pending operator decisions
 
-None of these is assumed. Until each is decided, the corresponding live path stays disabled and fixture work continues.
+None of these is assumed, and merging this record accepts none of them. Until each is decided, the corresponding live path stays disabled and fixture work continues.
 
 1. **Network owner:** who approves network policy for each deployment, and who receives gateway evidence.
 2. **Destinations:** allowed hosts and ports per operation ID (for example `api.github.com:443`, a GHES host, a BYOK endpoint), and the expected account or tenant for each.
@@ -398,3 +400,13 @@ None of these is assumed. Until each is decided, the corresponding live path sta
 13. **Saved-grant auto-dispatch:** whether it is permitted for live writes, and for which operations (with F4/F6).
 14. **Inbound reachability:** which options to evaluate first: local MCP, customer-managed connectivity, a supported private tunnel that keeps credentials in broker custody (the evaluated design is not approved), or later directory distribution through customer-managed or optional hosted routing. Also client identity, and the operations and data exposed. No ingress is approved until then.
 15. **Hosted coordination:** whether to pursue it at all. This would be a separate approval and threat-model revision.
+
+## 11. Refinements required before N2/N3
+
+These came from review and are tracked as **open gates**. None needs a fundamental architectural change. Each must be resolved in a later revision of this record, or in the owning increment's ADR, before the implementation it gates begins. Merging this record keeps all three open.
+
+| Gate | What remains open | Gates | Owner |
+|---|---|---|---|
+| **1. Proxy-side DNS enforcement contract** | When the proxy owns DNS resolution, the broker cannot independently guarantee the final destination IP. Its pre-CONNECT name checks are not equivalent to direct dial-time validation ([§3.4](#34-dns-resolution-authority)). An explicit enforcement contract with the approved proxy is needed, covering: which address ranges it must refuse (at least those `netguard.PublicAddr` blocks, apart from approved internal CIDRs); how its resolution is bound to the name the broker checked; how a refusal reaches the broker; and what evidence demonstrates enforcement. Without the contract and that evidence, proxy mode claims no internal-address protection. | N3 | N3; operator decisions 5 and 6 |
+| **2. Manifest metadata is not authorisation** | `mayTrigger`, operation IDs and activity classes describe possible behaviour, for discovery and observability. They authorise nothing. Every consequential operation must still be authorised separately at execution time, as `executeClaimed` does today for fixture writes. N2 must state this in the manifest contract and show by test that changing or removing manifest metadata cannot enable, skip or replace an execution-time check. | N2 | N2, with F4 |
+| **3. Durable, protected policy epoch** | Signed bundles with increasing epochs prevent rollback only if the highest accepted epoch is stored durably and protected, so that restoring older local state, backups or the runtime directory cannot lower it. Record encryption detects slot swaps but not rollback of the same slot ([ADR 0004](0004-storage-encryption.md)), so the current store alone is not enough. Still to define: where the highest accepted epoch is kept, how it is protected, and the fail-closed behaviour when it is missing or inconsistent. | N2 and N3 network policy, via F4 | F2 and F4; operator decision 9 |
