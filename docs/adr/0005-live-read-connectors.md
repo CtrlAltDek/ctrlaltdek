@@ -2,6 +2,8 @@
 
 Status: accepted for opt-in local use, December 2026. Live GitHub reads and all provider writes remain disabled.
 
+[ADR 0008](0008-profile-boundary.md) proposes to supersede the registration instructions below: HTTP and Git sources require `--mode live`. The historical run predates profiles; its connection settings do not transfer.
+
 ## Context
 
 M1 requires collectors for local Git metadata and registered HTTP JSON/RSS/status feeds, plus a generic HTTP/API connector driven only by operator-approved endpoints and field mappings. Arbitrary URLs must never come from views or prompts.
