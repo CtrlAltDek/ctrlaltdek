@@ -32,5 +32,5 @@ WASM, native shells and PWA packaging remain deferred (M2). Nothing in M1 needs 
 
 ## Verification still required
 
-- macOS and Windows: keychain round trip, disk store, file permissions/ACLs, and the e2e suite (CI matrix defined in `.github/workflows/ci.yml`; not yet executed because the repository has no remote).
+- macOS and Windows: keychain round trip, disk store, file permissions/ACLs, and the e2e suite (CI matrix defined in `.github/workflows/ci.yml`, which runs on pull requests and pushes to `main`; no hosted run has completed yet).
 - Signed packaging and reproducible-build comparison across hosts (M2).
