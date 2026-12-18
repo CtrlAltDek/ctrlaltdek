@@ -892,7 +892,7 @@ function renderVault() {
     h("span", { class: cv === "available" ? "" : "warn" }, `Credentials: ${m.credentialVault.backend} vault ${cv}${m.credentialVault.simulated ? " (simulated)" : ""}`),
     h("span", null, `Storage: ${m.store}${sv ? ` · ${sv.backend} ${sv.state}${sv.persistent ? " · persistent" : ""}` : ""}`),
     sv?.unlockRequired ? h("span", { class: "warn" }, "Operator terminal unlock required after restart.") : null,
-    h("span", { class: m.liveOperationsPermitted ? "" : "warn" }, `Live operations: ${liveOps} — ${m.liveOperationsReason || ""}`),
+    h("span", { class: m.liveOperationsPermitted ? "" : "muted" }, `Live operations: ${liveOps} — ${m.liveOperationsReason || ""}`),
     sv?.recovery ? h("p", { class: "small muted" }, `Recovery: ${sv.recovery}`) : null,
   );
 }
