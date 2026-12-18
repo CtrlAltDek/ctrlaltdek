@@ -65,7 +65,7 @@ func TestHTTPSourcesAreLiveReadOnlyAndListedInEgress(t *testing.T) {
 	if ok, _ := a.Broker.ReadAllowed(d); !ok {
 		t.Fatal("read-only connection not readable")
 	}
-	if _, err := a.Broker.SetConnectionMode("http-ext-status", broker.ModeDisabled, "operator"); err != nil {
+	if _, err := a.Broker.SetConnectionMode("http-ext-status", broker.ModeDisabled); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := a.Broker.ReadAllowed(d); ok {
@@ -97,11 +97,11 @@ func TestExecutionPublishesFixtureEffects(t *testing.T) {
 	defer a.Close()
 	sub, _, _ := a.Hub.Subscribe(0)
 	defer a.Hub.Unsubscribe(sub)
-	act, err := a.Broker.ProposePublish(context.Background(), "agent:fake", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "hello"})
+	act, err := a.Broker.ProposePublish(context.Background(), &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Broker.Decide(context.Background(), act.ID, "operator", broker.DecideRequest{Choice: broker.GrantOnce, EffectiveDigest: act.Effective.Digest}); err != nil {
+	if _, err := a.Broker.Decide(context.Background(), act.ID, broker.DecideRequest{Choice: broker.GrantOnce, EffectiveDigest: act.Effective.Digest}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.After(2 * time.Second)

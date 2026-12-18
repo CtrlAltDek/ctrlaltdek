@@ -1,16 +1,16 @@
 // Package store provides encrypted runtime and policy persistence.
 //
 // Two SQLite databases are kept outside the Git worktree:
-//   - runtime.db: view revisions, observation snapshots and the audit log
-//   - policy.db:  grants, actions and other trusted policy state
+//   - runtime.db: view revisions, observation snapshots and ordinary audit entries
+//   - policy.db:  grants, actions, dispatch claims and their atomic audit entries
 //
 // Each partition has its own random data key, wrapped by a root key that lives
 // only in the vault (OS keychain, or the simulated fixture vault in fixture
 // mode). Every sensitive value is sealed with AES-256-GCM, with associated data
 // binding the profile, partition, table and record identity. A disk store
 // belongs to exactly one profile (see internal/profile) and refuses to open for
-// another. Lookup keys are
-// keyed hashes, so identifiers such as view or source IDs are not stored in
+// another. Lookup keys are keyed hashes, so identifiers such as view or
+// source IDs are not stored in
 // plaintext. If the vault is unavailable the store refuses to open.
 package store
 
@@ -73,15 +73,16 @@ const (
 
 // Store is the encrypted persistence layer.
 type Store struct {
-	mu        sync.Mutex
-	installID string
-	runtime   *sql.DB
-	policy    *sql.DB
-	keys      map[string]*crypt.Key
-	unlock    func()
-	profile   profile.Identity
-	Dir       string
-	Mode      Mode
+	mu          sync.Mutex
+	installID   string
+	runtime     *sql.DB
+	policy      *sql.DB
+	policyFault error
+	keys        map[string]*crypt.Key
+	unlock      func()
+	profile     profile.Identity
+	Dir         string
+	Mode        Mode
 }
 
 // installMeta is the store's own record of which profile it belongs to. Its
@@ -416,20 +417,22 @@ func (s *Store) GetObservations(sourceID string, v any) (bool, error) {
 func (s *Store) AppendAudit(rec any) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var seq int64
-	if err := s.runtime.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM audit`).Scan(&seq); err != nil {
+	if s.policyFault != nil {
+		return 0, s.policyFault
+	}
+	seq, err := s.nextAudit(s.policy, rec)
+	if err != nil {
 		return 0, err
 	}
 	blob, err := s.seal(partAudit, rec, "audit", strconv.FormatInt(seq, 10), "1")
 	if err != nil {
 		return 0, err
 	}
-	_, err = s.runtime.Exec(`INSERT INTO audit(seq, blob) VALUES(?,?)`, seq, blob)
+	err = requireOne(s.runtime.Exec(`INSERT INTO audit(seq, blob) VALUES(?,?)`, seq, blob))
 	return seq, err
 }
 
-// LoadAudit returns decrypted audit records as raw JSON, oldest first.
-func (s *Store) LoadAudit() ([]json.RawMessage, error) {
+func (s *Store) loadRuntimeAudit() ([]json.RawMessage, error) {
 	rows, err := s.runtime.Query(`SELECT seq, blob FROM audit ORDER BY seq`)
 	if err != nil {
 		return nil, err
@@ -451,19 +454,17 @@ func (s *Store) LoadAudit() ([]json.RawMessage, error) {
 	return out, rows.Err()
 }
 
-// PutPolicy upserts an encrypted policy record.
-func (s *Store) PutPolicy(kind, id string, v any) error {
-	key := s.keys[partPolicy].Blind(kind, id)
-	blob, err := s.seal(partPolicy, v, "records", kind, key, "1")
-	if err != nil {
-		return err
-	}
-	_, err = s.policy.Exec(`INSERT INTO records(kind, key, blob) VALUES(?,?,?) ON CONFLICT(kind, key) DO UPDATE SET blob=excluded.blob`, kind, key, blob)
-	return err
-}
-
 // LoadPolicy returns all records of a kind as raw JSON.
 func (s *Store) LoadPolicy(kind string) ([]json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.policyFault != nil {
+		return nil, s.policyFault
+	}
+	return s.loadPolicy(kind)
+}
+
+func (s *Store) loadPolicy(kind string) ([]json.RawMessage, error) {
 	rows, err := s.policy.Query(`SELECT key, blob FROM records WHERE kind=?`, kind)
 	if err != nil {
 		return nil, err

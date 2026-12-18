@@ -33,7 +33,21 @@ func Connections() []broker.Connection {
 // Org returns the fixture organisation policy.
 func Org() broker.OrgPolicy {
 	return broker.OrgPolicy{Version: 1, MaxPublishAudience: 5000, RequireHooks: map[string][]string{},
-		Processors: map[string]source.Classification{"agent:fake": source.Internal}}
+		Processors: map[string]source.Classification{"agent:fake": source.Internal},
+		FixtureRequest: &broker.FixtureRequestGrant{
+			Principal: "operator", ControlClient: "fixture-browser",
+			Processor: broker.FixtureProcessor{ID: "fake-v1", Provider: "fixture", Host: "in-process", Client: "fake-runner",
+				Principal: "fixture-agent", Account: "fixture-account", Workspace: "fixture-workspace", Evidence: "simulated",
+				TrustProfile: "local-fixture", HandlingPolicy: "no-egress-v1"},
+			Scope: broker.TransferScope{ID: "fixture-request-v1", Operation: broker.ModelRequestOp,
+				Workspaces: []string{"personal", "release-team"}, Ceiling: source.Internal,
+				Sources: []string{"forge-prs", "forge-checks", "advisories", "git-commits", "social-mastodon", "status-api"},
+				Fields: []string{"model", "parameters", "parameters.maxOutputBytes", "prompt", "workspaceId", "selected",
+					"columns", "columns.id", "columns.sourceIds", "sources", "sources.id", "sources.title", "sources.kind",
+					"count", "items", "items.sourceId", "items.itemId", "items.kind", "items.title", "items.status",
+					"items.severity", "items.repo", "items.number", "items.ref"},
+				MaxItems: 512, MaxFields: 8192, TTL: 24 * time.Hour},
+		}}
 }
 
 // Hooks registers fixture hooks. secret-scan and review-policy are simulated

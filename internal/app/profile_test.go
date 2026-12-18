@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -139,12 +140,18 @@ func TestProfilesShareNothingAcrossRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.Sched.RefreshNow(ctx, "forge-prs")
-	if err := fx.Store.PutPolicy("grant", "g-fixture", map[string]any{"id": "g-fixture", "connectionId": "discord-fixture"}); err != nil {
-		t.Fatal(err)
+	seedGrant := func(a *App, rec audit.Record, raw json.RawMessage) {
+		t.Helper()
+		notify, err := a.Audit.Commit(rec, []audit.Change{{Kind: "grant", ID: rec.GrantID, After: raw}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if notify != nil {
+			notify()
+		}
 	}
-	if _, err := fx.Audit.Append(audit.Record{Kind: "test.fixture", Actor: "operator", Simulated: true}); err != nil {
-		t.Fatal(err)
-	}
+	seedGrant(fx, audit.Record{Kind: "test.fixture", Actor: "operator", Simulated: true, GrantID: "g-fixture"},
+		json.RawMessage(`{"id":"g-fixture","connectionId":"discord-fixture"}`))
 	fxStream, fxCursor := fx.Hub.Stream(), fx.Hub.Cursor()
 	fx.Close()
 
@@ -156,12 +163,7 @@ func TestProfilesShareNothingAcrossRestarts(t *testing.T) {
 	if _, backlog, resync := lv.Hub.Resume(fxStream, fxCursor); !resync || len(backlog) != 0 || lv.Hub.Stream() == fxStream {
 		t.Fatal("live event stream resumed a fixture cursor")
 	}
-	if err := lv.Store.PutPolicy("grant", "g-live", map[string]any{"id": "g-live"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := lv.Audit.Append(audit.Record{Kind: "test.live", Actor: "operator"}); err != nil {
-		t.Fatal(err)
-	}
+	seedGrant(lv, audit.Record{Kind: "test.live", Actor: "operator", GrantID: "g-live"}, json.RawMessage(`{"id":"g-live"}`))
 	lvID, lvStream := lv.Profile, lv.Hub.Stream()
 	lv.Close()
 

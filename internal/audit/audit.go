@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,10 +24,20 @@ type Record struct {
 	GrantID           string    `json:"grantId,omitempty"`
 	Operation         string    `json:"operation,omitempty"`
 	ConnectionID      string    `json:"connectionId,omitempty"`
+	ConnectionMode    string    `json:"connectionMode,omitempty"`
 	Account           string    `json:"account,omitempty"`
 	Destination       string    `json:"destination,omitempty"`
 	TargetRevision    string    `json:"targetRevision,omitempty"`
 	PayloadDigest     string    `json:"payloadDigest,omitempty"`
+	EffectiveDigest   string    `json:"effectiveDigest,omitempty"`
+	Registration      string    `json:"registration,omitempty"`
+	ProcessorDigest   string    `json:"processorDigest,omitempty"`
+	GrantDigest       string    `json:"grantDigest,omitempty"`
+	TransferState     string    `json:"transferState,omitempty"`
+	Classification    string    `json:"classification,omitempty"`
+	DistinctItems     int       `json:"distinctItems,omitempty"`
+	DistinctFields    int       `json:"distinctFields,omitempty"`
+	GrantUse          int       `json:"grantUse,omitempty"`
 	PayloadLength     int       `json:"payloadLength,omitempty"`
 	Decision          string    `json:"decision,omitempty"`
 	Outcome           string    `json:"outcome,omitempty"`
@@ -43,6 +55,25 @@ type Persister interface {
 	LoadAudit() ([]json.RawMessage, error)
 }
 
+// Change is a compare-and-set on an encrypted policy slot. A zero Before
+// requires an absent slot, including for the immutable dispatch claim. A nil
+// After checks a connection mode without writing it.
+type Change struct {
+	Kind, ID string
+	Before   [sha256.Size]byte
+	After    json.RawMessage
+}
+
+// PolicyStore commits the policy changes and the prepared chain entry in
+// one database transaction. There is no sequential-write fallback.
+type PolicyStore interface {
+	Persister
+	LoadPolicy(kind string) ([]json.RawMessage, error)
+	CommitPolicy(Record, []Change) error
+}
+
+var ErrUncertain = errors.New("commit outcome uncertain; reopen storage to reconcile")
+
 // Log is the audit log.
 type Log struct {
 	mu      sync.Mutex
@@ -50,6 +81,7 @@ type Log struct {
 	last    string
 	records []Record
 	onAdd   func(Record)
+	fault   error
 }
 
 // Open loads and verifies the existing chain.
@@ -76,7 +108,17 @@ func Open(p Persister) (*Log, error) {
 }
 
 // OnAppend registers a listener.
-func (l *Log) OnAppend(fn func(Record)) { l.onAdd = fn }
+func (l *Log) OnAppend(fn func(Record)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.onAdd = fn
+}
+
+// Uses requires a shared store instance, not two equal configurations.
+func (l *Log) Uses(p PolicyStore) bool {
+	v := reflect.ValueOf(p)
+	return l != nil && v.Kind() == reflect.Pointer && !v.IsNil() && l.p == p
+}
 
 func hashOf(r Record) string {
 	r.Hash = ""
@@ -87,27 +129,64 @@ func hashOf(r Record) string {
 
 // Append redacts, chains and persists a record.
 func (l *Log) Append(r Record) (Record, error) {
+	r, notify, err := l.append(r, nil)
+	if notify != nil {
+		notify()
+	}
+	return r, err
+}
+
+// Commit returns the post-commit notification so the broker can release its
+// own lock before invoking listeners. Failed commits never emit an event.
+func (l *Log) Commit(r Record, changes []Change) (func(), error) {
+	if len(changes) == 0 {
+		return nil, errors.New("audit: empty policy change")
+	}
+	_, notify, err := l.append(r, changes)
+	return notify, err
+}
+
+func (l *Log) append(r Record, changes []Change) (Record, func(), error) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fault != nil {
+		return Record{}, nil, l.fault
+	}
 	r.At = time.Now().UTC()
 	r.Seq = int64(len(l.records)) + 1
+	r.Reasons = slices.Clone(r.Reasons)
 	for i, s := range r.Reasons {
 		r.Reasons[i] = hooks.Redact(s)
 	}
 	r.Destination = hooks.Redact(r.Destination)
 	r.PrevHash = l.last
 	r.Hash = hashOf(r)
-	if _, err := l.p.AppendAudit(r); err != nil {
-		l.mu.Unlock()
-		return r, err
+	var err error
+	if changes != nil {
+		p, ok := l.p.(PolicyStore)
+		if !ok {
+			return Record{}, nil, errors.New("audit: transactional policy storage required")
+		}
+		err = p.CommitPolicy(r, changes)
+	} else {
+		var seq int64
+		seq, err = l.p.AppendAudit(r)
+		if err == nil && seq != r.Seq {
+			err = ErrUncertain
+		}
+	}
+	if err != nil {
+		l.fault = err
+		return Record{}, nil, err
 	}
 	l.records = append(l.records, r)
 	l.last = r.Hash
 	fn := l.onAdd
-	l.mu.Unlock()
-	if fn != nil {
-		fn(r)
+	r.Reasons = slices.Clone(r.Reasons)
+	if fn == nil {
+		return r, nil, nil
 	}
-	return r, nil
+	return r, func() { fn(r) }, nil
 }
 
 // List returns up to n records, newest first.
@@ -116,7 +195,9 @@ func (l *Log) List(n int) []Record {
 	defer l.mu.Unlock()
 	var out []Record
 	for i := len(l.records) - 1; i >= 0 && len(out) < n; i-- {
-		out = append(out, l.records[i])
+		r := l.records[i]
+		r.Reasons = slices.Clone(r.Reasons)
+		out = append(out, r)
 	}
 	return out
 }
@@ -129,9 +210,12 @@ func (l *Log) Verify() error {
 }
 
 func (l *Log) verifyLocked() error {
+	if l.fault != nil {
+		return l.fault
+	}
 	prev := ""
-	for _, r := range l.records {
-		if r.PrevHash != prev || hashOf(r) != r.Hash {
+	for i, r := range l.records {
+		if r.Seq != int64(i+1) || r.PrevHash != prev || hashOf(r) != r.Hash {
 			return errors.New("audit: hash chain verification failed")
 		}
 		prev = r.Hash

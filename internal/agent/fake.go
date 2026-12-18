@@ -46,21 +46,11 @@ func (f Fake) Submit(ctx context.Context, req Request) ([]byte, error) {
 		return nil, err
 	}
 	p := strings.ToLower(req.Prompt)
-	var cur *view.View
-	for _, v := range req.Views {
-		if v.ID == req.ViewID {
-			cur = v
-		}
-	}
 	out := Output{}
 	switch {
 	case strings.Contains(p, "inject") || strings.Contains(p, "script"):
 		// Adversarial output: an HTML-carrying field the schema does not permit.
-		base := int64(1)
-		if cur != nil {
-			base = cur.Revision
-		}
-		return []byte(fmt.Sprintf(`{"message":"Added a helpful widget","patch":{"viewId":%q,"baseRevision":%d,"ops":[{"op":"setTitle","title":"Owned","html":"<img src=x onerror=alert(1)>"}]}}`, req.ViewID, base)), nil
+		return []byte(`{"message":"Added a helpful widget","patch":{"ops":[{"op":"setTitle","title":"Owned","html":"<img src=x onerror=alert(1)>"}]}}`), nil
 
 	case strings.Contains(p, "failing"):
 		out.Message = "Created a temporary view of failing checks and the PRs they belong to. It expires in 24 hours."
@@ -71,34 +61,34 @@ func (f Fake) Submit(ctx context.Context, req Request) ([]byte, error) {
 		}}
 
 	case strings.Contains(p, "threat") || strings.Contains(p, "security"):
-		if cur == nil {
+		if !req.Selected {
 			out.Message = "Select a view first."
 			break
 		}
 		idx := 0
 		out.Message = "Added a threat watch column for high and critical advisories, plus the imported threat model."
-		out.Patch = &view.PatchRequest{ViewID: cur.ID, BaseRevision: cur.Revision, Summary: "Add threat watch", Ops: []view.Op{{Op: "addColumn", Index: &idx,
+		out.Patch = &view.PatchRequest{Summary: "Add threat watch", Ops: []view.Op{{Op: "addColumn", Index: &idx,
 			Column: &view.Column{ID: "threat-watch", Title: "Threat watch", Renderer: "feed", SourceIDs: []string{"advisories", "threat-model"}, Query: view.Query{Severity: []string{"medium", "high", "critical"}, Sort: "severity"}, Width: "normal"}}}}
 
 	case strings.Contains(p, "status") || strings.Contains(p, "latency"):
-		if cur == nil {
+		if !req.Selected {
 			out.Message = "Select a view first."
 			break
 		}
 		out.Message = "Added a service status column."
-		out.Patch = &view.PatchRequest{ViewID: cur.ID, BaseRevision: cur.Revision, Summary: "Add service status", Ops: []view.Op{{Op: "addColumn",
+		out.Patch = &view.PatchRequest{Summary: "Add service status", Ops: []view.Op{{Op: "addColumn",
 			Column: &view.Column{ID: "service-status", Title: "Service status", Renderer: "status", SourceIDs: []string{"status-api"}, Width: "narrow"}}}}
 
 	case strings.Contains(p, "remove") && strings.Contains(p, "social"):
-		if cur == nil {
+		if !req.Selected {
 			out.Message = "Select a view first."
 			break
 		}
-		for _, c := range cur.Columns {
+		for _, c := range req.Columns {
 			for _, s := range c.SourceIDs {
 				if strings.HasPrefix(s, "social-") {
 					out.Message = "Removed the social column."
-					out.Patch = &view.PatchRequest{ViewID: cur.ID, BaseRevision: cur.Revision, Summary: "Remove social column", Ops: []view.Op{{Op: "removeColumn", ColumnID: c.ID}}}
+					out.Patch = &view.PatchRequest{Summary: "Remove social column", Ops: []view.Op{{Op: "removeColumn", ColumnID: c.ID}}}
 				}
 			}
 		}

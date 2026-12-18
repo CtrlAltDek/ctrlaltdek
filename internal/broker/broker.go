@@ -2,9 +2,11 @@ package broker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ var (
 	ErrNotRetryable  = errors.New("only blocked actions can be rechecked")
 	ErrDigestChanged = errors.New("the request changed since it was displayed; review it again")
 	ErrChoice        = errors.New("consent scope not available for this action")
+	ErrReadOnly      = errors.New("this profile permits registered reads only")
 )
 
 // Resolution is a handler's view of current provider state for an intent.
@@ -45,16 +48,12 @@ type Handler interface {
 type ItemLookup interface {
 	Item(sourceID, itemID string) (source.Item, bool)
 	Descriptor(id string) (source.Descriptor, bool)
-}
-
-// Persister stores policy-partition records.
-type Persister interface {
-	PutPolicy(kind, id string, v any) error
-	LoadPolicy(kind string) ([]json.RawMessage, error)
+	Snapshot() ([]source.Descriptor, []source.State, map[string][]source.Item)
 }
 
 // Config wires a Broker.
 type Config struct {
+	Identity    FixtureIdentity
 	Connections []Connection
 	Org         OrgPolicy
 	Handlers    []Handler
@@ -62,45 +61,69 @@ type Config struct {
 	Vault       vault.Vault
 	Items       ItemLookup
 	Audit       *audit.Log
-	Persist     Persister
+	Persist     audit.PolicyStore
 	Hub         *events.Hub
 	Simulated   bool
 }
 
 // Broker is the trusted policy and execution component.
 type Broker struct {
-	mu       sync.Mutex
-	handlers map[string]Handler
-	conns    map[string]*Connection
-	connIDs  []string
-	org      OrgPolicy
-	actions  map[string]*Action
-	grants   map[string]*Grant
-	hooks    *hooks.Registry
-	vault    vault.Vault
-	items    ItemLookup
-	audit    *audit.Log
-	persist  Persister
-	hub      *events.Hub
-	now      func() time.Time
-	sim      bool
+	operator   Binding
+	agent      Binding
+	workspaces []string
+	mu         sync.Mutex
+	handlers   map[string]Handler
+	conns      map[string]*Connection
+	connIDs    []string
+	org        OrgPolicy
+	actions    map[string]*Action
+	grants     map[string]*Grant
+	transfers  map[string]*processorGrant
+	hooks      *hooks.Registry
+	vault      vault.Vault
+	items      ItemLookup
+	audit      *audit.Log
+	persist    audit.PolicyStore
+	versions   map[slot][sha256.Size]byte
+	fault      error
+	dispatch   sync.RWMutex
+	modeEpoch  uint64
+	hub        *events.Hub
+	now        func() time.Time
+	sim        bool
 	// ExecTimeout bounds a provider call.
 	ExecTimeout time.Duration
 }
 
 // New creates a broker and loads persisted state.
 func New(cfg Config) (*Broker, error) {
-	b := &Broker{handlers: map[string]Handler{}, conns: map[string]*Connection{}, org: cfg.Org, actions: map[string]*Action{}, grants: map[string]*Grant{},
+	if !cfg.Audit.Uses(cfg.Persist) {
+		return nil, errors.New("broker: policy and audit require the same transactional store")
+	}
+	b := &Broker{handlers: map[string]Handler{}, conns: map[string]*Connection{}, org: cfg.Org.clone(), actions: map[string]*Action{}, grants: map[string]*Grant{},
 		hooks: cfg.Hooks, vault: cfg.Vault, items: cfg.Items, audit: cfg.Audit, persist: cfg.Persist, hub: cfg.Hub, now: time.Now, sim: cfg.Simulated, ExecTimeout: 10 * time.Second}
+	b.versions = make(map[slot][sha256.Size]byte)
+	if err := b.bind(cfg); err != nil {
+		return nil, err
+	}
 	for _, h := range cfg.Handlers {
+		if b.handlers[h.Spec().ID] != nil {
+			return nil, errors.New("duplicate operation registration")
+		}
 		b.handlers[h.Spec().ID] = h
 	}
 	for i := range cfg.Connections {
-		c := cfg.Connections[i]
+		c := cfg.Connections[i].clone()
+		if b.conns[c.ID] != nil {
+			return nil, errors.New("duplicate connection registration")
+		}
 		b.conns[c.ID] = &c
 		b.connIDs = append(b.connIDs, c.ID)
 	}
 	if err := b.load(); err != nil {
+		return nil, err
+	}
+	if err := b.bindFixtureRequest(cfg.Identity); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -111,12 +134,19 @@ func (b *Broker) load() error {
 	if err != nil {
 		return err
 	}
+	seen := map[string]bool{}
 	for _, raw := range raws {
 		var m struct{ ID, Mode string }
-		if json.Unmarshal(raw, &m) == nil {
-			if c, ok := b.conns[m.ID]; ok {
-				c.Mode = m.Mode
-			}
+		if err := schema.UnmarshalStrict(raw, schema.DefaultLimits, &m); err != nil {
+			return err
+		}
+		if m.ID == "" || seen[m.ID] || !b.validMode(m.Mode) {
+			return errors.New("invalid persisted connection mode")
+		}
+		seen[m.ID] = true
+		b.versions[slot{"connection-mode", m.ID}] = sha256.Sum256(raw)
+		if c, ok := b.conns[m.ID]; ok {
+			c.Mode = m.Mode
 		}
 	}
 	if raws, err = b.persist.LoadPolicy("grant"); err != nil {
@@ -124,25 +154,48 @@ func (b *Broker) load() error {
 	}
 	for _, raw := range raws {
 		var g Grant
-		if err := json.Unmarshal(raw, &g); err != nil {
+		if err := schema.UnmarshalStrict(raw, schema.DefaultLimits, &g); err != nil {
 			return err
 		}
+		if g.ID == "" || b.grants[g.ID] != nil {
+			return errors.New("ambiguous persisted grant")
+		}
 		b.grants[g.ID] = &g
+		b.versions[slot{"grant", g.ID}] = sha256.Sum256(raw)
 	}
 	if raws, err = b.persist.LoadPolicy("action"); err != nil {
 		return err
 	}
 	for _, raw := range raws {
 		var a Action
-		if err := json.Unmarshal(raw, &a); err != nil {
+		// Includes both the base64 intent and resolved display fields.
+		if err := schema.UnmarshalStrict(raw, schema.Limits{MaxBytes: 256 << 10, MaxDepth: 8, MaxTokens: 8192}, &a); err != nil {
 			return err
 		}
-		if a.State == StateExecuting {
-			// Interrupted mid-execution: the remote effect is unknown. Never retry automatically.
-			a.State = StateUnknown
-			a.Outcome = &Outcome{At: b.now().UTC(), Result: "unknown", Detail: "Broker stopped during execution; remote outcome unknown. Not retried.", Simulated: a.Effective.Simulated}
+		if a.ID == "" || b.actions[a.ID] != nil {
+			return errors.New("ambiguous persisted action")
 		}
+		b.versions[slot{"action", a.ID}] = sha256.Sum256(raw)
 		b.actions[a.ID] = &a
+	}
+	if err := b.checkClaims(); err != nil {
+		return err
+	}
+	if err := b.loadTransfers(); err != nil {
+		return err
+	}
+	for _, a := range b.actions {
+		if err := b.recoverAction(a); err != nil {
+			return err
+		}
+		if a.State == StatePending || a.State == StateBlocked {
+			if !b.current(&a.Effective) || a.Effective.Digest != a.Effective.ComputeDigest() ||
+				(a.State == StatePending && a.Decision != nil) || a.Outcome != nil {
+				a.State = StateStale
+				a.AllowedChoices = nil
+				a.Reasons = append(a.Reasons, "Invalid or outdated consent binding; a fresh proposal is required.")
+			}
+		}
 	}
 	return nil
 }
@@ -169,37 +222,36 @@ func (b *Broker) ReadAllowed(d source.Descriptor) (bool, string) {
 	return true, ""
 }
 
-// TransferAllowed reports whether a processor may receive data of a classification.
-func (b *Broker) TransferAllowed(processor string, c source.Classification) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	max, ok := b.org.Processors[processor]
-	if !ok {
-		return false
-	}
-	return source.ClassificationRank(c) <= source.ClassificationRank(max)
-}
-
 // --- proposals ---------------------------------------------------------------
 
-// ProposeApprove submits an approval proposal.
-func (b *Broker) ProposeApprove(ctx context.Context, proposer string, in *ApproveIntent) (*Action, error) {
+// ProposeApprove is for the paired control plane. Never give a runner *Broker.
+func (b *Broker) ProposeApprove(ctx context.Context, in *ApproveIntent) (*Action, error) {
+	return b.proposeApprove(ctx, b.operator, in)
+}
+
+func (b *Broker) proposeApprove(ctx context.Context, binding Binding, in *ApproveIntent) (*Action, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
 	if err := in.Validate(); err != nil {
 		return nil, err
 	}
-	return b.propose(ctx, proposer, "github.review.approve", in, in.Common)
+	return b.propose(ctx, binding, "github.review.approve", in, in.Common)
 }
 
-// ProposePublish submits a publish proposal.
-func (b *Broker) ProposePublish(ctx context.Context, proposer string, in *PublishIntent) (*Action, error) {
+// ProposePublish is for the paired control plane.
+func (b *Broker) ProposePublish(ctx context.Context, in *PublishIntent) (*Action, error) {
+	return b.proposePublish(ctx, b.operator, in)
+}
+
+func (b *Broker) proposePublish(ctx context.Context, binding Binding, in *PublishIntent) (*Action, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
 	if err := in.Validate(); err != nil {
 		return nil, err
 	}
-	return b.propose(ctx, proposer, "discord.message.publish", in, in.Common)
-}
-
-func validProposer(p string) bool {
-	return p == "operator" || (len(p) > 6 && p[:6] == "agent:" && schema.Ident("p", p[6:]) == nil)
+	return b.propose(ctx, binding, "discord.message.publish", in, in.Common)
 }
 
 func (b *Broker) handlerFor(op, connID string) (Handler, Connection, error) {
@@ -216,10 +268,16 @@ func (b *Broker) handlerFor(op, connID string) (Handler, Connection, error) {
 	if c.Provider != h.Spec().Provider {
 		return nil, Connection{}, schema.Errf("connectionId", "connection %q does not serve %s", connID, op)
 	}
-	return h, *c, nil
+	if !c.Simulated || c.Account == "" || c.Tenant == "" || c.CredentialRef == "" {
+		return nil, Connection{}, errors.New("missing simulated target identity")
+	}
+	return h, c.clone(), nil
 }
 
-func (b *Broker) resolve(ctx context.Context, h Handler, conn Connection, intent any, common Common, proposer string) (*Resolution, error) {
+func (b *Broker) resolve(ctx context.Context, h Handler, conn Connection, intent any, common Common, binding Binding) (*Resolution, error) {
+	if common.ConnectionID != conn.ID {
+		return nil, schema.Errf("connectionId", "intent does not match the reviewed connection")
+	}
 	res, err := h.Resolve(ctx, conn, intent)
 	if err != nil {
 		return nil, err
@@ -229,15 +287,47 @@ func (b *Broker) resolve(ctx context.Context, h Handler, conn Connection, intent
 	e.Operation, e.Family, e.Title, e.Provider = spec.ID, spec.Family, spec.Title, spec.Provider
 	e.ConnectionID, e.Account, e.Tenant = conn.ID, conn.Account, conn.Tenant
 	e.Irreversible = spec.Irreversible
-	e.Proposer = proposer
+	e.Binding, e.Proposer = binding, b.operator.Principal
+	if binding.Origin == agentOrigin {
+		e.Proposer = fakeAgent
+	}
+	e.PolicyVersion = b.org.Version
 	e.Rationale = common.Rationale
 	e.Simulated = b.sim || conn.Simulated
+	if !b.current(e) {
+		return nil, errIdentity
+	}
+	e.Facts = slices.Clone(e.Facts)
 	e.ProvenanceKnown = true
 	e.MaxClassification = source.Public
 	e.Data = nil
 	for _, ref := range common.DataRefs {
 		use := DataUse{SourceID: ref.SourceID, ItemID: ref.ItemID}
 		if it, ok := b.items.Item(ref.SourceID, ref.ItemID); ok {
+			d, found := b.items.Descriptor(ref.SourceID)
+			p := it.Provenance
+			if !found || d.ID != ref.SourceID || it.ID != ref.ItemID || it.SourceID != d.ID || p.SourceID != d.ID ||
+				p.ConnectionID != d.ConnectionID || p.Classification != d.Classification || p.Simulated != d.Simulated ||
+				p.Method == "" || p.Collector == "" || p.ContentDigest != it.Digest() || source.ClassificationRank(p.Classification) > source.ClassificationRank(source.Restricted) {
+				return nil, schema.Errf("dataRefs", "inconsistent source provenance")
+			}
+			// A poll of unchanged content is not a new revision. Bind the full
+			// normalised item (including UpdatedAt), not the cache's short digest.
+			it.Provenance.FetchedAt = time.Time{}
+			raw, err := json.Marshal(it)
+			if err != nil {
+				return nil, schema.Errf("dataRefs", "invalid observation")
+			}
+			b.mu.Lock()
+			c := b.conns[d.ConnectionID]
+			if c != nil {
+				use.Observation = digest("observation", []any{string(raw), d, d.LinkOrigins, c, c.CredentialRef})
+			}
+			b.mu.Unlock()
+			if c == nil {
+				return nil, schema.Errf("dataRefs", "unregistered source connection")
+			}
+			use.ConnectionID, use.Method = p.ConnectionID, p.Method
 			use.Known = true
 			use.Classification = it.Provenance.Classification
 			use.Simulated = it.Provenance.Simulated
@@ -251,17 +341,32 @@ func (b *Broker) resolve(ctx context.Context, h Handler, conn Connection, intent
 		}
 		e.Data = append(e.Data, use)
 	}
-	b.mu.Lock()
 	e.RequiredHooks = b.hooks.RequiredFor(spec.ID, b.org.RequireHooks[spec.ID])
-	b.mu.Unlock()
+	e.ContextDigest = b.contextDigest(spec, conn, e.RequiredHooks)
 	e.Digest = e.ComputeDigest()
 	return res, nil
+}
+
+func (b *Broker) contextDigest(spec OpSpec, conn Connection, required []string) string {
+	var controls []hooks.Hook
+	for _, h := range b.hooks.List() {
+		if contains(required, h.ID) {
+			// Last run and transient fixture failures are not policy.
+			h.Last, h.Observed, h.Mode = nil, "", ""
+			controls = append(controls, h)
+		}
+	}
+	return digest("execution-context", []any{b.org, spec, spec.MaxSavedTTL, conn, conn.CredentialRef, controls})
 }
 
 // policyCheck evaluates current organisation policy and connection capability.
 func (b *Broker) policyCheck(e *Effective) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.policyCheckLocked(e)
+}
+
+func (b *Broker) policyCheckLocked(e *Effective) []string {
 	var reasons []string
 	c, ok := b.conns[e.ConnectionID]
 	switch {
@@ -284,27 +389,32 @@ func (b *Broker) policyCheck(e *Effective) []string {
 	if e.Family == FamilyPublish && b.org.MaxPublishAudience > 0 && e.AudienceSize > b.org.MaxPublishAudience {
 		reasons = append(reasons, fmt.Sprintf("Audience of %d exceeds the organisation publish limit of %d.", e.AudienceSize, b.org.MaxPublishAudience))
 	}
-	if e.Family == FamilyPublish && e.MaxClassification == source.Restricted {
-		reasons = append(reasons, "Restricted data cannot be published.")
+	for _, use := range e.Data {
+		if e.Family == FamilyPublish && use.Classification == source.Restricted {
+			reasons = append(reasons, "Restricted data cannot be published.")
+		}
+		if c := b.conns[use.ConnectionID]; use.Known && (c == nil || !c.CanRead()) {
+			reasons = append(reasons, "Referenced source is no longer readable.")
+		}
 	}
 	return reasons
 }
 
 func newID(prefix string) string { return prefix + crypt.RandomToken(6) }
 
-func (b *Broker) propose(ctx context.Context, proposer, op string, intent any, common Common) (*Action, error) {
-	if !validProposer(proposer) {
-		return nil, schema.Errf("proposer", "invalid proposer")
-	}
+func (b *Broker) propose(ctx context.Context, binding Binding, op string, intent any, common Common) (*Action, error) {
 	h, conn, err := b.handlerFor(op, common.ConnectionID)
 	if err != nil {
 		return nil, err
 	}
-	res, err := b.resolve(ctx, h, conn, intent, common, proposer)
+	res, err := b.resolve(ctx, h, conn, intent, common, binding)
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := json.Marshal(intent)
+	raw, err := json.Marshal(intent)
+	if err != nil {
+		return nil, err
+	}
 	now := b.now().UTC()
 	a := &Action{ID: newID("act-"), CreatedAt: now, UpdatedAt: now, Effective: res.Effective, Intent: raw}
 	spec := h.Spec()
@@ -322,7 +432,7 @@ func (b *Broker) propose(ctx context.Context, proposer, op string, intent any, c
 	}
 	if a.State == StatePending {
 		for _, g := range spec.AllowedGrants {
-			if g != GrantOnce && (!a.Effective.ProvenanceKnown || a.Effective.MaxClassification == source.Restricted) {
+			if g != GrantOnce && !a.Effective.allowsSaved() {
 				continue
 			}
 			a.AllowedChoices = append(a.AllowedChoices, g)
@@ -333,23 +443,38 @@ func (b *Broker) propose(ctx context.Context, proposer, op string, intent any, c
 		}
 	}
 	b.mu.Lock()
-	b.actions[a.ID] = a
-	b.saveActionLocked(a)
-	var auto *Grant
-	if a.State == StatePending {
-		auto = b.findSavedGrantLocked(&a.Effective, a.ID)
-	}
-	b.mu.Unlock()
-	b.record("proposed", proposer, a, "", nil)
-	if a.State != StatePending {
-		b.record(a.State, "broker", a, "", a.Reasons)
-	}
-	b.publish(a)
-	if auto != nil {
-		b.mu.Lock()
-		a.Decision = &Decision{By: "saved-grant", At: b.now().UTC(), Choice: auto.Kind, GrantID: auto.ID, Auto: true}
+	// Claim under the same lock as insertion. No other decision or cancellation
+	// may slip between grant selection and the transition out of pending.
+	if b.actions[a.ID] != nil {
 		b.mu.Unlock()
-		return b.execute(ctx, a.ID, auto.ID)
+		return nil, errors.New("broker: duplicate action identity")
+	}
+	var autoID string
+	w := actionWrite(a)
+	if binding == b.operator && a.State == StatePending {
+		if g := b.findSavedGrantLocked(&a.Effective, a.ID); g != nil {
+			autoID = g.ID
+			a.State = StateExecuting
+			a.Decision = &Decision{By: "saved-grant", At: b.now().UTC(), Choice: g.Kind, GrantID: g.ID, GrantDigest: g.termsDigest(), Auto: true,
+				ActionID: a.ID, EffectiveDigest: a.Effective.Digest}
+			w = reservation(a)
+		}
+	}
+	r := b.evidence("proposed", a.Effective.Proposer, a, nil)
+	if a.State == StateDenied || a.State == StateStale {
+		r = b.evidence(a.State, "broker", a, a.Reasons)
+	}
+	notify, err := b.commitLocked(r, w)
+	if err != nil {
+		b.mu.Unlock()
+		return nil, err
+	}
+	b.actions[a.ID] = a
+	b.mu.Unlock()
+	notifyAudit(notify)
+	b.publish(a)
+	if autoID != "" {
+		return b.executeClaimed(ctx, a, autoID)
 	}
 	return b.Action(a.ID)
 }
@@ -366,11 +491,52 @@ func (b *Broker) findSavedGrantLocked(e *Effective, actionID string) *Grant {
 		if g.Kind == GrantOnce {
 			continue
 		}
-		if ok, _ := g.Matches(e, actionID, now); ok {
+		if ok, _ := b.matchesLocked(g, e, actionID, now); ok {
 			return g
 		}
 	}
 	return nil
+}
+
+func (b *Broker) matchesLocked(g *Grant, e *Effective, actionID string, now time.Time) (bool, string) {
+	if ok, why := g.Matches(e, actionID, now); !ok {
+		return false, why
+	}
+	h := b.handlers[e.Operation]
+	if h == nil || !b.current(e) || !contains(h.Spec().AllowedGrants, g.Kind) {
+		return false, "operation or identity no longer authorised"
+	}
+	spec := h.Spec()
+	ttl := g.ExpiresAt.Sub(g.CreatedAt)
+	if g.CreatedAt.IsZero() || ttl <= 0 || (g.Kind == GrantOnce && ttl != 15*time.Minute) ||
+		(g.Kind != GrantOnce && (g.MaxUses > spec.MaxSavedUses || ttl > spec.MaxSavedTTL)) {
+		return false, "invalid grant limits"
+	}
+	issuer := b.actions[g.ActionID]
+	if issuer == nil || issuer.Decision == nil || issuer.Decision.Auto || issuer.Decision.By != g.CreatedBy ||
+		issuer.Decision.ActionID != issuer.ID || issuer.Decision.GrantID != g.ID || issuer.Decision.Choice != g.Kind ||
+		issuer.Decision.GrantDigest != g.termsDigest() || !issuer.Decision.At.Equal(g.CreatedAt) ||
+		issuer.Decision.EffectiveDigest != issuer.Effective.Digest || issuer.Effective.Digest != issuer.Effective.ComputeDigest() ||
+		issuer.Effective.Binding != g.Binding || issuer.State == StateUnknown {
+		return false, "missing or inconsistent issuing decision"
+	}
+	return true, ""
+}
+
+func (b *Broker) authorisedLocked(a *Action, g *Grant) (bool, string) {
+	d := a.Decision
+	if d == nil || d.ActionID != a.ID || d.EffectiveDigest != a.Effective.Digest || d.GrantID != g.ID || d.Choice != g.Kind ||
+		d.GrantDigest != g.termsDigest() || d.At.Before(g.CreatedAt) || !d.At.Before(g.ExpiresAt) || a.Outcome != nil {
+		return false, "missing or inconsistent action decision"
+	}
+	if d.Auto {
+		if d.By != "saved-grant" || a.Effective.Binding != b.operator || g.Kind == GrantOnce {
+			return false, "automatic execution not permitted"
+		}
+	} else if d.By != b.operator.Principal || !d.At.Equal(g.CreatedAt) || g.ActionID != a.ID {
+		return false, "missing operator authorisation for this action"
+	}
+	return b.matchesLocked(g, &a.Effective, a.ID, b.now())
 }
 
 // --- decisions -----------------------------------------------------------------
@@ -386,7 +552,11 @@ type DecideRequest struct {
 var ttls = map[string]time.Duration{"1h": time.Hour, "8h": 8 * time.Hour, "24h": 24 * time.Hour}
 
 // Decide applies an operator decision. Only the trusted control API calls this.
-func (b *Broker) Decide(ctx context.Context, actionID, operator string, req DecideRequest) (*Action, error) {
+func (b *Broker) Decide(ctx context.Context, actionID string, req DecideRequest) (*Action, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
+	operator := b.operator.Principal
 	b.mu.Lock()
 	a, ok := b.actions[actionID]
 	if !ok {
@@ -397,7 +567,7 @@ func (b *Broker) Decide(ctx context.Context, actionID, operator string, req Deci
 		b.mu.Unlock()
 		return nil, ErrNotPending
 	}
-	if req.EffectiveDigest != a.Effective.Digest {
+	if !b.current(&a.Effective) || req.EffectiveDigest != a.Effective.Digest || req.EffectiveDigest != a.Effective.ComputeDigest() {
 		b.mu.Unlock()
 		return nil, ErrDigestChanged
 	}
@@ -405,17 +575,37 @@ func (b *Broker) Decide(ctx context.Context, actionID, operator string, req Deci
 		b.mu.Unlock()
 		return nil, ErrChoice
 	}
-	spec := b.handlers[a.Effective.Operation].Spec()
 	if req.Choice == "deny" {
-		a.State = StateDenied
-		a.Decision = &Decision{By: operator, At: b.now().UTC(), Choice: "deny"}
-		a.Reasons = append(a.Reasons, "Denied by operator.")
-		a.UpdatedAt = b.now().UTC()
-		b.saveActionLocked(a)
+		next := a.clone()
+		next.State = StateDenied
+		next.Decision = &Decision{By: operator, At: b.now().UTC(), Choice: "deny", ActionID: a.ID, EffectiveDigest: req.EffectiveDigest}
+		next.Reasons = append(next.Reasons, "Denied by operator.")
+		next.UpdatedAt = b.now().UTC()
+		notify, err := b.commitLocked(b.evidence("denied", operator, &next, nil), actionWrite(&next))
+		if err == nil {
+			a.State, a.Decision, a.Reasons, a.UpdatedAt = next.State, next.Decision, next.Reasons, next.UpdatedAt
+		}
 		b.mu.Unlock()
-		b.record("denied", operator, a, "", nil)
+		if err != nil {
+			return nil, err
+		}
+		notifyAudit(notify)
 		b.publish(a)
 		return b.Action(actionID)
+	}
+	h := b.handlers[a.Effective.Operation]
+	if h == nil || !contains(h.Spec().AllowedGrants, req.Choice) ||
+		(req.Choice != GrantOnce && (!a.Effective.allowsSaved() || (req.Choice != GrantExact && req.Choice != GrantScoped))) {
+		b.mu.Unlock()
+		return nil, ErrChoice
+	}
+	spec := h.Spec()
+	if req.Choice != GrantOnce {
+		ttl, ok := ttls[req.TTL]
+		if !ok || ttl > spec.MaxSavedTTL || req.MaxUses < 1 || req.MaxUses > spec.MaxSavedUses {
+			b.mu.Unlock()
+			return nil, schema.Errf("scope", "choose 1-%d uses and a ttl of 1h, 8h or 24h", spec.MaxSavedUses)
+		}
 	}
 	// Mark as executing-in-progress (claimed) to prevent concurrent double decisions.
 	a.State = StateExecuting
@@ -430,7 +620,7 @@ func (b *Broker) Decide(ctx context.Context, actionID, operator string, req Deci
 	if err != nil {
 		return b.finish(a, StateBlocked, []string{"stored intent unreadable"})
 	}
-	res, err := b.resolve(ctx, h, conn, intent, common, a.Effective.Proposer)
+	res, err := b.resolve(ctx, h, conn, intent, common, a.Effective.Binding)
 	if err != nil {
 		return b.finish(a, StateBlocked, []string{"target could not be revalidated: " + err.Error()})
 	}
@@ -440,38 +630,47 @@ func (b *Broker) Decide(ctx context.Context, actionID, operator string, req Deci
 	}
 
 	now := b.now().UTC()
-	g := &Grant{ID: newID("grt-"), Kind: req.Choice, CreatedAt: now, CreatedBy: operator, Operation: a.Effective.Operation, ConnectionID: a.Effective.ConnectionID,
+	g := &Grant{ID: newID("grt-"), Kind: req.Choice, CreatedAt: now, CreatedBy: operator, ActionID: a.ID, Binding: a.Effective.Binding, Operation: a.Effective.Operation, ConnectionID: a.Effective.ConnectionID,
 		Account: a.Effective.Account, DestinationID: a.Effective.DestinationID, Destination: a.Effective.Destination, AudienceSize: a.Effective.AudienceSize,
 		MaxClassification: a.Effective.MaxClassification, PolicyVersion: b.org.Version, Simulated: a.Effective.Simulated}
 	switch req.Choice {
 	case GrantOnce:
 		g.MaxUses, g.ExpiresAt = 1, now.Add(15*time.Minute)
-		g.ActionID, g.EffectiveDigest = a.ID, a.Effective.Digest
+		g.EffectiveDigest = a.Effective.Digest
 	case GrantExact, GrantScoped:
-		ttl, ok := ttls[req.TTL]
-		if !ok || ttl > spec.MaxSavedTTL || req.MaxUses < 1 || req.MaxUses > spec.MaxSavedUses {
-			b.mu.Lock()
-			a.State = StatePending
-			b.mu.Unlock()
-			return nil, schema.Errf("scope", "choose 1-%d uses and a ttl of 1h, 8h or 24h", spec.MaxSavedUses)
-		}
-		g.MaxUses, g.ExpiresAt = req.MaxUses, now.Add(ttl)
+		g.MaxUses, g.ExpiresAt = req.MaxUses, now.Add(ttls[req.TTL])
 		if req.Choice == GrantExact {
 			g.PayloadDigest, g.TargetRevision, g.EffectiveDigest = a.Effective.PayloadDigest(), a.Effective.TargetRevision, a.Effective.Digest
+		} else {
+			g.ScopeDigest = a.Effective.scopeDigest()
 		}
 	}
 	b.mu.Lock()
+	if b.grants[g.ID] != nil {
+		a.State = StatePending
+		b.mu.Unlock()
+		return nil, errors.New("broker: duplicate grant identity")
+	}
+	a.Decision = &Decision{By: operator, At: now, Choice: req.Choice, GrantID: g.ID, GrantDigest: g.termsDigest(), ActionID: a.ID, EffectiveDigest: req.EffectiveDigest}
+	r := b.evidence("granted", operator, a, []string{fmt.Sprintf("%s grant, %d use(s), expires %s", g.Kind, g.MaxUses, g.ExpiresAt.Format(time.RFC3339))})
+	notify, err := b.commitLocked(r, reservation(a), grantWrite(g))
+	if err != nil {
+		a.State, a.Decision = StatePending, nil
+		b.mu.Unlock()
+		return nil, err
+	}
 	b.grants[g.ID] = g
-	b.saveGrantLocked(g)
-	a.Decision = &Decision{By: operator, At: now, Choice: req.Choice, GrantID: g.ID}
 	b.mu.Unlock()
-	b.record("granted", operator, a, g.ID, []string{fmt.Sprintf("%s grant, %d use(s), expires %s", g.Kind, g.MaxUses, g.ExpiresAt.Format(time.RFC3339))})
+	notifyAudit(notify)
 	b.publishGrant(g)
 	return b.executeClaimed(ctx, a, g.ID)
 }
 
 // Retry rechecks and executes a blocked action with its existing grant.
-func (b *Broker) Retry(ctx context.Context, actionID, operator string) (*Action, error) {
+func (b *Broker) Retry(ctx context.Context, actionID string) (*Action, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
 	b.mu.Lock()
 	a, ok := b.actions[actionID]
 	if !ok {
@@ -484,13 +683,22 @@ func (b *Broker) Retry(ctx context.Context, actionID, operator string) (*Action,
 	}
 	grantID := a.Decision.GrantID
 	a.State = StateExecuting
+	notify, err := b.commitLocked(b.evidence("recheck-requested", b.operator.Principal, a, nil), reservation(a))
+	if err != nil {
+		a.State = StateBlocked
+		b.mu.Unlock()
+		return nil, err
+	}
 	b.mu.Unlock()
-	b.record("recheck-requested", operator, a, grantID, nil)
+	notifyAudit(notify)
 	return b.executeClaimed(ctx, a, grantID)
 }
 
 // Cancel withdraws a pending action.
-func (b *Broker) Cancel(actionID, operator string) (*Action, error) {
+func (b *Broker) Cancel(actionID string) (*Action, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
 	b.mu.Lock()
 	a, ok := b.actions[actionID]
 	if !ok {
@@ -501,34 +709,28 @@ func (b *Broker) Cancel(actionID, operator string) (*Action, error) {
 		b.mu.Unlock()
 		return nil, ErrNotPending
 	}
-	a.State = StateCancelled
-	a.UpdatedAt = b.now().UTC()
-	b.saveActionLocked(a)
+	next := *a
+	next.State = StateCancelled
+	next.UpdatedAt = b.now().UTC()
+	notify, err := b.commitLocked(b.evidence("cancelled", b.operator.Principal, &next, nil), actionWrite(&next))
+	if err == nil {
+		a.State, a.UpdatedAt = next.State, next.UpdatedAt
+	}
 	b.mu.Unlock()
-	b.record("cancelled", operator, a, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	notifyAudit(notify)
 	b.publish(a)
 	return b.Action(actionID)
 }
 
-func (b *Broker) execute(ctx context.Context, actionID, grantID string) (*Action, error) {
-	b.mu.Lock()
-	a, ok := b.actions[actionID]
-	if !ok {
-		b.mu.Unlock()
-		return nil, ErrNotFound
-	}
-	if a.State != StatePending {
-		b.mu.Unlock()
-		return nil, ErrNotPending
-	}
-	a.State = StateExecuting
-	b.mu.Unlock()
-	return b.executeClaimed(ctx, a, grantID)
-}
-
-// executeClaimed runs pre-execution checks, consumes the grant atomically and
-// calls the provider. The action must already be in StateExecuting (claimed).
+// executeClaimed runs checks and serialises consumption within this broker.
+// The action must already be in StateExecuting (claimed).
 func (b *Broker) executeClaimed(ctx context.Context, a *Action, grantID string) (*Action, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
 	b.mu.Lock()
 	a.Attempts++
 	b.mu.Unlock()
@@ -554,7 +756,7 @@ func (b *Broker) executeClaimed(ctx context.Context, a *Action, grantID string) 
 	var uses int
 	var why string
 	if ok {
-		gok, why = g.Matches(&a.Effective, a.ID, b.now())
+		gok, why = b.authorisedLocked(a, g)
 		uses = g.Uses
 	}
 	b.mu.Unlock()
@@ -575,7 +777,7 @@ func (b *Broker) executeClaimed(ctx context.Context, a *Action, grantID string) 
 	if err != nil {
 		return fail(StateBlocked, "target", "Stored intent unreadable.")
 	}
-	res, err := b.resolve(ctx, h, conn, intent, common, a.Effective.Proposer)
+	res, err := b.resolve(ctx, h, conn, intent, common, a.Effective.Binding)
 	if err != nil {
 		return fail(StateBlocked, "target", "Target could not be revalidated: "+err.Error())
 	}
@@ -612,37 +814,75 @@ func (b *Broker) executeClaimed(ctx context.Context, a *Action, grantID string) 
 		st := b.vault.Status(ctx)
 		return fail(StateBlocked, "credential", fmt.Sprintf("Credential unavailable from %s (%s); failing closed.", st.Backend, st.State))
 	}
+	defer clear(cred)
 	checks = append(checks, Check{Name: "credential", Status: "pass", Detail: "Credential resolved from vault handle (value never leaves the broker)."})
 
-	// 6. Atomically consume the grant.
+	// 6. Checks can block. Revocation and mode changes can win until the
+	// dispatch boundary; neither can return between a claim and provider entry.
 	b.mu.Lock()
-	if ok, why := g.Matches(&a.Effective, a.ID, b.now()); !ok {
+	epoch := b.modeEpoch
+	b.mu.Unlock()
+	res, err = b.resolve(ctx, h, conn, intent, common, a.Effective.Binding)
+	if err != nil || len(res.Mismatches) != 0 || res.Effective.Digest != a.Effective.Digest {
+		return fail(StateStale, "target", "Request could not be revalidated after checks; fresh review required.")
+	}
+	b.dispatch.RLock()
+	b.mu.Lock()
+	if reasons := b.policyCheckLocked(&a.Effective); len(reasons) != 0 {
 		b.mu.Unlock()
+		b.dispatch.RUnlock()
+		return fail(StateBlocked, "policy", reasons[0])
+	}
+	if ctx.Err() != nil || b.modeEpoch != epoch || b.conns[conn.ID].Mode != conn.Mode || !b.hooksCurrent(&a.Effective) {
+		b.mu.Unlock()
+		b.dispatch.RUnlock()
+		return fail(StateBlocked, "policy", "Request cancelled or policy changed during checks.")
+	}
+	if ok, why := b.authorisedLocked(a, g); !ok {
+		b.mu.Unlock()
+		b.dispatch.RUnlock()
 		return fail(StateBlocked, "consent", "Consent was consumed or revoked concurrently: "+why+".")
 	}
-	g.Uses++
-	b.saveGrantLocked(g)
-	a.Checks = checks
+	notify, err := b.claimLocked(a, g, checks)
 	b.mu.Unlock()
-	b.publishGrant(g)
+	if err != nil {
+		b.dispatch.RUnlock()
+		return nil, err
+	}
 
 	// 7. Execute once. Never auto-retry.
-	cctx, cancel := context.WithTimeout(ctx, b.ExecTimeout)
-	out := h.Execute(cctx, conn, a.Effective, cred)
-	cancel()
-	for i := range cred {
-		cred[i] = 0
-	}
+	out := func() Outcome {
+		defer b.dispatch.RUnlock()
+		// Storage can block too. A confirmed claim is never refunded or
+		// retried, even if we must now stop before entering the handler.
+		if ctx.Err() != nil || !b.now().Before(g.ExpiresAt) || !b.hooksCurrent(&a.Effective) {
+			return Outcome{Result: "failed", Detail: "Not sent: cancellation, expiry or changed hook after claim."}
+		}
+		cctx, cancel := context.WithTimeout(ctx, b.ExecTimeout)
+		defer cancel()
+		return h.Execute(cctx, conn, res.Effective, cred)
+	}()
+	notifyAudit(notify)
+	b.publishGrant(g)
 	out.At = b.now().UTC()
 	out.Simulated = a.Effective.Simulated
-	b.mu.Lock()
-	a.Outcome = &out
-	b.mu.Unlock()
 	state := map[string]string{"succeeded": StateSucceeded, "failed": StateFailed}[out.Result]
 	if state == "" {
-		state = StateUnknown
+		state, out.Result = StateUnknown, "unknown"
 	}
-	return b.finish(a, state, nil)
+	return b.complete(a, state, nil, &out)
+}
+
+func (b *Broker) hooksCurrent(e *Effective) bool {
+	if !slices.Equal(e.RequiredHooks, b.hooks.RequiredFor(e.Operation, b.org.RequireHooks[e.Operation])) {
+		return false
+	}
+	for _, h := range b.hooks.List() {
+		if contains(e.RequiredHooks, h.ID) && (!h.Approved || (h.Simulated && h.Mode != "" && h.Mode != hooks.Pass)) {
+			return false
+		}
+	}
+	return true
 }
 
 func revisionNote(rev string) string {
@@ -653,35 +893,48 @@ func revisionNote(rev string) string {
 }
 
 func (b *Broker) finish(a *Action, state string, reasons []string) (*Action, error) {
+	return b.complete(a, state, reasons, nil)
+}
+
+func (b *Broker) complete(a *Action, state string, reasons []string, out *Outcome) (*Action, error) {
 	b.mu.Lock()
 	a.State = state
+	a.Outcome = out
 	a.Reasons = append(a.Reasons, reasons...)
 	a.UpdatedAt = b.now().UTC()
-	b.saveActionLocked(a)
-	grantID := ""
-	if a.Decision != nil {
-		grantID = a.Decision.GrantID
-	}
-	b.mu.Unlock()
 	kind := state
-	if a.Outcome != nil && (state == StateSucceeded || state == StateFailed || state == StateUnknown) {
-		kind = "executed"
+	if a.Outcome != nil {
+		kind = "dispatch.outcome"
 	}
-	b.record(kind, "broker", a, grantID, reasons)
+	notify, err := b.commitLocked(b.evidence(kind, "broker", a, reasons), actionWrite(a))
+	if err != nil {
+		if out != nil {
+			b.unknown(a)
+		} else {
+			a.State = StateBlocked
+		}
+	}
+	snapshot := a.clone()
+	b.mu.Unlock()
+	notifyAudit(notify)
 	b.publish(a)
-	return b.Action(a.ID)
+	return &snapshot, err
 }
 
 func decodeIntent(op string, raw []byte) (any, Common, error) {
 	switch op {
 	case "github.review.approve":
 		var in ApproveIntent
-		err := json.Unmarshal(raw, &in)
-		return &in, in.Common, err
+		if err := schema.UnmarshalStrict(raw, schema.DefaultLimits, &in); err != nil {
+			return nil, Common{}, err
+		}
+		return &in, in.Common, in.Validate()
 	case "discord.message.publish":
 		var in PublishIntent
-		err := json.Unmarshal(raw, &in)
-		return &in, in.Common, err
+		if err := schema.UnmarshalStrict(raw, schema.DefaultLimits, &in); err != nil {
+			return nil, Common{}, err
+		}
+		return &in, in.Common, in.Validate()
 	}
 	return nil, Common{}, errors.New("unknown operation")
 }
@@ -690,45 +943,77 @@ func decodeIntent(op string, raw []byte) (any, Common, error) {
 
 // Revoke revokes a grant. Pending actions are unaffected (they hold no grant);
 // blocked actions bound to it can no longer be retried.
-func (b *Broker) Revoke(grantID, operator string) (*Grant, error) {
+func (b *Broker) Revoke(grantID string) (*Grant, error) {
+	if !b.sim {
+		return nil, ErrReadOnly
+	}
+	b.dispatch.Lock()
 	b.mu.Lock()
 	g, ok := b.grants[grantID]
 	if !ok {
 		b.mu.Unlock()
+		b.dispatch.Unlock()
 		return nil, ErrNotFound
 	}
-	if !g.Revoked {
-		g.Revoked, g.RevokedAt = true, b.now().UTC()
-		b.saveGrantLocked(g)
-	}
 	cp := *g
+	if !cp.Revoked {
+		cp.Revoked, cp.RevokedAt = true, b.now().UTC()
+	}
+	r := audit.Record{Kind: "revoked", Actor: b.operator.Principal, GrantID: g.ID, Operation: g.Operation, ConnectionID: g.ConnectionID, Destination: g.Destination, Simulated: g.Simulated}
+	notify, err := b.commitLocked(r, grantWrite(&cp))
+	if err == nil {
+		g.Revoked, g.RevokedAt = cp.Revoked, cp.RevokedAt
+	}
 	b.mu.Unlock()
-	b.audit.Append(audit.Record{Kind: "revoked", Actor: operator, GrantID: g.ID, Operation: g.Operation, ConnectionID: g.ConnectionID, Destination: g.Destination, Simulated: g.Simulated})
+	b.dispatch.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	notifyAudit(notify)
 	b.publishGrant(&cp)
 	return &cp, nil
 }
 
-// SetConnectionMode is an administrative change.
-func (b *Broker) SetConnectionMode(connID, mode, operator string) (*Connection, error) {
+func (b *Broker) validMode(mode string) bool {
 	switch mode {
-	case ModeReadOnly, ModeWriteOnly, ModeReadWrite, ModeDisabled:
-	default:
-		return nil, schema.Errf("mode", "unknown mode")
+	case ModeReadOnly, ModeDisabled:
+		return true
+	case ModeWriteOnly, ModeReadWrite:
+		return b.sim
 	}
+	return false
+}
+
+// SetConnectionMode is an administrative change.
+func (b *Broker) SetConnectionMode(connID, mode string) (*Connection, error) {
+	if !b.validMode(mode) {
+		return nil, schema.Errf("mode", "unsupported connection mode for this profile")
+	}
+	b.dispatch.Lock()
 	b.mu.Lock()
 	c, ok := b.conns[connID]
 	if !ok {
 		b.mu.Unlock()
+		b.dispatch.Unlock()
 		return nil, ErrNotFound
 	}
 	old := c.Mode
+	r := audit.Record{Kind: "admin.connection-mode", Actor: b.operator.Principal, ConnectionID: connID, ConnectionMode: mode, Reasons: []string{old + " → " + mode}, Simulated: c.Simulated}
+	notify, err := b.commitLocked(r, write{slot{"connection-mode", c.ID}, map[string]string{"ID": c.ID, "Mode": mode}})
+	if err != nil {
+		c.Mode = ModeDisabled
+		b.mu.Unlock()
+		b.dispatch.Unlock()
+		return nil, err
+	}
 	c.Mode = mode
-	b.persist.PutPolicy("connection-mode", c.ID, map[string]string{"ID": c.ID, "Mode": mode})
-	cp := *c
+	b.modeEpoch++
+	cp := c.clone()
 	b.mu.Unlock()
-	b.audit.Append(audit.Record{Kind: "admin.connection-mode", Actor: operator, ConnectionID: connID, Reasons: []string{old + " → " + mode}, Simulated: cp.Simulated})
+	b.dispatch.Unlock()
+	notifyAudit(notify)
 	b.hub.Publish("connections", b.Connections())
-	return &cp, nil
+	return &cp, err
 }
 
 // --- queries -----------------------------------------------------------------------
@@ -741,7 +1026,7 @@ func (b *Broker) Action(id string) (*Action, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
-	cp := *a
+	cp := a.clone()
 	return &cp, nil
 }
 
@@ -751,7 +1036,7 @@ func (b *Broker) Actions() []Action {
 	defer b.mu.Unlock()
 	out := make([]Action, 0, len(b.actions))
 	for _, a := range b.actions {
-		out = append(out, *a)
+		out = append(out, a.clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
@@ -775,7 +1060,7 @@ func (b *Broker) Connections() []Connection {
 	defer b.mu.Unlock()
 	out := make([]Connection, 0, len(b.connIDs))
 	for _, id := range b.connIDs {
-		out = append(out, *b.conns[id])
+		out = append(out, b.conns[id].clone())
 	}
 	return out
 }
@@ -784,18 +1069,10 @@ func (b *Broker) Connections() []Connection {
 func (b *Broker) Org() OrgPolicy {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.org
+	return b.org.clone()
 }
 
 // --- persistence & events -----------------------------------------------------------
-
-func (b *Broker) saveActionLocked(a *Action) {
-	_ = b.persist.PutPolicy("action", a.ID, a)
-}
-
-func (b *Broker) saveGrantLocked(g *Grant) {
-	_ = b.persist.PutPolicy("grant", g.ID, g)
-}
 
 func (b *Broker) publish(a *Action) {
 	if cp, err := b.Action(a.ID); err == nil {
@@ -812,17 +1089,4 @@ func (b *Broker) publishGrant(g *Grant) {
 
 func (b *Broker) publishHooks() {
 	b.hub.Publish("hooks", b.hooks.List())
-}
-
-func (b *Broker) record(kind, actor string, a *Action, grantID string, reasons []string) {
-	r := audit.Record{Kind: kind, Actor: actor, ActionID: a.ID, GrantID: grantID, Operation: a.Effective.Operation, ConnectionID: a.Effective.ConnectionID,
-		Account: a.Effective.Account, Destination: a.Effective.Destination, TargetRevision: a.Effective.TargetRevision, PayloadDigest: a.Effective.PayloadDigest(),
-		PayloadLength: len(a.Effective.Payload), PolicyVersion: b.Org().Version, Reasons: append([]string(nil), reasons...), Simulated: a.Effective.Simulated}
-	if a.Decision != nil {
-		r.Decision = a.Decision.Choice
-	}
-	if a.Outcome != nil && kind == "executed" {
-		r.Outcome, r.ProviderRequestID = a.Outcome.Result, a.Outcome.ProviderRequestID
-	}
-	_, _ = b.audit.Append(r)
 }

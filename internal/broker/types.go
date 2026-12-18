@@ -1,14 +1,14 @@
 // Package broker is the trusted execution broker: typed operations, connection
 // capabilities, organisation policy, consent grants, revalidation, required
-// hooks, credential resolution and audit. Agents and views can only propose;
-// only an authenticated operator decision (or a matching saved grant created by
-// one) can authorise, and every authorisation is rechecked just before execution.
+// hooks, credential resolution and audit. The paired operator alone can reuse
+// saved grants. Agent proposals require an independent, action-specific decision.
 package broker
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -88,6 +88,14 @@ func (c *Connection) CanRead() bool { return c.Mode == ModeReadOnly || c.Mode ==
 // CanWrite reports whether writes are permitted.
 func (c *Connection) CanWrite() bool { return c.Mode == ModeWriteOnly || c.Mode == ModeReadWrite }
 
+func (c Connection) clone() Connection {
+	c.ReadOps = slices.Clone(c.ReadOps)
+	c.WriteOps = slices.Clone(c.WriteOps)
+	c.Targets = slices.Clone(c.Targets)
+	c.Egress = slices.Clone(c.Egress)
+	return c
+}
+
 // OrgPolicy is administrator policy that always prevails over saved consent.
 type OrgPolicy struct {
 	Version            int                 `json:"version"`
@@ -97,6 +105,28 @@ type OrgPolicy struct {
 	// Processors lists model/agent processors and the most sensitive data
 	// classification each may receive.
 	Processors map[string]source.Classification `json:"processors"`
+	// FixtureRequest is a bootstrap consent for one exact in-process fixture
+	// registration. Never derive a grant from the processor ceiling alone.
+	FixtureRequest *FixtureRequestGrant `json:"-"`
+}
+
+func (p OrgPolicy) clone() OrgPolicy {
+	out := p
+	if p.FixtureRequest != nil {
+		g := *p.FixtureRequest
+		g.Scope = g.Scope.clone()
+		out.FixtureRequest = &g
+	}
+	out.DenyOperations = slices.Clone(p.DenyOperations)
+	out.RequireHooks = make(map[string][]string, len(p.RequireHooks))
+	for op, ids := range p.RequireHooks {
+		out.RequireHooks[op] = slices.Clone(ids)
+	}
+	out.Processors = make(map[string]source.Classification, len(p.Processors))
+	for id, class := range p.Processors {
+		out.Processors[id] = class
+	}
+	return out
 }
 
 // DataRef references an observed item used to compose a proposal.
@@ -113,10 +143,16 @@ type DataUse struct {
 	Classification source.Classification `json:"classification"`
 	Simulated      bool                  `json:"simulated"`
 	Collector      string                `json:"collector,omitempty"`
+	ConnectionID   string                `json:"connectionId,omitempty"`
+	Method         string                `json:"method,omitempty"`
+	Observation    string                `json:"observation,omitempty"`
 }
 
 // Effective is the fully resolved request shown to the operator and rechecked before execution.
 type Effective struct {
+	Binding           Binding               `json:"binding"`
+	PolicyVersion     int                   `json:"policyVersion"`
+	ContextDigest     string                `json:"contextDigest"`
 	Operation         string                `json:"operation"`
 	Family            Family                `json:"family"`
 	Title             string                `json:"title"`
@@ -142,11 +178,33 @@ type Effective struct {
 	Digest            string                `json:"digest"`
 }
 
-// ComputeDigest binds every material field.
-func (e *Effective) ComputeDigest() string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00", e.Operation, e.ConnectionID, e.Account, e.Tenant, e.DestinationID, e.TargetRevision, e.AudienceSize, e.Audience, e.Payload)
-	return hex.EncodeToString(h.Sum(nil))
+// Only closed, JSON-safe broker records are hashed here. No delimiter-dependent
+// field packing. Observations with fallible fields are encoded before hashing.
+func digest(domain string, value any) string {
+	raw, err := json.Marshal([]any{"ctrlaltdek/consent/v2", domain, value})
+	if err != nil {
+		panic(err) // programming error: unsupported broker record type
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// ComputeDigest binds the entire resolved request, not its own digest.
+func (e Effective) ComputeDigest() string {
+	e.Digest = ""
+	return digest("request", e)
+}
+
+// Only the text of a scoped channel post may vary. Changes to provenance,
+// audience, rationale, checks or other material facts require fresh consent.
+func (e Effective) scopeDigest() string {
+	e.Digest, e.Payload = "", ""
+	return digest("publish-scope", e)
+}
+
+func (e Effective) allowsSaved() bool {
+	return e.Binding.Origin == operatorOrigin && e.ProvenanceKnown &&
+		(e.MaxClassification == source.Public || e.MaxClassification == source.Internal)
 }
 
 // PayloadDigest hashes only the payload text.
@@ -164,11 +222,14 @@ type Check struct {
 
 // Decision records how an action was authorised or denied.
 type Decision struct {
-	By      string    `json:"by"`
-	At      time.Time `json:"at"`
-	Choice  string    `json:"choice"`
-	GrantID string    `json:"grantId,omitempty"`
-	Auto    bool      `json:"auto"`
+	By              string    `json:"by"`
+	At              time.Time `json:"at"`
+	Choice          string    `json:"choice"`
+	GrantID         string    `json:"grantId,omitempty"`
+	Auto            bool      `json:"auto"`
+	ActionID        string    `json:"actionId"`
+	EffectiveDigest string    `json:"effectiveDigest"`
+	GrantDigest     string    `json:"grantDigest,omitempty"`
 }
 
 // Outcome is the result of execution.
@@ -209,8 +270,29 @@ type Action struct {
 	Attempts       int       `json:"attempts"`
 }
 
+func (a Action) clone() Action {
+	a.Intent = slices.Clone(a.Intent)
+	a.Reasons = slices.Clone(a.Reasons)
+	a.AllowedChoices = slices.Clone(a.AllowedChoices)
+	a.Checks = slices.Clone(a.Checks)
+	a.Effective.Facts = slices.Clone(a.Effective.Facts)
+	a.Effective.Data = slices.Clone(a.Effective.Data)
+	a.Effective.RequiredHooks = slices.Clone(a.Effective.RequiredHooks)
+	if a.Decision != nil {
+		d := *a.Decision
+		a.Decision = &d
+	}
+	if a.Outcome != nil {
+		o := *a.Outcome
+		a.Outcome = &o
+	}
+	return a
+}
+
 // Grant is a saved or single-use consent.
 type Grant struct {
+	Binding           Binding               `json:"binding"`
+	ScopeDigest       string                `json:"scopeDigest,omitempty"`
 	ID                string                `json:"id"`
 	Kind              string                `json:"kind"`
 	CreatedAt         time.Time             `json:"createdAt"`
@@ -235,9 +317,18 @@ type Grant struct {
 	Simulated         bool                  `json:"simulated"`
 }
 
-// Active reports whether the grant can still be used.
+// termsDigest binds the immutable consent terms to the issuing decision.
+// Use count and revocation are checked separately against current state.
+func (g *Grant) termsDigest() string {
+	return digest("grant", []any{g.ID, g.ActionID, g.Kind, g.Binding, g.CreatedBy, g.MaxUses,
+		g.CreatedAt.UTC().Format(time.RFC3339Nano), g.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		g.PolicyVersion, g.EffectiveDigest, g.ScopeDigest})
+}
+
+// Active checks time and usage, not applicability to a particular request.
 func (g *Grant) Active(now time.Time) bool {
-	return !g.Revoked && now.Before(g.ExpiresAt) && g.Uses < g.MaxUses
+	return g.Binding.Principal != "" && g.CreatedBy == g.Binding.Principal &&
+		!g.Revoked && g.RevokedAt.IsZero() && !now.Before(g.CreatedAt) && now.Before(g.ExpiresAt) && g.Uses >= 0 && g.Uses < g.MaxUses
 }
 
 // Matches reports whether the grant covers the effective request and why not.
@@ -249,14 +340,19 @@ func (g *Grant) Matches(e *Effective, actionID string, now time.Time) (bool, str
 		return false, "grant expired"
 	case g.Uses >= g.MaxUses:
 		return false, "grant use limit reached"
+	case !g.Active(now) || g.ID == "" || g.Binding != e.Binding || g.PolicyVersion <= 0 || g.PolicyVersion != e.PolicyVersion ||
+		!g.Simulated || !e.Simulated || e.ContextDigest == "" || e.Digest != e.ComputeDigest():
+		return false, "grant identity, policy or request changed"
+	case g.Kind != GrantOnce && !e.allowsSaved():
+		return false, "saved consent is unavailable for this origin or provenance"
 	case g.Operation != e.Operation || g.ConnectionID != e.ConnectionID || g.Account != e.Account || g.DestinationID != e.DestinationID:
 		return false, "grant covers a different operation, account or destination"
-	case e.AudienceSize > g.AudienceSize:
-		return false, fmt.Sprintf("audience grew from %d to %d", g.AudienceSize, e.AudienceSize)
+	case g.Destination != e.Destination || e.AudienceSize != g.AudienceSize || g.MaxClassification != e.MaxClassification:
+		return false, "destination, audience or classification changed"
 	}
 	switch g.Kind {
 	case GrantOnce:
-		if g.ActionID != actionID || g.EffectiveDigest != e.Digest {
+		if actionID == "" || g.ActionID != actionID || g.MaxUses != 1 || g.EffectiveDigest != e.Digest {
 			return false, "single-use grant is bound to a different request"
 		}
 	case GrantExact:
@@ -264,11 +360,8 @@ func (g *Grant) Matches(e *Effective, actionID string, now time.Time) (bool, str
 			return false, "exact grant does not match this payload or target revision"
 		}
 	case GrantScoped:
-		if !e.ProvenanceKnown {
-			return false, "scoped grants never cover data of unknown provenance"
-		}
-		if source.ClassificationRank(e.MaxClassification) > source.ClassificationRank(g.MaxClassification) {
-			return false, "data classification exceeds the grant"
+		if e.Operation != "discord.message.publish" || g.ScopeDigest != e.scopeDigest() {
+			return false, "request falls outside the authorised scope"
 		}
 	default:
 		return false, "unknown grant kind"

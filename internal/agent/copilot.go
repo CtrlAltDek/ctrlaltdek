@@ -32,6 +32,9 @@ type Copilot struct {
 	Probe bool
 }
 
+// NewDisabledRunner exposes adapter status without any broker or view capability.
+func NewDisabledRunner() *Runner { return &Runner{adapter: Copilot{}} }
+
 // Info implements Adapter.
 func (c Copilot) Info(ctx context.Context) Info {
 	info := Info{ID: "copilot", Name: "GitHub Copilot", Transport: "Copilot SDK v2 (Go) or `copilot --acp` — not enabled",

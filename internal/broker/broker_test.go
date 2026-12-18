@@ -2,6 +2,7 @@ package broker_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -17,18 +18,54 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/fixture"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 )
 
 type memPolicy struct {
+	audit.MemoryPersister
 	mu   sync.Mutex
 	recs map[string]map[string]json.RawMessage
+	fail func(audit.Record) error
+}
+
+func (m *memPolicy) CommitPolicy(r audit.Record, changes []audit.Change) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fail != nil {
+		if err := m.fail(r); err != nil {
+			return err
+		}
+	}
+	for _, c := range changes {
+		var version [sha256.Size]byte
+		if raw := m.recs[c.Kind][c.ID]; raw != nil {
+			version = sha256.Sum256(raw)
+		}
+		if version != c.Before {
+			return errors.New("stale fixture write")
+		}
+	}
+	if _, err := m.AppendAudit(r); err != nil {
+		return err
+	}
+	for _, c := range changes {
+		if c.After != nil {
+			m.set(c.Kind, c.ID, c.After)
+		}
+	}
+	return nil
 }
 
 func (m *memPolicy) PutPolicy(kind, id string, v any) error {
 	b, _ := json.Marshal(v)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.set(kind, id, b)
+	return nil
+}
+
+func (m *memPolicy) set(kind, id string, b json.RawMessage) {
 	if m.recs == nil {
 		m.recs = map[string]map[string]json.RawMessage{}
 	}
@@ -36,7 +73,6 @@ func (m *memPolicy) PutPolicy(kind, id string, v any) error {
 		m.recs[kind] = map[string]json.RawMessage{}
 	}
 	m.recs[kind][id] = b
-	return nil
 }
 
 func (m *memPolicy) LoadPolicy(kind string) ([]json.RawMessage, error) {
@@ -50,6 +86,7 @@ func (m *memPolicy) LoadPolicy(kind string) ([]json.RawMessage, error) {
 }
 
 type env struct {
+	cfg   broker.Config
 	b     *broker.Broker
 	w     *fixture.World
 	v     *vault.Fixture
@@ -70,17 +107,31 @@ func setup(t *testing.T) *env {
 	}
 	hk := fixture.Hooks(w)
 	hk.Timeout = 100 * time.Millisecond
-	log, _ := audit.Open(&audit.MemoryPersister{})
 	pol := &memPolicy{}
-	e := &env{w: w, v: v, hk: hk, log: log, pol: pol}
+	e := &env{w: w, v: v, hk: hk, pol: pol}
 	e.sched = collect.NewScheduler(hub, func(source.Descriptor) (bool, string) { return true, "" }, nil)
-	b, err := broker.New(broker.Config{Connections: fixture.Connections(), Org: fixture.Org(), Handlers: []broker.Handler{fixture.ApproveHandler{W: w}, fixture.PublishHandler{W: w}},
-		Hooks: hk, Vault: v, Items: e.sched, Audit: log, Persist: pol, Hub: hub, Simulated: true})
+	e.cfg = broker.Config{Connections: fixture.Connections(), Org: fixture.Org(), Handlers: []broker.Handler{fixture.ApproveHandler{W: w}, fixture.PublishHandler{W: w}},
+		Identity: broker.FixtureIdentity{Installation: "fixture-install", Principal: "operator", ControlClient: "browser", Workspaces: []string{"personal", "release-team"},
+			Processor: broker.FixtureProcessor{ID: "registration-a", Provider: "fixture", Host: "host-a", Client: "client-a",
+				Principal: "agent-a", Account: "account-a", Workspace: "workspace-a", Evidence: "simulated",
+				TrustProfile: "trust-a", HandlingPolicy: "policy-a"}},
+		Hooks: hk, Vault: v, Items: e.sched, Persist: pol, Hub: hub, Simulated: true}
+	e.reload(t)
+	return e
+}
+
+func (e *env) reload(t *testing.T) {
+	t.Helper()
+	log, err := audit.Open(e.cfg.Persist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.log, e.cfg.Audit = log, log
+	b, err := broker.New(e.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.b = b
-	return e
 }
 
 func (e *env) refresh() {
@@ -95,7 +146,7 @@ func (e *env) refresh() {
 func (e *env) approve(t *testing.T, repo string, n int) *broker.Action {
 	t.Helper()
 	p, _ := e.w.PR(repo, n)
-	a, err := e.b.ProposeApprove(context.Background(), "agent:fake", &broker.ApproveIntent{Common: broker.Common{ConnectionID: "gh-fixture"}, Repo: repo, Number: n, HeadSHA: p.Head})
+	a, err := e.b.ProposeApprove(context.Background(), &broker.ApproveIntent{Common: broker.Common{ConnectionID: "gh-fixture"}, Repo: repo, Number: n, HeadSHA: p.Head})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +155,7 @@ func (e *env) approve(t *testing.T, repo string, n int) *broker.Action {
 
 func (e *env) publish(t *testing.T, channel, text string, refs ...broker.DataRef) *broker.Action {
 	t.Helper()
-	a, err := e.b.ProposePublish(context.Background(), "agent:fake", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture", DataRefs: refs}, ChannelID: channel, Text: text})
+	a, err := e.b.ProposePublish(context.Background(), &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture", DataRefs: refs}, ChannelID: channel, Text: text})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +164,7 @@ func (e *env) publish(t *testing.T, channel, text string, refs ...broker.DataRef
 
 func (e *env) decide(t *testing.T, a *broker.Action, choice string, uses int, ttl string) (*broker.Action, error) {
 	t.Helper()
-	return e.b.Decide(context.Background(), a.ID, "operator", broker.DecideRequest{Choice: choice, MaxUses: uses, TTL: ttl, EffectiveDigest: a.Effective.Digest})
+	return e.b.Decide(context.Background(), a.ID, broker.DecideRequest{Choice: choice, MaxUses: uses, TTL: ttl, EffectiveDigest: a.Effective.Digest})
 }
 
 func check(t *testing.T, a *broker.Action, want string) {
@@ -163,7 +214,7 @@ func TestChangedHeadRejected(t *testing.T) {
 
 	// A proposal carrying an outdated head is stale on arrival.
 	old := a.Effective.TargetRevision
-	b, err := e.b.ProposeApprove(context.Background(), "agent:fake", &broker.ApproveIntent{Common: broker.Common{ConnectionID: "gh-fixture"}, Repo: "fixture-org/evaxis", Number: 7, HeadSHA: old})
+	b, err := e.b.ProposeApprove(context.Background(), &broker.ApproveIntent{Common: broker.Common{ConnectionID: "gh-fixture"}, Repo: "fixture-org/evaxis", Number: 7, HeadSHA: old})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,18 +269,18 @@ func TestMissingVaultFailsClosedThenRecheck(t *testing.T) {
 	if g.Uses != 0 {
 		t.Fatal("grant consumed by a blocked execution")
 	}
-	if _, err := e.b.Retry(context.Background(), a.ID, "operator"); err != nil {
+	if _, err := e.b.Retry(context.Background(), a.ID); err != nil {
 		t.Fatal(err)
 	}
 	a2, _ := e.b.Action(a.ID)
 	check(t, a2, broker.StateBlocked)
 	e.v.SetState(vault.StateAvailable)
-	a3, err := e.b.Retry(context.Background(), a.ID, "operator")
+	a3, err := e.b.Retry(context.Background(), a.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check(t, a3, broker.StateSucceeded)
-	if _, err := e.b.Retry(context.Background(), a.ID, "operator"); !errors.Is(err, broker.ErrNotRetryable) {
+	if _, err := e.b.Retry(context.Background(), a.ID); !errors.Is(err, broker.ErrNotRetryable) {
 		t.Fatalf("retry after success: %v", err)
 	}
 }
@@ -250,12 +301,12 @@ func TestDestinationModes(t *testing.T) {
 	if !ok("gh-fixture") || !ok("mastodon-fixture") || ok("discord-fixture") || ok("x-fixture") {
 		t.Fatal("read capability mismatch for read-write/read-only/write-only/disabled")
 	}
-	if _, err := e.b.ProposePublish(context.Background(), "agent:fake", &broker.PublishIntent{Common: broker.Common{ConnectionID: "mastodon-fixture"}, ChannelID: "fx-releases", Text: "x"}); err == nil {
+	if _, err := e.b.ProposePublish(context.Background(), &broker.PublishIntent{Common: broker.Common{ConnectionID: "mastodon-fixture"}, ChannelID: "fx-releases", Text: "x"}); err == nil {
 		t.Fatal("read-only mastodon connection accepted a discord publish")
 	}
-	e.b.SetConnectionMode("discord-fixture", broker.ModeReadOnly, "operator")
+	e.b.SetConnectionMode("discord-fixture", broker.ModeReadOnly)
 	check(t, e.publish(t, "fx-releases", "x"), broker.StateDenied)
-	e.b.SetConnectionMode("discord-fixture", broker.ModeDisabled, "operator")
+	e.b.SetConnectionMode("discord-fixture", broker.ModeDisabled)
 	check(t, e.publish(t, "fx-releases", "x"), broker.StateDenied)
 }
 
@@ -289,15 +340,57 @@ func TestScopedGrantRevocation(t *testing.T) {
 	if !auto.Decision.Auto {
 		t.Fatal("expected auto decision")
 	}
-	if _, err := e.b.Revoke(first.Decision.GrantID, "operator"); err != nil {
+	if _, err := e.b.Revoke(first.Decision.GrantID); err != nil {
 		t.Fatal(err)
 	}
 	check(t, e.publish(t, "fx-releases", "three"), broker.StatePending)
 	// A policy change prevails over a valid saved grant.
 	e2 := setup(t)
 	e2.decide(t, e2.publish(t, "fx-releases", "one"), "scoped", 5, "8h")
-	e2.b.SetConnectionMode("discord-fixture", broker.ModeDisabled, "operator")
+	e2.b.SetConnectionMode("discord-fixture", broker.ModeDisabled)
 	check(t, e2.publish(t, "fx-releases", "two"), broker.StateDenied)
+}
+
+// Broker-level port of the inbound spike's saved-grant mutation test.
+func TestProposalNeverExecutesEvenWithMatchingSavedGrant(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	in := &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "seed"}
+	seed, err := e.b.ProposePublish(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := e.decide(t, seed, "scoped", 5, "8h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, first, broker.StateSucceeded)
+	in.Text = "operator control"
+	control, err := e.b.ProposePublish(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, control, broker.StateSucceeded)
+	in.Text = "agent draft"
+	receipt, err := e.b.AgentProposals().ProposePublish(ctx, "personal", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, err := e.b.Action(receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proposal.State != broker.StatePending || proposal.Decision != nil || len(e.w.Effects()) != 2 || e.b.Grants()[0].Uses != 2 {
+		t.Fatalf("agent proposal: state=%s effects=%d uses=%d; want pending, 2, 2", proposal.State, len(e.w.Effects()), e.b.Grants()[0].Uses)
+	}
+	done, err := e.decide(t, proposal, "once", 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, done, broker.StateSucceeded)
+	if len(e.w.Effects()) != 3 || done.Decision.Auto {
+		t.Fatal("expected one independently authorised effect")
+	}
 }
 
 func TestScopeBoundsEnforced(t *testing.T) {
@@ -329,12 +422,11 @@ func TestProvenanceRules(t *testing.T) {
 	}
 	restricted := e.publish(t, "fx-releases", "x", broker.DataRef{SourceID: "threat-model", ItemID: "tm-1"})
 	check(t, restricted, broker.StateDenied)
+	mixed := e.publish(t, "fx-releases", "x", broker.DataRef{SourceID: "advisories", ItemID: "unknown"}, broker.DataRef{SourceID: "threat-model", ItemID: "tm-1"})
+	check(t, mixed, broker.StateDenied)
 	public := e.publish(t, "fx-releases", "x", broker.DataRef{SourceID: "advisories", ItemID: "SIM-2026-0101"})
 	if !public.Effective.ProvenanceKnown || public.Effective.MaxClassification != "public" || len(public.AllowedChoices) != 4 {
 		t.Fatalf("public %+v %v", public.Effective, public.AllowedChoices)
-	}
-	if !e.b.TransferAllowed("agent:fake", "internal") || e.b.TransferAllowed("agent:fake", "restricted") || e.b.TransferAllowed("agent:unknown", "public") {
-		t.Fatal("transfer policy mismatch")
 	}
 }
 
@@ -343,7 +435,7 @@ func TestAmbiguousOutcomeNotRetried(t *testing.T) {
 	e.w.SetNextOutcome("ambiguous")
 	got, _ := e.decide(t, e.publish(t, "fx-releases", "x"), "once", 0, "")
 	check(t, got, broker.StateUnknown)
-	if _, err := e.b.Retry(context.Background(), got.ID, "operator"); !errors.Is(err, broker.ErrNotRetryable) {
+	if _, err := e.b.Retry(context.Background(), got.ID); !errors.Is(err, broker.ErrNotRetryable) {
 		t.Fatal("ambiguous outcome was retryable")
 	}
 }
@@ -370,16 +462,23 @@ func TestConcurrentDecisionsExecuteOnce(t *testing.T) {
 
 func TestConcurrentSavedGrantConsumption(t *testing.T) {
 	e := setup(t)
+	s := useSQLite(t, e, store.Config{Mode: store.Memory, Vault: vault.NewFixture()})
+	defer s.Close()
 	e.decide(t, e.publish(t, "fx-releases", "same"), "exact", 3, "1h")
 	var wg sync.WaitGroup
 	for i := 0; i < 24; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			e.b.ProposePublish(context.Background(), "agent:fake", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "same"})
+			e.b.ProposePublish(context.Background(), &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "same"})
 		}()
 	}
 	wg.Wait()
+	e.reload(t)
+	claims, err := s.LoadPolicy("dispatch-claim")
+	if err != nil || len(claims) != 3 {
+		t.Fatalf("claims=%d, err=%v", len(claims), err)
+	}
 	if n := len(e.w.Effects()); n != 3 {
 		t.Fatalf("exact grant with 3 uses produced %d effects", n)
 	}
@@ -396,27 +495,24 @@ func TestRestartMarksExecutingUnknown(t *testing.T) {
 	json.Unmarshal(b, &raw)
 	raw["state"] = broker.StateExecuting
 	e.pol.PutPolicy("action", a.ID, raw)
-	b2, err := broker.New(broker.Config{Connections: fixture.Connections(), Org: fixture.Org(), Hooks: e.hk, Vault: e.v, Items: e.sched, Audit: e.log, Persist: e.pol, Hub: events.NewHub(8, 8), Simulated: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := b2.Action(a.ID)
+	e.reload(t)
+	got, _ := e.b.Action(a.ID)
 	check(t, got, broker.StateUnknown)
 }
 
 func TestInvalidProposals(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
-	if _, err := e.b.ProposePublish(ctx, "admin", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "x"}); err == nil {
-		t.Fatal("accepted invalid proposer")
+	if _, err := (broker.ProposalSink{}).ProposePublish(ctx, "personal", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "x"}); err == nil {
+		t.Fatal("accepted unbound proposal sink")
 	}
-	if _, err := e.b.ProposePublish(ctx, "agent:fake", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "https://evil.example/webhook", Text: "x"}); err == nil {
+	if _, err := e.b.ProposePublish(ctx, &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "https://evil.example/webhook", Text: "x"}); err == nil {
 		t.Fatal("accepted URL as channel")
 	}
-	if _, err := e.b.ProposeApprove(ctx, "agent:fake", &broker.ApproveIntent{Common: broker.Common{ConnectionID: "gh-fixture"}, Repo: "fixture-org/evaxis", Number: 7, HeadSHA: "abc"}); err == nil {
+	if _, err := e.b.ProposeApprove(ctx, &broker.ApproveIntent{Common: broker.Common{ConnectionID: "gh-fixture"}, Repo: "fixture-org/evaxis", Number: 7, HeadSHA: "abc"}); err == nil {
 		t.Fatal("accepted short head SHA")
 	}
-	if _, err := e.b.ProposePublish(ctx, "agent:fake", &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-unregistered", Text: "x"}); err == nil {
+	if _, err := e.b.ProposePublish(ctx, &broker.PublishIntent{Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-unregistered", Text: "x"}); err == nil {
 		t.Fatal("accepted unknown channel")
 	}
 }

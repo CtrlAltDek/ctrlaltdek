@@ -232,6 +232,8 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, view.ErrExists), errors.Is(err, view.ErrDeleted), errors.Is(err, view.ErrLimit),
 		errors.Is(err, broker.ErrNotPending), errors.Is(err, broker.ErrDigestChanged), errors.Is(err, broker.ErrChoice), errors.Is(err, broker.ErrNotRetryable):
 		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, broker.ErrReadOnly):
+		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, agent.ErrDisabled):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 	default:
@@ -407,13 +409,13 @@ func (s *Server) register() {
 		return nil
 	})
 
-	// Review and publish families: proposals only; never execution.
+	// Paired operator requests may use matching saved consent.
 	s.handle("POST", "/v1/review/github/approve", "review", "Propose a PR approval bound to a reviewed head (requires consent)", sess, func(w http.ResponseWriter, r *http.Request) error {
 		var in broker.ApproveIntent
 		if err := decode(r, &in); err != nil {
 			return err
 		}
-		a, err := s.app.Broker.ProposeApprove(r.Context(), "operator", &in)
+		a, err := s.app.Broker.ProposeApprove(r.Context(), &in)
 		if err != nil {
 			return err
 		}
@@ -425,7 +427,7 @@ func (s *Server) register() {
 		if err := decode(r, &in); err != nil {
 			return err
 		}
-		a, err := s.app.Broker.ProposePublish(r.Context(), "operator", &in)
+		a, err := s.app.Broker.ProposePublish(r.Context(), &in)
 		if err != nil {
 			return err
 		}
@@ -439,7 +441,7 @@ func (s *Server) register() {
 		if err := decode(r, &req); err != nil {
 			return err
 		}
-		a, err := s.app.Broker.Decide(r.Context(), r.PathValue("id"), "operator", req)
+		a, err := s.app.Broker.Decide(r.Context(), r.PathValue("id"), req)
 		if err != nil {
 			return err
 		}
@@ -450,7 +452,7 @@ func (s *Server) register() {
 		if err := decode(r, &struct{}{}); err != nil {
 			return err
 		}
-		a, err := s.app.Broker.Retry(r.Context(), r.PathValue("id"), "operator")
+		a, err := s.app.Broker.Retry(r.Context(), r.PathValue("id"))
 		if err != nil {
 			return err
 		}
@@ -461,7 +463,7 @@ func (s *Server) register() {
 		if err := decode(r, &struct{}{}); err != nil {
 			return err
 		}
-		a, err := s.app.Broker.Cancel(r.PathValue("id"), "operator")
+		a, err := s.app.Broker.Cancel(r.PathValue("id"))
 		if err != nil {
 			return err
 		}
@@ -472,7 +474,7 @@ func (s *Server) register() {
 		if err := decode(r, &struct{}{}); err != nil {
 			return err
 		}
-		g, err := s.app.Broker.Revoke(r.PathValue("id"), "operator")
+		g, err := s.app.Broker.Revoke(r.PathValue("id"))
 		if err != nil {
 			return err
 		}
@@ -486,7 +488,7 @@ func (s *Server) register() {
 		if err := decode(r, &body); err != nil {
 			return err
 		}
-		c, err := s.app.Broker.SetConnectionMode(r.PathValue("id"), body.Mode, "operator")
+		c, err := s.app.Broker.SetConnectionMode(r.PathValue("id"), body.Mode)
 		if err != nil {
 			return err
 		}

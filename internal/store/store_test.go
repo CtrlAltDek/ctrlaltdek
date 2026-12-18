@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 )
@@ -51,10 +53,15 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	if err := s.PutObservations("gh-prs-"+sentinel, map[string]string{"title": "PR " + sentinel}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AppendAudit(map[string]string{"detail": "audit " + sentinel}); err != nil {
+	log, err := audit.Open(s)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PutPolicy("grant", "g-"+sentinel, map[string]string{"target": "#releases " + sentinel}); err != nil {
+	if _, err := log.Append(audit.Record{Kind: "audit", Reasons: []string{sentinel}}); err != nil {
+		t.Fatal(err)
+	}
+	grant, _ := json.Marshal(map[string]string{"target": "#releases " + sentinel})
+	if _, err := log.Commit(audit.Record{Kind: "granted", GrantID: "g-" + sentinel}, []audit.Change{{Kind: "grant", ID: "g-" + sentinel, After: grant}}); err != nil {
 		t.Fatal(err)
 	}
 	scan := func(stage string) {
@@ -123,6 +130,10 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	g, err := s2.LoadPolicy("grant")
 	if err != nil || len(g) != 1 {
 		t.Fatalf("policy: %v %v", g, err)
+	}
+	log, err = audit.Open(s2)
+	if err != nil || len(log.List(3)) != 2 || log.List(1)[0].GrantID != "g-"+sentinel {
+		t.Fatalf("mixed audit reload: %v", err)
 	}
 	s2.Close()
 }

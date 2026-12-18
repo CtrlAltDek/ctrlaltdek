@@ -165,6 +165,9 @@ func (s *Store) verifyAndPurge(rep *MigrationReport) error {
 	}
 	rows.Close()
 	for _, k := range kinds {
+		if k == policyAudit {
+			continue // Already verified and counted in the merged audit trail.
+		}
 		recs, err := s.LoadPolicy(k)
 		if err != nil {
 			return err
