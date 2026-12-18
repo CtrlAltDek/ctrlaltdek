@@ -27,29 +27,48 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 )
 
-// Config selects the runtime mode.
+// Config selects the runtime profile. The zero value is the default: a
+// fixture profile in process memory, offline and without credentials.
 type Config struct {
-	Fixture      bool
-	Store        store.Mode
-	Dir          string
-	StorageVault string // "fixture" | "os"
+	// Mode selects the profile: fixture (default) or live. The two never share
+	// storage, keys, caches, history, grants or event streams.
+	Mode  profile.Mode
+	Store store.Mode
+	// Dir is the runtime base directory for disk storage. Each mode's profile
+	// lives in its own subdirectory (see internal/profile).
+	Dir string
+	// StorageVault selects storage key custody: "fixture" (simulated, fixture
+	// memory stores only), "memory" (process memory, live memory stores only)
+	// or "os" (OS credential store, required for disk). Empty picks the default.
+	StorageVault string
+
+	// Fixture-only inputs.
 	ExtraSources int
 	Speed        time.Duration
 	WorldTick    time.Duration
 	Seed         int64
-	// HTTPSources optionally registers operator-configured, live, read-only HTTP
-	// sources (validated by httpsrc.Load). Nil means no outbound requests at all.
+
+	// Live-only inputs. HTTPSources registers operator-configured read-only
+	// HTTP sources (validated by httpsrc.Load); nil means no outbound requests.
+	// GitRepos registers operator-selected local repositories (read-only `git
+	// log`, no network).
 	HTTPSources *httpsrc.Config
-	// GitRepos optionally registers operator-selected local repositories (read-only `git log`, no network).
-	GitRepos []gitlocal.Repo
+	GitRepos    []gitlocal.Repo
+
+	// storageVault replaces key custody in package tests. It is unexported so
+	// no configuration file or flag can reach it.
+	storageVault vault.Vault
 }
 
 // App holds all components.
 type App struct {
-	Cfg          Config
+	Cfg Config
+	// Profile is the immutable identity of the running profile.
+	Profile      profile.Identity
 	Store        *store.Store
 	StorageVault vault.Vault
 	CredVault    vault.Vault
+	// FixtureVault and World exist only in the fixture profile.
 	FixtureVault *vault.Fixture
 	Hub          *events.Hub
 	Views        *view.Service
@@ -62,94 +81,210 @@ type App struct {
 	Started      time.Time
 }
 
-// Workspaces available in this build.
-var Workspaces = []string{"personal", "release-team"}
+// Workspaces per profile. Workspaces organise views; they are not a security
+// boundary within a profile.
+var (
+	FixtureWorkspaces = []string{"personal", "release-team"}
+	LiveWorkspaces    = []string{"personal"}
+)
 
-// ErrLiveModeUnavailable is returned when fixture mode is disabled.
-var ErrLiveModeUnavailable = errors.New("live mode is not available yet: real connectors remain disabled until approved test resources and security acceptance (see docs/RUNNING.md)")
+// ErrMixedInput reports configuration that mixes fixture and live inputs.
+var ErrMixedInput = errors.New("mixed fixture and live inputs")
 
-// New builds the application.
-func New(ctx context.Context, cfg Config) (*App, error) {
-	if !cfg.Fixture {
-		return nil, ErrLiveModeUnavailable
+// resolve applies defaults and rejects ambiguous or mixed configuration.
+func (cfg *Config) resolve() error {
+	if cfg.Mode == "" {
+		cfg.Mode = profile.Fixture
 	}
-	if cfg.Speed <= 0 {
-		cfg.Speed = time.Second
+	if _, err := profile.ParseMode(string(cfg.Mode)); err != nil {
+		return err
 	}
-	if cfg.WorldTick <= 0 {
-		cfg.WorldTick = 4 * cfg.Speed
-	}
-	a := &App{Cfg: cfg, Started: time.Now().UTC(), Hub: events.NewHub(2048, 512)}
-
-	switch cfg.StorageVault {
-	case "os":
-		a.StorageVault = vault.NewOS()
-	case "fixture", "":
-		if cfg.Store == store.Disk {
-			return nil, errors.New("disk storage requires the OS credential store (--vault os); a simulated vault cannot protect persistent data")
-		}
-		fv := vault.NewFixture()
-		a.StorageVault = fv
+	switch cfg.Store {
+	case "":
+		cfg.Store = store.Memory
+	case store.Memory, store.Disk:
 	default:
-		return nil, fmt.Errorf("unknown vault %q", cfg.StorageVault)
+		return fmt.Errorf("unknown storage %q", cfg.Store)
 	}
-	// Connector credentials in fixture mode always live in a separate simulated vault.
-	a.FixtureVault = vault.NewFixture()
-	a.CredVault = a.FixtureVault
-	if err := fixture.SeedCredentials(ctx, a.FixtureVault.Set); err != nil {
+	var foreign []string
+	if cfg.Mode == profile.Fixture {
+		if cfg.HTTPSources != nil {
+			foreign = append(foreign, "HTTP sources")
+		}
+		if len(cfg.GitRepos) > 0 {
+			foreign = append(foreign, "Git repositories")
+		}
+		if len(foreign) > 0 {
+			return fmt.Errorf("%w: %s read live data and cannot run in the fixture profile; register them on the live profile (--mode live, see docs/RUNNING.md)", ErrMixedInput, strings.Join(foreign, " and "))
+		}
+		if cfg.StorageVault == "memory" {
+			return fmt.Errorf("%w: the process-memory vault is for live memory storage; fixture memory storage uses the simulated vault", ErrMixedInput)
+		}
+		if cfg.Speed <= 0 {
+			cfg.Speed = time.Second
+		}
+		if cfg.WorldTick <= 0 {
+			cfg.WorldTick = 4 * cfg.Speed
+		}
+	} else {
+		if cfg.ExtraSources != 0 {
+			foreign = append(foreign, "synthetic fixture sources")
+		}
+		if cfg.Speed != 0 || cfg.WorldTick != 0 || cfg.Seed != 0 {
+			foreign = append(foreign, "fixture world settings")
+		}
+		if cfg.StorageVault == "fixture" {
+			foreign = append(foreign, "the simulated fixture vault")
+		}
+		if len(foreign) > 0 {
+			return fmt.Errorf("%w: %s belong to the fixture profile and cannot run in the live profile", ErrMixedInput, strings.Join(foreign, ", "))
+		}
+	}
+	switch cfg.StorageVault {
+	case "":
+		switch {
+		case cfg.Store == store.Disk:
+			cfg.StorageVault = "os"
+		case cfg.Mode == profile.Fixture:
+			cfg.StorageVault = "fixture"
+		default:
+			cfg.StorageVault = "memory"
+		}
+	case "os":
+	case "fixture", "memory":
+		if cfg.Store == store.Disk {
+			return errors.New("disk storage requires the OS credential store (--vault os); a simulated or process-memory vault cannot protect persistent data")
+		}
+	default:
+		return fmt.Errorf("unknown vault %q", cfg.StorageVault)
+	}
+	if cfg.Store == store.Disk && cfg.Dir == "" {
+		return errors.New("disk storage needs a runtime directory")
+	}
+	return nil
+}
+
+// New builds the application for one profile.
+func New(ctx context.Context, cfg Config) (*App, error) {
+	if err := cfg.resolve(); err != nil {
 		return nil, err
 	}
-
-	var err error
-	if cfg.Store == store.Disk && cfg.Dir == "" {
-		return nil, errors.New("disk storage needs a runtime directory")
+	a := &App{Cfg: cfg, Started: time.Now().UTC(), Hub: events.NewHub(2048, 512)}
+	switch {
+	case cfg.storageVault != nil:
+		a.StorageVault = cfg.storageVault
+	case cfg.StorageVault == "os":
+		a.StorageVault = vault.NewOS()
+	case cfg.StorageVault == "fixture":
+		a.StorageVault = vault.NewFixture()
+	default:
+		a.StorageVault = vault.NewEphemeral()
 	}
-	// Refuse a runtime directory inside a Git worktree before any identity file is written.
-	var id profile.Identity
-	dir := cfg.Dir
+
+	var dir string
+	var err error
 	if cfg.Store == store.Disk {
+		// Refuse a runtime directory inside a Git worktree before any identity file is written.
 		var base string
 		if base, err = filepath.Abs(cfg.Dir); err == nil {
 			if err = store.CheckOutsideWorktree(base); err == nil {
-				id, dir, err = profile.Open(base, profile.Fixture)
+				a.Profile, dir, err = profile.Open(base, cfg.Mode)
 			}
 		}
 	} else {
-		id, err = profile.Ephemeral(profile.Fixture)
+		a.Profile, err = profile.Ephemeral(cfg.Mode)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if a.Store, err = store.Open(ctx, store.Config{Mode: cfg.Store, Dir: dir, Vault: a.StorageVault, Profile: id}); err != nil {
+	if a.Store, err = store.Open(ctx, store.Config{Mode: cfg.Store, Dir: dir, Vault: a.StorageVault, Profile: a.Profile}); err != nil {
 		return nil, err
 	}
-	if a.Audit, err = audit.Open(a.Store); err != nil {
+	if err := a.wire(ctx); err != nil {
 		a.Store.Close()
 		return nil, err
 	}
-	a.World = fixture.NewWorld(cfg.Seed)
-	a.Hooks = fixture.Hooks(a.World)
+	return a, nil
+}
 
+func (a *App) wire(ctx context.Context) error {
+	var err error
+	if a.Audit, err = audit.Open(a.Store); err != nil {
+		return err
+	}
 	var b *broker.Broker
 	readable := func(d source.Descriptor) (bool, string) { return b.ReadAllowed(d) }
 	a.Sched = collect.NewScheduler(a.Hub, readable, func(id string, snap collect.Snapshot) error { return a.Store.PutObservations(id, snap) })
-	for _, r := range fixture.Sources(a.World, cfg.ExtraSources, cfg.Speed) {
-		a.Sched.Register(r.Desc, r.Collect)
-		var snap collect.Snapshot
-		if found, err := a.Store.GetObservations(r.Desc.ID, &snap); err == nil && found {
-			a.Sched.Seed(r.Desc.ID, snap)
+
+	fixtureMode := a.Profile.Mode == profile.Fixture
+	bc := broker.Config{Audit: a.Audit, Persist: a.Store, Hub: a.Hub, Items: a.Sched, Simulated: fixtureMode}
+	workspaces := LiveWorkspaces
+	var adapter agent.Adapter = agent.Copilot{}
+	if fixtureMode {
+		// Connector credentials in fixture mode always live in a separate simulated vault.
+		a.FixtureVault = vault.NewFixture()
+		a.CredVault = a.FixtureVault
+		if err := fixture.SeedCredentials(ctx, a.FixtureVault.Set); err != nil {
+			return err
+		}
+		a.World = fixture.NewWorld(a.Cfg.Seed)
+		a.Hooks = fixture.Hooks(a.World)
+		for _, r := range fixture.Sources(a.World, a.Cfg.ExtraSources, a.Cfg.Speed) {
+			a.register(r.Desc, r.Collect)
+		}
+		bc.Connections, bc.Org = fixture.Connections(), fixture.Org()
+		bc.Handlers = []broker.Handler{fixture.ApproveHandler{W: a.World}, fixture.PublishHandler{W: a.World}}
+		workspaces = FixtureWorkspaces
+		adapter = agent.Fake{}
+	} else {
+		a.CredVault = vault.None{Detail: "The live profile holds no connector credentials; its sources are credential-free and read-only."}
+		a.Hooks = hooks.NewRegistry()
+		if bc.Connections, err = a.registerLive(); err != nil {
+			return err
+		}
+		bc.Org = broker.OrgPolicy{Version: 1, DenyOperations: []string{}, RequireHooks: map[string][]string{}, Processors: map[string]source.Classification{}}
+	}
+	bc.Hooks, bc.Vault = a.Hooks, a.CredVault
+	if b, err = broker.New(bc); err != nil {
+		return err
+	}
+	a.Broker = b
+	if a.Views, err = view.NewService(a.Store, a.Sched, workspaces); err != nil {
+		return err
+	}
+	a.Views.OnChange(func(ws string, r view.Revision) {
+		a.Hub.Publish("view", map[string]any{"workspaceId": ws, "viewId": r.ViewID, "revision": r.Revision, "actor": r.Actor, "summary": r.Summary, "deleted": r.Deleted, "doc": r.Doc})
+	})
+	a.Audit.OnAppend(func(r audit.Record) { a.Hub.Publish("audit", r) })
+	if fixtureMode {
+		a.World.SetOnEffect(func() { a.Hub.Publish("fixture", a.FixtureState()) })
+		if err := a.seedViews(); err != nil {
+			return err
 		}
 	}
-	conns := fixture.Connections()
-	if cfg.HTTPSources != nil {
-		if err := cfg.HTTPSources.Validate(); err != nil {
-			a.Store.Close()
+	a.Agent = agent.NewRunner(adapter, a.Views, a.Broker, a.Sched, a.Audit)
+	return nil
+}
+
+// register adds a source and restores its cached snapshot from this profile's store.
+func (a *App) register(d source.Descriptor, fn collect.CollectFunc) {
+	a.Sched.Register(d, fn)
+	var snap collect.Snapshot
+	if found, err := a.Store.GetObservations(d.ID, &snap); err == nil && found {
+		a.Sched.Seed(d.ID, snap)
+	}
+}
+
+// registerLive registers the operator's read-only live sources and their connections.
+func (a *App) registerLive() ([]broker.Connection, error) {
+	conns := []broker.Connection{}
+	if c := a.Cfg.HTTPSources; c != nil {
+		if err := c.Validate(); err != nil {
 			return nil, err
 		}
-		for _, e := range cfg.HTTPSources.Sources {
+		for _, e := range c.Sources {
 			if _, dup := a.Sched.Descriptor(e.ID); dup {
-				a.Store.Close()
-				return nil, fmt.Errorf("http source %q collides with a built-in source id", e.ID)
+				return nil, fmt.Errorf("http source %q is registered twice", e.ID)
 			}
 			max := int64(e.MaxBytes)
 			if max == 0 {
@@ -157,58 +292,25 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			}
 			client, err := netguard.New(netguard.Policy{AllowedHosts: []string{e.Host()}, MaxBytes: max})
 			if err != nil {
-				a.Store.Close()
 				return nil, err
 			}
 			d := e.Descriptor()
-			a.Sched.Register(d, httpsrc.Collector(e, client))
-			var snap collect.Snapshot
-			if found, err := a.Store.GetObservations(d.ID, &snap); err == nil && found {
-				a.Sched.Seed(d.ID, snap)
-			}
+			a.register(d, httpsrc.Collector(e, client))
 			conns = append(conns, broker.Connection{ID: d.ConnectionID, Provider: "http", Title: e.Title + " (HTTP read)", Mode: broker.ModeReadOnly,
 				ReadOps: []string{"http.get"}, Egress: []string{e.Host()}, Simulated: false})
 		}
 	}
-	if len(cfg.GitRepos) > 0 {
-		for _, r := range cfg.GitRepos {
+	if len(a.Cfg.GitRepos) > 0 {
+		for _, r := range a.Cfg.GitRepos {
 			if _, dup := a.Sched.Descriptor(r.ID); dup {
-				a.Store.Close()
-				return nil, fmt.Errorf("git repo source %q is registered twice or collides with a built-in source", r.ID)
+				return nil, fmt.Errorf("git repo source %q is registered twice or collides with another source", r.ID)
 			}
-			d := r.Descriptor(time.Minute)
-			a.Sched.Register(d, gitlocal.Collector(r))
-			var snap collect.Snapshot
-			if found, err := a.Store.GetObservations(d.ID, &snap); err == nil && found {
-				a.Sched.Seed(d.ID, snap)
-			}
+			a.register(r.Descriptor(time.Minute), gitlocal.Collector(r))
 		}
 		conns = append(conns, broker.Connection{ID: gitlocal.ConnectionID, Provider: "git", Title: "Local Git (read)", Mode: broker.ModeReadOnly,
 			ReadOps: []string{"git.log.read"}, Egress: []string{}, Simulated: false})
 	}
-	b, err = broker.New(broker.Config{Connections: conns, Org: fixture.Org(),
-		Handlers: []broker.Handler{fixture.ApproveHandler{W: a.World}, fixture.PublishHandler{W: a.World}},
-		Hooks:    a.Hooks, Vault: a.CredVault, Items: a.Sched, Audit: a.Audit, Persist: a.Store, Hub: a.Hub, Simulated: true})
-	if err != nil {
-		a.Store.Close()
-		return nil, err
-	}
-	a.Broker = b
-	if a.Views, err = view.NewService(a.Store, a.Sched, Workspaces); err != nil {
-		a.Store.Close()
-		return nil, err
-	}
-	a.Views.OnChange(func(ws string, r view.Revision) {
-		a.Hub.Publish("view", map[string]any{"workspaceId": ws, "viewId": r.ViewID, "revision": r.Revision, "actor": r.Actor, "summary": r.Summary, "deleted": r.Deleted, "doc": r.Doc})
-	})
-	a.Audit.OnAppend(func(r audit.Record) { a.Hub.Publish("audit", r) })
-	a.World.SetOnEffect(func() { a.Hub.Publish("fixture", a.FixtureState()) })
-	if err := a.seedViews(); err != nil {
-		a.Store.Close()
-		return nil, err
-	}
-	a.Agent = agent.NewRunner(agent.Fake{}, a.Views, a.Broker, a.Sched, a.Audit)
-	return a, nil
+	return conns, nil
 }
 
 func (a *App) seedViews() error {
@@ -243,21 +345,23 @@ func (a *App) seedViews() error {
 	return err
 }
 
-// Start runs collectors, the fixture world and expiry until ctx ends.
+// Start runs collectors, the fixture world (fixture profile only) and expiry until ctx ends.
 func (a *App) Start(ctx context.Context) {
 	a.Sched.Run(ctx)
-	go func() {
-		t := time.NewTicker(a.Cfg.WorldTick)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				a.World.Advance()
+	if a.World != nil {
+		go func() {
+			t := time.NewTicker(a.Cfg.WorldTick)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					a.World.Advance()
+				}
 			}
-		}
-	}()
+		}()
+	}
 	go func() {
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
@@ -277,7 +381,11 @@ func (a *App) Close() error { return a.Store.Close() }
 
 // FixtureState is the fixture-lab view of the simulated world: the simulated
 // credential vault state, simulated provider effects and simulated hook modes.
+// It is nil outside the fixture profile.
 func (a *App) FixtureState() map[string]any {
+	if a.World == nil {
+		return nil
+	}
 	st := map[string]any{"vault": a.FixtureVault.Status(context.Background()).State, "effects": a.World.Effects()}
 	hm := map[string]string{}
 	for _, h := range a.Hooks.List() {
@@ -289,24 +397,33 @@ func (a *App) FixtureState() map[string]any {
 	return st
 }
 
-// Mode describes the running mode for the UI.
+// Mode describes the running profile for the UI.
 type Mode struct {
-	Fixture      bool         `json:"fixture"`
-	Label        string       `json:"label"`
-	Store        string       `json:"store"`
-	StorageVault vault.Status `json:"storageVault"`
-	CredVault    vault.Status `json:"credentialVault"`
-	Version      version.Info `json:"version"`
-	Started      time.Time    `json:"started"`
-	Egress       string       `json:"egress"`
-	LiveSources  []string     `json:"liveSources"`
+	Fixture      bool              `json:"fixture"`
+	Profile      profile.Mode      `json:"profile"`
+	ProfileID    profile.ProfileID `json:"profileId"`
+	Label        string            `json:"label"`
+	Store        string            `json:"store"`
+	StorageVault vault.Status      `json:"storageVault"`
+	CredVault    vault.Status      `json:"credentialVault"`
+	Version      version.Info      `json:"version"`
+	Started      time.Time         `json:"started"`
+	Egress       string            `json:"egress"`
+	LiveSources  []string          `json:"liveSources"`
 }
 
 // ModeInfo returns mode details.
 func (a *App) ModeInfo(ctx context.Context) Mode {
-	m := Mode{Fixture: a.Cfg.Fixture, Label: "Fixture mode — simulated data, no external effects", Store: string(a.Cfg.Store),
+	m := Mode{Fixture: a.Profile.Mode == profile.Fixture, Profile: a.Profile.Mode, ProfileID: a.Profile.Profile, Store: string(a.Cfg.Store),
 		StorageVault: a.StorageVault.Status(ctx), CredVault: a.CredVault.Status(ctx), Version: version.Get(), Started: a.Started,
-		Egress: "none (fixture mode performs no network requests)", LiveSources: []string{}}
+		LiveSources: []string{}}
+	if m.Fixture {
+		m.Label = "Fixture mode — simulated data, no external effects"
+		m.Egress = "none (fixture mode performs no network requests)"
+		return m
+	}
+	m.Label = "Live profile — operator-registered read-only sources; no agent, no provider writes"
+	m.Egress = "none (no HTTP sources registered)"
 	for _, r := range a.Cfg.GitRepos {
 		m.LiveSources = append(m.LiveSources, r.ID)
 	}
@@ -317,9 +434,6 @@ func (a *App) ModeInfo(ctx context.Context) Mode {
 			hosts = append(hosts, e.Host())
 		}
 		m.Egress = "read-only GET to operator-registered HTTP sources only: " + strings.Join(hosts, ", ")
-	}
-	if len(m.LiveSources) > 0 {
-		m.Label = "Fixture mode — simulated data and actions, except LIVE read-only sources; no external effects"
 	}
 	return m
 }

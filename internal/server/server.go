@@ -19,6 +19,8 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/events"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/version"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
@@ -87,7 +89,7 @@ type routeOpt struct {
 }
 
 func (s *Server) handle(method, path, family, desc string, opt routeOpt, h handlerFunc) {
-	if opt.fixture && !s.app.Cfg.Fixture {
+	if opt.fixture && s.app.Profile.Mode != profile.Fixture {
 		return
 	}
 	auth := "session"
@@ -250,7 +252,7 @@ func (s *Server) register() {
 	fx := routeOpt{fixture: true}
 
 	s.handle("GET", "/healthz", "health", "Liveness probe", pub, func(w http.ResponseWriter, r *http.Request) error {
-		writeJSON(w, 200, map[string]any{"ok": true, "version": version.Get().Version, "fixture": s.app.Cfg.Fixture})
+		writeJSON(w, 200, map[string]any{"ok": true, "version": version.Get().Version, "fixture": s.app.Profile.Mode == profile.Fixture, "mode": s.app.Profile.Mode})
 		return nil
 	})
 	s.handle("GET", "/{$}", "ui", "Browser client", pub, s.serveIndex)
@@ -576,11 +578,15 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	descs, states, items := s.app.Sched.Snapshot()
+	var examples any = []string{}
+	if s.app.Profile.Mode == profile.Fixture {
+		examples = agent.Examples
+	}
 	writeJSON(w, 200, map[string]any{
-		"cursor": cursor, "mode": s.app.ModeInfo(ctx), "workspaces": s.app.Views.Workspaces(), "workspaceId": ws,
+		"cursor": cursor, "stream": s.app.Hub.Stream(), "mode": s.app.ModeInfo(ctx), "workspaces": s.app.Views.Workspaces(), "workspaceId": ws,
 		"views": views, "viewSummaries": summaries, "sources": descs, "states": states, "items": items,
 		"actions": s.app.Broker.Actions(), "grants": s.app.Broker.Grants(), "connections": s.app.Broker.Connections(),
-		"hooks": s.app.Hooks.List(), "org": s.app.Broker.Org(), "agent": s.app.Agent.Info(ctx), "agentExamples": agent.Examples,
+		"hooks": s.app.Hooks.List(), "org": s.app.Broker.Org(), "agent": s.app.Agent.Info(ctx), "agentExamples": examples,
 		"harnesses": agent.DetectHarnesses(), "counters": map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()},
 		"audit": s.app.Audit.List(50), "fixture": s.app.FixtureState(),
 	})
@@ -592,13 +598,15 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 	if !ok {
 		return errors.New("streaming unsupported")
 	}
+	var stream string
 	var last int64
 	if v := r.Header.Get("Last-Event-ID"); v != "" {
-		last, _ = strconv.ParseInt(v, 10, 64)
+		stream, last, _ = events.ParseWireID(v)
 	} else if v := r.URL.Query().Get("cursor"); v != "" {
+		stream = r.URL.Query().Get("stream")
 		last, _ = strconv.ParseInt(v, 10, 64)
 	}
-	sub, backlog, resync := s.app.Hub.Subscribe(last)
+	sub, backlog, resync := s.app.Hub.Resume(stream, last)
 	defer s.app.Hub.Unsubscribe(sub)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -608,7 +616,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 		fmt.Fprintf(w, "event: resync\ndata: {}\n\n")
 	}
 	for _, ev := range backlog {
-		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+		fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", s.app.Hub.WireID(ev.ID), ev.Type, ev.Data)
 	}
 	fl.Flush()
 	keep := time.NewTicker(15 * time.Second)
@@ -627,7 +635,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 				}
 				return nil
 			}
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", s.app.Hub.WireID(ev.ID), ev.Type, ev.Data)
 			fl.Flush()
 		case <-counters.C:
 			b, _ := json.Marshal(map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()})

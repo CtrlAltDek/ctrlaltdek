@@ -25,6 +25,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/gitlocal"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/server"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -35,10 +36,11 @@ import (
 const usage = `CtrlAltDek — give your agents a screen of their own without giving them control of yours.
 
 Usage:
-  ctrlaltdek serve   [flags]   Run the broker and browser client (fixture mode)
+  ctrlaltdek serve   [flags]   Run the broker and browser client (fixture profile by default)
   ctrlaltdek pairing-token <socket>  Request one fresh code from a local broker
   ctrlaltdek doctor  [flags]   Report platform capabilities (credential store, runtime dir, agents)
-  ctrlaltdek routes            Print the activity route and egress manifest (JSON)
+  ctrlaltdek routes  [--mode]  Print the activity route and egress manifest (JSON)
+  ctrlaltdek migrate-profile --runtime-dir <dir>  Move a pre-profile disk store into the fixture profile
   ctrlaltdek version           Print build information
 
 Run 'ctrlaltdek <command> -h' for flags.
@@ -62,7 +64,9 @@ func main() {
 	case "doctor":
 		err = doctor(os.Args[2:], os.Stdout)
 	case "routes":
-		err = routes(os.Stdout)
+		err = routes(os.Args[2:], os.Stdout)
+	case "migrate-profile":
+		err = migrateProfile(os.Args[2:], os.Stdout)
 	case "version", "--version", "-v":
 		b, _ := json.MarshalIndent(version.Get(), "", "  ")
 		fmt.Println(string(b))
@@ -89,15 +93,15 @@ func serve(args []string) error {
 	allowNonLoopback := fs.Bool("allow-nonloopback", false, "permit binding a non-loopback address (pairing is still required)")
 	var hosts multiFlag
 	fs.Var(&hosts, "allow-host", "additional exact Host header value accepted (repeatable), e.g. gaia.local:7317")
-	fixtureMode := fs.Bool("fixture", true, "fixture mode: simulated sources and outcomes, no external effects")
+	modeFlag := fs.String("mode", "fixture", "profile: fixture (offline simulation, the default) or live (operator-registered read-only sources only)")
 	storeMode := fs.String("store", "memory", "runtime storage: memory or disk")
-	dir := fs.String("runtime-dir", "", "runtime data directory for --store disk (default: platform app-data dir)")
-	vaultKind := fs.String("vault", "", "storage key custody: fixture (memory only) or os (OS credential store)")
+	dir := fs.String("runtime-dir", "", "runtime base directory for --store disk; each profile uses its own subdirectory (default: platform app-data dir)")
+	vaultKind := fs.String("vault", "", "storage key custody: fixture (fixture memory only), memory (live memory only) or os (OS credential store; required for disk)")
 	var gitRepos multiFlag
-	fs.Var(&gitRepos, "git-repo", "local Git repository to read commit metadata from (repeatable; read-only, no network)")
-	httpSources := fs.String("http-sources", "", "operator config file registering live read-only HTTP JSON/RSS/Atom sources (default: none, no egress)")
-	extra := fs.Int("fixture-sources", 0, "additional synthetic fixture sources (benchmarks)")
-	speed := fs.Duration("fixture-speed", time.Second, "fixture collector interval unit")
+	fs.Var(&gitRepos, "git-repo", "live profile: local Git repository to read commit metadata from (repeatable; read-only, no network)")
+	httpSources := fs.String("http-sources", "", "live profile: operator config file registering read-only HTTP JSON/RSS/Atom sources (default: none, no egress)")
+	extra := fs.Int("fixture-sources", 0, "fixture profile: additional synthetic sources (benchmarks)")
+	speed := fs.Duration("fixture-speed", time.Second, "fixture profile: collector interval unit")
 	tokenFile := fs.String("pairing-token-file", "", "also write the pairing token to this file (mode 0600)")
 	pairSocket := fs.String("pairing-socket", "", "issue codes on demand via a private Unix socket instead of printing a startup link")
 	logLevel := fs.String("log-level", "warn", "log level: debug, info, warn, error")
@@ -121,13 +125,14 @@ func serve(args []string) error {
 		return fmt.Errorf("refusing to listen on non-loopback address %s without --allow-nonloopback", host)
 	}
 	mode := store.Mode(*storeMode)
-	vk := *vaultKind
-	if vk == "" {
-		vk = "fixture"
-		if mode == store.Disk {
-			vk = "os"
-		}
+	pmode, err := profile.ParseMode(*modeFlag)
+	if err != nil {
+		return err
 	}
+	if err := checkModeFlags(fs, pmode); err != nil {
+		return err
+	}
+	vk := *vaultKind
 	rd := *dir
 	if mode == store.Disk && rd == "" {
 		if rd, err = store.DefaultDir(); err != nil {
@@ -151,7 +156,11 @@ func serve(args []string) error {
 		}
 		repos = append(repos, r)
 	}
-	a, err := app.New(ctx, app.Config{Fixture: *fixtureMode, Store: mode, Dir: rd, StorageVault: vk, ExtraSources: *extra, Speed: *speed, Seed: 2026, HTTPSources: hs0, GitRepos: repos})
+	cfg := app.Config{Mode: pmode, Store: mode, Dir: rd, StorageVault: vk, HTTPSources: hs0, GitRepos: repos}
+	if pmode == profile.Fixture {
+		cfg.ExtraSources, cfg.Speed, cfg.Seed = *extra, *speed, 2026
+	}
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -178,7 +187,7 @@ func serve(args []string) error {
 	a.Start(ctx)
 	v := version.Get()
 	fmt.Printf("CtrlAltDek %s (%s) — %s\n", v.Version, v.Platform, a.ModeInfo(ctx).Label)
-	fmt.Printf("Storage: %s", mode)
+	fmt.Printf("Profile: %s %s · storage: %s", a.Profile.Mode, a.Profile.Profile, mode)
 	if mode == store.Disk {
 		fmt.Printf(" at %s", a.Store.Dir)
 	}
@@ -214,14 +223,54 @@ func serve(args []string) error {
 	return nil
 }
 
-func routes(w io.Writer) error {
-	a, err := app.New(context.Background(), app.Config{Fixture: true, Store: store.Memory})
+// checkModeFlags rejects explicitly set flags that belong to the other profile.
+func checkModeFlags(fs *flag.FlagSet, m profile.Mode) error {
+	foreign := map[string]profile.Mode{"fixture-sources": profile.Fixture, "fixture-speed": profile.Fixture, "http-sources": profile.Live, "git-repo": profile.Live}
+	var bad []string
+	fs.Visit(func(f *flag.Flag) {
+		if owner, ok := foreign[f.Name]; ok && owner != m {
+			bad = append(bad, "--"+f.Name+" ("+string(owner)+" profile only)")
+		}
+	})
+	if len(bad) > 0 {
+		return fmt.Errorf("%w in the %s profile: %s", app.ErrMixedInput, m, strings.Join(bad, ", "))
+	}
+	return nil
+}
+
+func routes(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("routes", flag.ExitOnError)
+	modeFlag := fs.String("mode", "fixture", "profile whose default route manifest to print: fixture or live")
+	fs.Parse(args)
+	m, err := profile.ParseMode(*modeFlag)
+	if err != nil {
+		return err
+	}
+	a, err := app.New(context.Background(), app.Config{Mode: m, Store: store.Memory})
 	if err != nil {
 		return err
 	}
 	defer a.Close()
 	srv := server.New(a, web.Static(), server.Options{})
 	b, _ := json.MarshalIndent(srv.Manifest(), "", "  ")
+	_, err = fmt.Fprintln(w, string(b))
+	return err
+}
+
+// migrateProfile moves a pre-profile disk store into the fixture profile. It
+// only runs when the operator asks for it, against the directory they name.
+func migrateProfile(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("migrate-profile", flag.ExitOnError)
+	dir := fs.String("runtime-dir", "", "runtime base directory holding the pre-profile store (required)")
+	fs.Parse(args)
+	if *dir == "" {
+		return errors.New("migrate-profile: --runtime-dir is required; it is never inferred")
+	}
+	rep, err := store.MigrateLegacy(context.Background(), *dir, vault.NewOS())
+	if err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
 	_, err = fmt.Fprintln(w, string(b))
 	return err
 }
@@ -266,9 +315,10 @@ func doctor(args []string, w io.Writer) error {
 	caps := []map[string]string{
 		{"capability": "encrypted storage (memory)", "status": "available"},
 		{"capability": "encrypted storage (disk)", "status": statusIf(vs.State == vault.StateAvailable, "available", "blocked: OS credential store "+vs.State)},
-		{"capability": "fixture mode", "status": "available"},
-		{"capability": "live read: local Git (--git-repo)", "status": statusIf(gitErr == nil, "available (opt-in; read-only, no network)", "unavailable: git not on PATH")},
-		{"capability": "live read: HTTP JSON/RSS/Atom (--http-sources)", "status": statusIf(!netguard.ProxyConfigured(), "available (opt-in; allowlisted public HTTPS GET only)", "blocked: proxy environment set (unsupported, fails closed)")},
+		{"capability": "fixture profile (default)", "status": "available (offline; simulated sources, agent, vault and outcomes)"},
+		{"capability": "live profile (--mode live)", "status": "available (opt-in; separate storage, keys and history; read-only sources only, no agent or provider writes)"},
+		{"capability": "live read: local Git (--mode live --git-repo)", "status": statusIf(gitErr == nil, "available (opt-in; read-only, no network)", "unavailable: git not on PATH")},
+		{"capability": "live read: HTTP JSON/RSS/Atom (--mode live --http-sources)", "status": statusIf(!netguard.ProxyConfigured(), "available (opt-in; allowlisted public HTTPS GET only)", "blocked: proxy environment set (unsupported, fails closed)")},
 		{"capability": "live GitHub reads and provider writes", "status": "disabled (awaiting approved test resources and credentials)"},
 		{"capability": "agent: Copilot", "status": "disabled (pending credential custody and isolation approval)"},
 	}
