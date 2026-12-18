@@ -1,36 +1,61 @@
 # ADR 0003 — Agent transport and the Copilot adapter
 
-Status: accepted (fake agent) / **Copilot adapter disabled pending operator decision**, December 2026.
+Status: **accepted for the simulated adapter only** (December 2026).
+**Proposed revision** for outbound integration, 18 December 2026. Live transport
+remains disabled. This does not approve credentials, installs, billing or tests.
 
 ## Context
 
-M1 asks for a Copilot adapter using a verified, documented transport, with real capability checks and a fake-agent fallback. The agent must be able to edit views and propose actions, but must never hold provider credentials, execute tools, approve its own proposals or reach the network directly.
+The original plan targeted Copilot first and contemplated passing a dedicated
+token to a worker. That live path was **not** accepted. Retain the provider-neutral
+contract and permanent offline fixture mode. Propose broker-only custody instead,
+with [inbound MCP](0007-inbound-mcp-interface.md) as an equal, independent path.
+Neither transport must ship before the other.
 
 ## Agent contract (implemented)
 
 `internal/agent` defines a transport-independent contract:
 
-- **Input:** operator prompt, the current view documents, source metadata, and items the policy allows the processor to see. Restricted items are withheld from processors whose ceiling is lower (`OrgPolicy.Processors`), and each transfer is audited (`model.transfer`).
-- **Output:** a closed JSON schema (`message`, `createView`, `patch`, `proposals[]`, `usage`), decoded strictly (unknown fields, duplicate keys and case variants rejected). View changes go through the same typed, revisioned patch service as the operator. Proposals become broker actions that need trusted consent.
+- **Input:** [the runner](../../internal/agent/agent.go) filters items against `OrgPolicy.Processors`, not prompts, channels, identifiers, views or source metadata. It attempts `model.transfer` before submission without enforcing append success. This is neither whole-request authorisation nor evidence of delivery.
+- **Output:** a closed JSON schema (`message`, `createView`, `patch`, `proposals[]`, `usage`), decoded strictly (unknown fields, duplicate keys and case variants rejected). View changes use the revisioned view service. Fixture proposals can match saved grants; that behaviour is **not** the proposed live boundary.
 - **Fake adapter:** deterministic, offline, clearly labelled `SIMULATED`, with adversarial examples (schema injection, secret exfiltration).
 
-## Copilot findings (verified against current documentation, December 2026)
+- **Detection:** [Copilot.Submit](../../internal/agent/copilot.go) returns `ErrDisabled`. An installed binary or optional version probe proves neither identity nor containment.
 
-- The official SDK is `github.com/microsoft/copilot-sdk/go/v2` (v2.0.15, GA). Transports: in-process JSON-RPC (default), spawned stdio/TCP, or an external runtime over TCP; it does not search `PATH`. `copilot --acp` serves ACP over stdio.
-- Zero-tool sessions are possible (`ModeEmpty` with a non-nil empty allowlist; a nil list is rejected). Structured output (`SendAndWait[T]`) is experimental, and decoding is not schema validation, so CtrlAltDek's strict decoder stays authoritative.
-- Cancelling a deadline stops waiting but does not stop the agent; `session.Abort` is required.
-- **Authentication** is resolved from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, then stored OAuth or `gh` credentials. The CLI stores credentials in the OS keychain but **falls back to plaintext under `~/.copilot`**. `UseLoggedInUser=false` disables ambient discovery. Fine-grained PATs need the Copilot Requests permission.
-- Local CLI flags relevant to isolation include `--available-tools`, `--excluded-tools`, `--deny-tool`, `--disable-builtin-mcps`, `--no-custom-instructions`, `--no-ask-user`, `--output-format json`, `--sandbox` and `--usage-output-file`. There is no `--headless`.
+## Offline evidence: subscription inference blocked for the evaluated pair
 
-## Decision
+The spike used [Microsoft Copilot Go SDK v2.0.15](https://github.com/microsoft/copilot-sdk/releases/tag/v2.0.15),
+[runtime 1.0.128](https://github.com/github/copilot-cli/releases/tag/v1.0.128),
+[protocol 4](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/go/sdk_protocol_version.go)
+in fresh network-denied Linux amd64 containers. Under **no GitHub/Copilot
+credential in the worker and no direct worker network**, the documented
+subscription flow was not feasible:
 
-1. Ship the agent-independent contract and the fake adapter now.
-2. Detect Copilot (and Codex, Claude Code, Cursor, Gemini, Antigravity) on `PATH` without executing them; `doctor --probe-agents` runs only `--version` with an empty environment.
-3. **Keep the Copilot adapter disabled.** Enabling it needs two decisions by the operator, because both are security-material:
-   - **Credential custody:** no ambient tokens (environment, `gh`, or the CLI's plaintext fallback). A dedicated token, held in the OS keychain under CtrlAltDek's control and passed only to the isolated worker.
-   - **Isolation:** a worker started with an empty tool allowlist, built-in MCPs disabled, no custom instructions, no network except the model endpoint, a scrubbed environment, and enforced abort on timeout, proven by tests in which the agent attempts tool use, file access and egress.
-4. When approved, implement via the SDK's spawned-stdio transport with `UseLoggedInUser=false`, keeping the strict output decoder and transfer policy unchanged.
+- Without credentials a session could open, but a turn was signed out. A local model catalogue did not establish entitlement.
+- Inert token variants delivered a value to the runtime; validation or managed telemetry preparation attempted GitHub access outside model callbacks. [Token provision](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/go/github_token_provider.go) returns a token or cancellation, not broker-held delegation. [Proxy selection](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/go/network.go) could refuse, not complete, the exchange.
+- None of ten subscription scenarios reached an HTTP or WebSocket model callback. Two keyless synthetic BYOK controls with CAPI off reached deny stubs. A refused WebSocket open led to HTTP fallback; [unset handlers may forward](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/go/copilot_request_handler.go).
+
+No live inference, entitlement, post-login behaviour, cost or production sandbox
+was verified. This does **not** exclude other documented subscription-backed
+transports or future versions. Reopen this route only with evidence for the
+entire supported flow, including discovery, authentication, renewal, mandatory
+policy and telemetry, under unchanged isolation. No private API emulation.
+
+## Proposed outbound boundary
+
+Evaluate [BYOK](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/docs/auth/byok.md)
+as a separate opt-in candidate, not an automatic fallback. Prefer the smallest
+documented bounded API that meets the contract. For an SDK-based candidate:
+
+1. Provision dependencies separately. Verify provenance, redistribution terms, signatures, pinned digests and protocol compatibility before execution. No installer, first-run download, auto-update, login or temporary network exception in the job.
+2. Confine the SDK helper **and** spawned stdio runtime from process creation. One disposable unprivileged job, immutable executables, private bounded pipes and volatile scratch; no host mounts, ambient credentials, desktop, vault, control API, shell, service sockets or direct network. Disable discovery, inherited instructions, extensions, memory, tools and MCP; deny permissions independently. A shared runtime, CLI flags or an in-process SDK cannot substitute for isolation.
+3. Apply the [common transfer and dispatch rules](../ARCHITECTURE.md#whole-message-transfer). Authorise discovery separately. Treat callbacks as hostile requests for a typed job operation, never as URLs or headers to relay. Only the broker reconstructs the approved payload, fixes the endpoint and wire model, enforces policy, network route and spend, and injects the vault-held key. Deny unapproved transports, redirects, substitutions and retries across protocols. The [GET guard](0005-live-read-connectors.md) is not an inference client.
+4. Bound time, CPU, memory, process tree, frames and bytes from startup through teardown. On cancellation, denial, revocation or timeout close dispatch, cancel broker I/O, attempt bounded session abort, reap descendants, discard late output and erase scratch. Stopping a wait does not stop the worker or reverse a charge.
+5. Validate original result bytes, combinations, IDs and revisions before mutation. Only the [granted view service or proposal interface](../ARCHITECTURE.md#who-may-change-what) may receive results. Record provider usage separately from advisory model text; unknown cost is not zero.
 
 ## Consequences
 
-The M1 exit criterion "live test proves … the chosen supported Copilot adapter" stays open until the operator approves custody and isolation and provides a test account. `doctor` reports `agent: Copilot — disabled (pending credential custody and isolation approval)`.
+An unsupported worker disables only that profile. Apply the
+[capability gates](../THREAT-MODEL.md#capability-gates) before any live claim.
+The [personalised Dek](../../ROADMAP.md) needs one verified agent route, not
+Copilot, a model key or a specific operating system.

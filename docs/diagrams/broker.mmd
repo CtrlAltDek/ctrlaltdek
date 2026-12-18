@@ -1,0 +1,12 @@
+flowchart TD
+    U["Operator browser"] --> C["Trusted control listener"]
+    H["External agent host"] <--> M["MCP listener"]
+    C --> B["Broker policy and consent"]
+    M <-->|calls and gated replies| B
+    B <-->|bounded job| W["Isolated outbound worker"]
+    B -->|authorised request| P["Model endpoint"]
+    B <-->|scoped reads| R["Registered collectors"]
+    B <--> V["View service"]
+    B <--> L["Protected ledger"]
+    B --> K["OS vault and required checks"]
+    B -->|separate decision| D["Destination adapter"]
