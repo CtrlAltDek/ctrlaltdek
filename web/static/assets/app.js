@@ -986,7 +986,8 @@ function consentCard(a) {
     });
     kids.push(h("div", { class: "choices" }, buttons));
     if (saves) kids.push(h("div", { class: "save-opts" }, h("span", { class: "muted" }, "Saved grants:"), uses, ttl));
-    if (!a.allowedChoices.includes("scoped") && e.operation.includes("publish")) kids.push(h("div", { class: "small muted" }, "Scoped grants are unavailable for this request (unknown provenance or restricted data)."));
+    if (e.binding?.origin === "fixture-agent") kids.push(h("div", { class: "small muted" }, "Agent proposals require a separate decision each time. Saved grants do not apply."));
+    else if (!a.allowedChoices.includes("scoped") && e.operation.includes("publish")) kids.push(h("div", { class: "small muted" }, "Scoped grants are unavailable for this request (unknown provenance or restricted data)."));
   } else if (a.state === "blocked") {
     kids.push(
       h(
@@ -1115,7 +1116,7 @@ function renderGrants() {
 
 function renderConnections() {
   const panel = $("panel-connections");
-  const modes = ["disabled", "read-only", "write-only", "read-write"];
+  const modes = S.mode?.fixture ? ["disabled", "read-only", "write-only", "read-write"] : ["disabled", "read-only"];
   setKids(panel, 
     h("p", { class: "small muted" }, "Read and write capability is separate per connection. Credentials stay in the broker's vault and are never sent to the browser or agents."),
     ...S.connections.map((c) =>

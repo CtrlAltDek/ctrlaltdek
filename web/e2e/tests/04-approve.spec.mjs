@@ -18,7 +18,7 @@ test.describe("PR approval requires trusted consent bound to the reviewed head",
     await expect(c).toContainText("Required hooks: review-policy, secret-scan");
     await expect(c.locator(".data-uses")).toContainText("forge-prs/");
     await expect(c.locator(".digest")).toContainText("digest ");
-    await expect(c.getByRole("button")).toHaveText(["Allow once", "Allow & save exact", "Deny"]);
+    await expect(c.getByRole("button")).toHaveText(["Allow once", "Deny"]);
 
     await c.getByRole("button", { name: "Allow once" }).click();
     await expect(c).toHaveCount(0);

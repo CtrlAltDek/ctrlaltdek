@@ -125,7 +125,7 @@ type Runner struct {
 	adapter   Adapter
 	processor string
 	views     *view.Service
-	broker    *broker.Broker
+	proposals broker.ProposalSink
 	sched     *collect.Scheduler
 	audit     *audit.Log
 	calls     atomic.Int64
@@ -133,10 +133,9 @@ type Runner struct {
 	MaxOutput int
 }
 
-// NewRunner creates a runner for an adapter identified as processor "agent:<id>".
-func NewRunner(a Adapter, views *view.Service, b *broker.Broker, s *collect.Scheduler, l *audit.Log) *Runner {
-	id := a.Info(context.Background()).ID
-	return &Runner{adapter: a, processor: "agent:" + id, views: views, broker: b, sched: s, audit: l, Timeout: 30 * time.Second, MaxOutput: 32 << 10}
+// NewRunner wires the only enabled adapter to its fixture-only proposal sink.
+func NewRunner(a Fake, views *view.Service, proposals broker.ProposalSink, s *collect.Scheduler, l *audit.Log) *Runner {
+	return &Runner{adapter: a, processor: "agent:fake", views: views, proposals: proposals, sched: s, audit: l, Timeout: 30 * time.Second, MaxOutput: 32 << 10}
 }
 
 // Calls returns the number of agent invocations (never incremented by refreshes).
@@ -158,7 +157,7 @@ func (r *Runner) BuildRequest(ws, viewID, prompt string) (Request, int, error) {
 	for _, d := range descs {
 		req.Sources = append(req.Sources, SourceInfo{ID: d.ID, Title: d.Title, Kind: string(d.Kind)})
 		for _, it := range items[d.ID] {
-			if !r.broker.TransferAllowed(r.processor, it.Provenance.Classification) {
+			if !r.proposals.TransferAllowed(it.Provenance.Classification) {
 				withheld++
 				continue
 			}
@@ -184,7 +183,7 @@ func (r *Runner) Run(ctx context.Context, ws, viewID, prompt string) (*Result, e
 		}
 	}
 	info := r.adapter.Info(ctx)
-	if !info.Enabled {
+	if !info.Enabled || r.processor == "" {
 		return nil, ErrDisabled
 	}
 	req, withheld, err := r.BuildRequest(ws, viewID, prompt)
@@ -235,13 +234,13 @@ func (r *Runner) Run(ctx context.Context, ws, viewID, prompt string) (*Result, e
 		out.Proposals = out.Proposals[:3]
 	}
 	for _, p := range out.Proposals {
-		var a *broker.Action
+		var a *broker.ProposalReceipt
 		var err error
 		switch {
 		case p.Operation == "github.review.approve" && p.Approve != nil && p.Publish == nil:
-			a, err = r.broker.ProposeApprove(ctx, actor, p.Approve)
+			a, err = r.proposals.ProposeApprove(ctx, ws, p.Approve)
 		case p.Operation == "discord.message.publish" && p.Publish != nil && p.Approve == nil:
-			a, err = r.broker.ProposePublish(ctx, actor, p.Publish)
+			a, err = r.proposals.ProposePublish(ctx, ws, p.Publish)
 		default:
 			err = schema.Errf("proposals", "unsupported or malformed operation %q", p.Operation)
 		}
@@ -250,7 +249,7 @@ func (r *Runner) Run(ctx context.Context, ws, viewID, prompt string) (*Result, e
 			continue
 		}
 		res.ActionIDs = append(res.ActionIDs, a.ID)
-		res.Applied = append(res.Applied, fmt.Sprintf("Proposed %s → %s (%s)", a.Effective.Title, a.Effective.Destination, a.State))
+		res.Applied = append(res.Applied, fmt.Sprintf("Proposed %s → %s (%s)", a.Title, a.Destination, a.State))
 	}
 	return res, nil
 }

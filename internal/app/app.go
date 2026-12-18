@@ -219,7 +219,6 @@ func (a *App) wire(ctx context.Context) error {
 	fixtureMode := a.Profile.Mode == profile.Fixture
 	bc := broker.Config{Audit: a.Audit, Persist: a.Store, Hub: a.Hub, Items: a.Sched, Simulated: fixtureMode}
 	workspaces := LiveWorkspaces
-	var adapter agent.Adapter = agent.Copilot{}
 	if fixtureMode {
 		// Connector credentials in fixture mode always live in a separate simulated vault.
 		a.FixtureVault = vault.NewFixture()
@@ -233,9 +232,12 @@ func (a *App) wire(ctx context.Context) error {
 			a.register(r.Desc, r.Collect)
 		}
 		bc.Connections, bc.Org = fixture.Connections(), fixture.Org()
+		bc.Identity = broker.FixtureIdentity{Installation: string(a.Profile.Profile), Principal: "operator", ControlClient: "fixture-browser", Workspaces: FixtureWorkspaces,
+			Processor: broker.FixtureProcessor{ID: "fake-v1", Provider: "fixture", Host: "in-process", Client: "fake-runner",
+				Principal: "fixture-agent", Account: "fixture-account", Workspace: "fixture-workspace", Evidence: "simulated",
+				TrustProfile: "local-fixture", HandlingPolicy: "no-egress-v1"}}
 		bc.Handlers = []broker.Handler{fixture.ApproveHandler{W: a.World}, fixture.PublishHandler{W: a.World}}
 		workspaces = FixtureWorkspaces
-		adapter = agent.Fake{}
 	} else {
 		a.CredVault = vault.None{Detail: "The live profile holds no connector credentials; its sources are credential-free and read-only."}
 		a.Hooks = hooks.NewRegistry()
@@ -261,8 +263,10 @@ func (a *App) wire(ctx context.Context) error {
 		if err := a.seedViews(); err != nil {
 			return err
 		}
+		a.Agent = agent.NewRunner(agent.Fake{}, a.Views, a.Broker.AgentProposals(), a.Sched, a.Audit)
+	} else {
+		a.Agent = agent.NewDisabledRunner()
 	}
-	a.Agent = agent.NewRunner(adapter, a.Views, a.Broker, a.Sched, a.Audit)
 	return nil
 }
 

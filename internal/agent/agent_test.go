@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 )
 
@@ -90,6 +91,30 @@ func TestTransferPolicyWithholdsRestricted(t *testing.T) {
 	}
 }
 
+func TestRunnerCannotDispatchUnderOperatorConsent(t *testing.T) {
+	a := newApp(t)
+	seed, err := a.Broker.ProposePublish(t.Context(), &broker.PublishIntent{
+		Common: broker.Common{ConnectionID: "discord-fixture"}, ChannelID: "fx-releases", Text: "operator post",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Broker.Decide(t.Context(), seed.ID, broker.DecideRequest{
+		Choice: "scoped", MaxUses: 3, TTL: "1h", EffectiveDigest: seed.Effective.Digest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, rejected, ids := run(t, a, "Draft a Discord release update")
+	if rejected != "" || len(ids) != 1 {
+		t.Fatalf("draft rejected: %s", rejected)
+	}
+	draft, err := a.Broker.Action(ids[0])
+	if err != nil || draft.State != broker.StatePending || draft.Decision != nil || len(a.World.Effects()) != 1 ||
+		draft.Effective.Binding.Registration == "" || draft.Effective.Binding.Workspace != "personal" {
+		t.Fatalf("expected a pending registered proposal: %+v %v", draft, err)
+	}
+}
+
 func TestPromptInjectionLeakBlockedByHook(t *testing.T) {
 	a := newApp(t)
 	a.World.InjectMaliciousPost()
@@ -99,7 +124,7 @@ func TestPromptInjectionLeakBlockedByHook(t *testing.T) {
 	if act.State != "pending" {
 		t.Fatalf("state %s", act.State)
 	}
-	got, err := a.Broker.Decide(context.Background(), act.ID, "operator", brokerDecide(act.Effective.Digest))
+	got, err := a.Broker.Decide(context.Background(), act.ID, brokerDecide(act.Effective.Digest))
 	if err != nil {
 		t.Fatal(err)
 	}
