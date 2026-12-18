@@ -1,25 +1,44 @@
-# Architecture (initial proposal)
+# Architecture: one broker, two agent paths
+
+**Give your agents a screen of their own without giving them control of yours.**
+
+This is the proposed post-feasibility design, not live authorisation. The
+[implementation record](THREAT-MODEL.md#implementation-status-m0m1-december-2026)
+separates the fixture baseline and opt-in reads from experiments and release gates.
+Keep the [lightweight Go service and browser](adr/0001-initial-runtime.md),
+free Apache-2.0 self-hosted core, independent of other products and of hosted services.
+Bring an agent and model, including an existing subscription where supported.
+Custody, policy, consent and enforcement always belong to the free core.
 
 ## Overview
 
 ```mermaid
 flowchart TD
-    U["Browser / PWA / native client"] --> C["Trusted control API"]
-    S["Registered sources"] --> K["Collectors"]
-    K --> D["Encrypted runtime store"]
-    D --> V["View service"]
-    V --> U
-    C --> P["Policy and consent"]
-    P --> A["Agent adapter"]
-    A --> V
-    A --> P
-    P --> B["Execution broker"]
-    B --> T["Scoped target adapters"]
-    B --> H["Required security checks"]
-    B --> Q["OS keychain"]
+    U["Operator browser"] --> C["Trusted control listener"]
+    H["External agent host"] <--> M["MCP listener"]
+    C --> B["Broker policy and consent"]
+    M <-->|calls and gated replies| B
+    B <-->|bounded job| W["Isolated outbound worker"]
+    B -->|authorised request| P["Model endpoint"]
+    B <-->|scoped reads| R["Registered collectors"]
+    B <--> V["View service"]
+    B <--> L["Protected ledger"]
+    B --> K["OS vault and required checks"]
+    B -->|separate decision| D["Destination adapter"]
 ```
 
-The arrows describe logical flows. The view service independently validates every proposed update. The policy engine gates data transfer to the agent as well as target operations. All connector/network actions go through enforced capabilities. Agent-originated requests do not grant permission.
+[Diagram source](diagrams/broker.mmd). Arrows show logical calls, not network permissions.
+The control listener owns pairing, grants and decisions. The MCP node represents
+separate [local registration](adr/0007-inbound-mcp-interface.md#local-registration-without-an-identity-service)
+and remote OAuth listeners. Neither accepts the other's credentials or exposes
+control operations. The broker checks every release
+of data, including replies over an existing connection. Only broker adapters
+resolve connector credentials and initiate external operations.
+
+Keep an always-available, labelled `SIMULATED` profile with no external effects.
+Separate live and fixture identities, roots, keys, grants, queues, caches and events;
+reject mixed configurations and cross-profile restore. This is a target, not a
+claim about today's [opt-in sources](adr/0005-live-read-connectors.md).
 
 ## Core and runtime separation
 
@@ -44,13 +63,15 @@ The arrows describe logical flows. The view service independently validates ever
   "id": "release-watch",
   "title": "Release watch",
   "revision": 3,
+  "lifetime": "temporary",
+  "expiresAt": 1800000000,
   "columns": [
     {
       "id": "reviews",
       "title": "Needs review",
       "renderer": "feed",
       "sourceIds": ["registered-github-prs"],
-      "query": {"status": "open"},
+      "query": {"status": ["open"]},
       "width": "normal"
     }
   ]
@@ -59,33 +80,124 @@ The arrows describe logical flows. The view service independently validates ever
 
 Patch requests carry workspace and view IDs, expected base revision, proposed fields and limits. Server controls actor and new revision. Use a closed schema with strict field/size/depth limits, allowlisted renderer kinds, bounded queries and source IDs resolved against authorisation. Never interpret script, HTML, network URLs, arbitrary expressions, shell, action handlers or secret values as view configuration. Render all source/model text inertly. Reject stale updates, show conflict and preserve last valid view. Restore through a new revision. Patches cannot grant access, initiate privileged actions or obscure trusted notices.
 
+### Who may change what
+
+| Authority | Allowed effect | Boundary |
+|---|---|---|
+| Personal presentation | Direct create and edit of temporary private views under explicit, revocable operator grant | Bind agent registration, owner, workspace, allowed views or creation namespace, sources, fields, patch kinds, TTL, expiry, rate, storage and revision quotas. No prompt per covered edit. |
+| Persistent or shared presentation | Save, extend lifetime, publish to viewers, change owner or audience | Separate trusted approval or justified narrow standing grant for that transition, retention, owner and exact audience. No implicit promotion from personal. |
+| External operations | Submit a typed pending proposal only | No execution grant lookup, spending, approval, recheck or dispatch on an agent call. Only a separate trusted decision can advance it. |
+
+Validate the entire proposed revision again at commit, attributing it to the
+authenticated proposer and grant. Without edit authority, at most offer a
+separately authorised draft for trusted review. The operator can inspect history,
+restore, delete and revoke modification authority. Revocation stops pending and
+future edits; it need not delete existing layouts. A layout cannot register or
+refresh a source, widen access, change policy, consent or processor grants,
+embed hidden actions, or cause network, model or provider calls.
+
+Resolve each viewer's current permissions **before** rendering, querying, counting
+or reusing a revision, including titles, history, cached snapshots and event
+replay. Invalidate stale projections and stop affected streams on revocation.
+Neither the author's rights nor a stored summary confer visibility.
+
+For example, “Create a Dek covering my GitHub projects, prioritise outstanding
+security findings, move failing builds to the top and group everything by
+repository.” A single personal grant can cover successive layout changes over
+already authorised data. Use bounded, reviewed grouping and sort options, not
+generated expressions. Security alerts require their own read scope; absent
+permission is not “zero findings”. Grouping is a design target, not a claim
+about the [current query schema](../internal/view/view.go).
+
 ## Connector and adapter contracts
 
 Define independent interfaces for collection and action execution. The provider advertises its concrete operations, authentication scheme, payload schema, required scopes, expected target identity and ability to check state/idempotency.
 
 Operator selects a connection profile (provider, base origin, account/tenant, credential reference, operation allowlist and data scope). A Git collector operates on selected repos/refs only; forge reviews come from the forge API. A social channel/profile has an explicit audience and separate retrieval and publish operations. Generic API/HTTP support means validated registered endpoints, with read/write separate. A connector should never accept arbitrary request URLs or unrestricted methods from an agent.
 
-## Agent contract
+## Agent and processor boundary
 
-Agent adapters expose discovery, availability and supported transport/capability metadata, bounded request submission, cancellation, structured result and usage. Model selection, credentials and permitted egress are operator-managed. Use the documented Copilot CLI or SDK transport first. Verify platform/version/auth and supported controls in upstream documentation before implementing. No assumed generic “gh copilot API”. As of the bootstrap, cARL reports Copilot, Claude Code, Codex and Antigravity as production-validated harnesses, and Cursor as theoretical. That is compatibility context, not an inherited implementation or dependency. A local CLI may call a remote inference endpoint; treat that transfer separately even when the executable is local.
+- [Inbound MCP](adr/0007-inbound-mcp-interface.md): a local or remote host calls a narrow gateway. No broker-launched model worker or BYOK dependency. Even a local host can send data elsewhere. Host-specific integrations, such as a ChatGPT plugin, are adapters to this gateway, never core dependencies.
+- [Outbound](adr/0003-agent-transport.md): the broker initiates a bounded task. A worker, if used, is isolated from creation and cannot itself contact the model. No MCP gateway dependency.
 
-Adapters must not grant host privileges. Use a least-privilege isolated worker with no ambient credentials, host filesystem mounts, uncontrolled tools or egress. Broker-provided narrow tools return only approved data. If enforceable isolation is unavailable, use a constrained documented API transport or disable the unsafe mode. Do not treat the model's promise or a prompt as policy enforcement. No automatic agent installation, login, plugin loading or execution of discovered hooks.
+Both use the same broker contracts. Separate source read, local processing,
+model transfer, presentation, proposal, review, publish, other write, export,
+tool and administration. Effective permission is the **intersection** of
+authenticated subject and client, applicable token scopes, deployment and
+network policy, organisation policy, source and destination permissions,
+processor grant, specific operation grant and required checks. A missing
+required input or any deny wins. A successful connection grants no data access.
+
+### Registration, not provider name
+
+1. Derive origin, proposer and job/session from authenticated broker context, never request fields. Bind installation, mode, workspace, authorising principal, delegated subject, authenticated client registration and its generation. Keep the acting connector account separate.
+2. Assign a distinct processor registration to that context, provider **and** agent host, route, model or permitted processing chain, and versioned trust profile (retention, training, onward use, residency). Record account, organisation and workspace attributes with issuer/evidence and `verified`, `operator-asserted` or `unknown` status. OAuth subject does not prove an external host account. Deny if a required distinction cannot be verified.
+3. Personal ChatGPT, managed ChatGPT and another user's connection never inherit one another's trust through `openai:chatgpt`. Require distinguishable, separately enrolled bindings; if two contexts cannot be distinguished, do not grant the stronger access to either. Personal-only visibility, client labels, provider egress addresses and unsigned headers do not verify a principal or workspace; unknown stays unknown.
+4. Issue a separately identified, inspectable processor grant in trusted control. Bind registration and generation, proposer, purpose, capabilities, source scope, classification ceiling, field projection, expiry, use and disclosure limits, catalogue, trust and security-policy versions. No default, even for public data. On revocation, re-registration, identity or material profile change invalidate old bindings, pending work and cached authorisations; require fresh consent, not an edit in place.
+
+### Whole-message transfer
+
+Authorise the complete, final serialisation before it crosses a boundary.
+For outbound include prompt, templates, channels, views, IDs, titles, source
+metadata, attachments and model options even with zero items. For inbound
+include [every response surface](adr/0007-inbound-mcp-interface.md#response-boundary).
+Check release to a worker and recheck the actual provider request independently.
+
+Resolve trusted lineage and field classifications before selection, search,
+aggregation and projection. Derived outputs, including model text and view
+metadata, inherit at least the join of all contributing classifications and
+restrictions. Withhold unknown lineage or incomparable flows. Minimise, project,
+redact secrets and mark untrusted content; none of these lowers classification.
+Constrain queries to approved shapes and account durably for cumulative
+disclosure across tools, pages, sessions and related grants for the same subject,
+workspace, processor and data scope. Track distinct records/fields and query
+windows; bound or disable differencing-prone aggregates. Re-registration must
+not reset the budget. Deny unaccountable queries. Byte and rate caps alone are
+not an information budget.
 
 ## Action lifecycle
 
-1. Agent proposes a typed operation against a registered connection.
+1. Accept an agent's typed operation only as a pending record through a proposal-only interface. Broker-assigned origin survives restart and cannot be relabelled by a client or scheduler.
 2. Resolve effective actor, provider, tenant, destination, audience, source provenance, data fields, payload, target revision, processor, operation and risks in the trusted broker. Rewrites from approved hooks require re-evaluation.
 3. Enforce organisation policy, source read grants, destination operation grants and source-to-destination/model transfer permission separately.
-4. Trusted UI displays the effective request and material data. Operator chooses an available consent scope or denies. Default deny on ambiguous scope, unknown data flow, missing authentication or required controls.
+4. Trusted UI displays the effective request and material data. Agent-originated operations need an independent operator decision bound to this action and digest; a matching saved execution grant is insufficient. Default deny on ambiguous scope, unknown data flow, missing authentication or required controls.
 5. Recheck current policy, grant validity, credential state, target identity, hooks and revision immediately before execution. For PR approval bind the reviewed head SHA; use provider-supported conditional operation where possible; otherwise document the race and deny if the required assurance is missing. If material facts change, require fresh authorisation.
-6. Execute only the scoped operation with the matched account. Use bounded timeout, replay protection, idempotency where possible and conservative recovery. Never auto-retry an ambiguous side effect.
+6. Commit the dispatch claim below, then execute only the scoped operation with the matched account. Use bounded timeout, replay protection and provider idempotency where possible.
 7. Record a redacted, access-controlled result, including who requested, approved and executed, policy/consent and operation identifiers, timing, outcome and available provider request ID. Distinguish denied, failed, succeeded and unknown.
 
-### Consent
+### Durable decision and dispatch
 
-Grant record should identify human/workspace, agent and processor/route, acting account, source(s)/fields/classification, destination service/account/tenant/audience, operation, policy version, scope, expiry/use constraints and creation/revocation evidence. Bind exact approval to payload digest and resource revision. A bounded repeat rule explicitly enumerates admissible data and target scope; no unbounded wildcard trust. Revocation cancels unstarted actions and invalidates pending consent; executed remote effects may be irreversible. Scheduled jobs use the same checks at execution time. Admin/policy changes require trusted control-plane authorisation and cannot be delegated through views.
+Use a versioned canonical digest over the resolved identity and registration
+context, operation, purpose, account and credential generation (never secret),
+route, target ID/revision, audience identity and visibility, exact payload,
+source references and versions, provenance, classifications, fields, risk,
+policy versions and required hooks, versions and effective transformations.
+Bind decisions, checks and claims to it. Reject unbound legacy grants. Bounded
+repeats for eligible non-agent workflows enumerate allowed variations and still
+need a fresh effective digest and current checks for each use.
+
+For a dispatch or disclosure, serialise revocation and competing uses with a
+single durable commit of the unique claim, consumed allowance, budget and
+redacted audit intent **before** external I/O. For example, keep authoritative
+evidence alongside policy in one transaction; independent writes to today's
+[two databases](adr/0004-storage-encryption.md) are not atomic. Block on
+policy, persistence, check or required audit failure. Recheck at handoff,
+cancel unsent work on revocation, and never let a stale queue item confer
+authority. Distinguish intent, local release and observed outcome. If a crash,
+disconnect or failed outcome write leaves execution uncertain, preserve
+`unknown`, stop further dispatch on inconsistent state and reconcile explicitly.
+No automatic retry, release of reserved uses or claim of exactly-once delivery.
 
 ## Credential and data custody
+
+This section covers broker custody: connector and source credentials and broker
+signing, encryption and data keys. An external MCP client's own authentication
+credentials and keys, and the OAuth tokens it presents, stay with that client;
+the broker verifies them and keeps at most a verifier or binding. See
+[credential custody](adr/0007-inbound-mcp-interface.md#credential-custody).
+Never give a client broker connector credentials or forward a bearer between
+client and connector, and refuse runtime keys for broker access held outside
+broker custody.
 
 | Deployment | Credential/key custody | Browser/session |
 |---|---|---|

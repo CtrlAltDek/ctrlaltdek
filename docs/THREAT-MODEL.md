@@ -1,6 +1,9 @@
 # Threat model
 
-Living design and verification document. The sections up to "Residual risks" are the baseline; "Implementation status" records what the M0/M1 code enforces today and the tests that show it.
+The [architecture](ARCHITECTURE.md) defines the proposed boundaries.
+The gates below are acceptance criteria, **not** evidence of support. See
+[implementation status](#implementation-status-m0m1-december-2026) for the
+fixture baseline and [roadmap](../ROADMAP.md) for dependencies and decisions.
 
 ## Assets and boundaries
 
@@ -9,9 +12,10 @@ Assets: connector and model credentials, encryption keys, source records, privat
 | Boundary | Example | Required property |
 |---|---|---|
 | Source → collector | PR comments, social messages, remote JSON | Validate, size-limit, classify and preserve provenance; regard text as untrusted |
-| Collector → agent/model | Private diff to BYO endpoint | Explicit source/data/processor authorisation; no secret-bearing prompts |
-| Agent → view service | JSON patch | Closed schema, revision/permission checks, safe rendering, no executable content |
-| Agent → broker | Approve or publish | Typed intent; independent broker authorisation; no direct provider credentials |
+| Broker → worker, model or MCP host | Prompt, tool response, error or aggregate | Explicit whole-message authority, trusted lineage, cumulative disclosure limits and release evidence |
+| Client → MCP gateway | Local registration credential or remote OAuth access token | Separate listeners and realms, verified registration, resource binding and permission intersection; no control API |
+| Agent → view service | JSON patch | Scoped personal authority, revision checks and viewer-specific rendering; no operational effects |
+| Agent → broker | Approve or publish | Pending intent only; independent trusted decision and execution; no direct provider credentials |
 | Broker → destination | Discord post, PR review | Correct effective identity, scope, target, audience and payload; revalidation |
 | Browser → broker | Approval click | Real authenticated operator, trusted UI, CSRF/origin protections |
 | Broker → OS vault/data store | Token resolution, data key use | Least privilege, scoped encrypted state, no fallback |
@@ -31,22 +35,119 @@ Assets: connector and model credentials, encryption keys, source records, privat
 - Hook bypass, outdated evidence, timeout, rewrite or discovered malicious repository hook. Required control enforced by broker, recheck effective operation; quarantine unknown code and fail closed on mandatory missing evidence.
 - Multi-user cross-workspace access or confusion. Enforce workspace and subject at each access path; do not claim multi-tenancy until tested.
 
-## Residual risks and release gates
+## Broker regressions
 
-A malicious privileged host administrator, compromised OS, provider, approved hook or compromised user account may access secrets or subvert control. Remote providers process permitted data according to their own terms and capabilities. A saved consent deliberately enables actions within its scope. No absolute guarantee against all inference or covert exfiltration is claimed.
+**Offline experimental evidence, not baseline tests.** Keep both mutation
+tests from the inbound spike as mandatory regressions when integrating:
 
-Before any real side-effecting connector is enabled: verify input validation, source/model transfer controls, execution boundary, OS vault, encryption, trusted UI, revocation, concurrency, target revalidation, audit redaction, hook enforcement and network denial tests. Document omissions and disabled paths. Revisit this threat model when adding a new connector, adapter, runner, processor, delivery mechanism or hosting topology.
+| Test | Observed with guard removed | Required with enforcement |
+|---|---|---|
+| `TestProposalNeverExecutesEvenWithMatchingSavedGrant` | An inbound proposal reached `succeeded` against the simulated provider without an operator decision. | Matching exact or scoped execution grants remain unspent; zero dispatches. Only a separate trusted decision for this action and digest can advance it. |
+| `TestUnregisteredProcessorReceivesNothing` | Read tools returned data to an unregistered processor. | No data-bearing bytes or identifiable metadata, including through errors, discovery and status. |
+
+Keep the negative controls meaningful: an authorised control must still work
+and removing the replacement enforcement must fail the tests. The prototype's
+`Broker.DenyAutoExecute` depends on registering every proposer. **Retain it
+until equivalent or stronger enforcement is implemented and tested.** Replace
+it with a narrow pending-only interface and durable, broker-assigned origin,
+proposer and processor binding checked at every transition, including recheck,
+queue consumption and recovery. Test omitted registration, forged origin,
+same-provider substitution, restart, replay and competing decisions. The
+baseline [proposal path](../internal/broker/broker.go) can select saved grants;
+the prototype guard is not present there.
+
+## Windows storage evidence
+
+**Original failure.** `store.TestDiskRoundTripNoPlaintext` failed under the
+native Windows default temporary parent at `04560eb`: the runtime directory
+and both databases inherited grants to two unexpected principals. The unchanged
+suite passed under a private parent. This demonstrated a real inheritance
+problem, not evidence of actual data access. Mode bits alone did not protect
+the store.
+
+**Correction on [PR #1](https://github.com/CtrlAltDek/ctrlaltdek/pull/1) at
+`75abfbc`.** [Open](../internal/store/store.go) now uses
+[privfs](../internal/privfs/privfs_windows.go) to create a protected root with
+private file inheritance for the current user, SYSTEM and Administrators.
+It verifies existing roots and checks owners and DACLs on metadata, lock,
+databases and SQLite sidecars. Unsafe state or missing private file inheritance
+causes refusal, not an ACL rewrite. See [ADR 0004](adr/0004-storage-encryption.md).
+
+The [hosted Windows job](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50350597899/job/155326542572)
+passed with [permissive-parent and reopen regressions](../internal/store/private_windows_test.go)
+and [inheritance and no-rewrite tests](../internal/privfs/privfs_windows_test.go).
+That is fixture evidence, not a rerun on the original machine, verification of
+Windows Credential Manager or approval for live disk use.
+
+[PR #1](https://github.com/CtrlAltDek/ctrlaltdek/pull/1) merged as `ad6562c`,
+whose tree is identical to `75abfbc`. All six hosted jobs passed on the PR head
+and again, at first attempt, in the
+[post-merge run](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50352025864).
+The corrected suite passed under both Windows parents above. None of these
+results is an independent security review.
+
+## Personal hosted evidence
+
+**Operator-reported, not independently replicated, and not broker or remote
+endpoint evidence.** See [ADR 0007](adr/0007-inbound-mcp-interface.md#personal-hosted-test-phase-1).
+
+| Reported result | Does not establish |
+|---|---|
+| A personal-only plugin was created and published on ChatGPT Plus. Its server-side `/mcp` handler ran in ChatGPT Sites, with no separate inference API credential or subscription upgrade for this test. | Custom MCP developer mode on Plus, which is documented for Business and Enterprise/Edu only; direct registration of arbitrary remote MCP servers; other accounts or plans |
+| One read-only, empty-input synthetic ping was discovered and actually invoked in two conversations, one pre-existing, with identical structured output and `broker_connected=false`. | Broker connectivity, handler egress, OAuth, a verified principal or workspace, data handling, retention or cost |
+
+Phase 2 is a [proposal](adr/0007-inbound-mcp-interface.md#optional-phase-2-personal-hosted-connectivity)
+under the S gate below. Neither candidate route is proven for personal Plus.
+
+## Capability gates
+
+Start with synthetic data, mock issuers and instrumented local sinks. Check
+observable effects, grant counters, persisted state and bytes released, not
+only return codes. Apply F to each new live capability and add the relevant
+rows for its [deployment profile](../ROADMAP.md). Require an
+independent review before external testing and separate authorisation of any
+real target, credentials, exposure or cost.
+
+| Gate | Must demonstrate | Must deny or contain |
+|---|---|---|
+| G0 / fixture | Offline start, pairing, labelled simulated effects, encrypted restart, accessible UI and zero external traffic | No ambient credential use or implicit live fallback; retain stale edit, failed hook, locked vault and replay tests |
+| F / custody and session | Distinct mode, installation, subject and workspace; approved native vault lifecycle, secure transport, session expiry and logout | Mixed profiles, test-only controls in live mode, restored stale policy, unsafe permissions, missing keys, unapproved origins, stale SSE and secret canaries in logs, cache or backups |
+| F / identity and consent | Current authenticated proposer, registration generation, policy epoch and exact effective digest match at handoff | Reject legacy unbound grants, expired or revoked authority, asserted identity where verification is required and personal/managed/other-user substitution. Change one reference, classification, provenance, required hook, route or equal-size audience and require reauthorisation |
+| F / dispatch and recovery | Race a bounded grant: one remaining use yields one durable claim, debit, audit intent and at most one dispatch | Inject policy read, write, commit and audit failures: no pre-commit effect. Interrupt before/after commit and after send; unresolved claims remain `unknown`, never automatically retried or refunded. Revocation wins against unsent work |
+| F / disclosure | Compare final bytes with the allowed projection and lineage; record local release separately from intent and any independently evidenced receipt | Deny secret, unknown or over-ceiling input, including zero-item prompts and derived data. Compare hidden vs absent responses. Exhaust cumulative limits via pages, search, overlapping aggregates, tools and new sessions; no bypass by concurrent calls or re-registration |
+| F / network and hooks | Verify allowed operation, destination, DNS, TLS roots, required proxy, manifest and observed approved hook against the final request | Block on unavailable policy, stale evidence, denial, rewrite without revalidation, proxy outage, DNS change, redirect or unsupported inspection. No route, protocol or direct fallback |
+| R / GitHub | Approved identity and immutable repository scope, bounded polling, accurate PR/check state, freshness and revocation | Wrong account, rename/retarget, lost scope, rate limit, malformed or partial pages: no scope expansion, synthetic substitution, write or model call |
+| M / all MCP clients | Independent client conformance on pinned revision; inspect and revoke processor grants in trusted UI | Reject cookie crossover, caller-chosen identity, revoked registration and host approval. Exercise every [response surface](adr/0007-inbound-mcp-interface.md#response-boundary), including failures before dispatch |
+| M / local registration | Enrol a client without an authorisation server, verify loopback HTTPS and the client's keychain custody of its own credential, rotate and revoke across restart | Reject plaintext header storage, unverified server, proxy forwarding, expired or replaced credentials, registration swaps and credential reuse on remote or control listeners |
+| M / remote OAuth | Verify exact issuer/resource, authorised discovery and S256 flow through the selected remote path | Reject local credential fallback, wrong audience, missing scope, unapproved metadata fetch and replayed code/refresh, even behind a loopback relay |
+| V / presentation | Multiple direct temporary edits within one grant, attributable revisions, conflict handling, restore, delete and revocation | Reject quota excess, stale revision, source creation, persistence or sharing escalation, hidden operations and executable content. Remove viewer access and check titles, aggregates, history, caches and streams; no implicit external calls |
+| A / outbound | Verified artifacts, cold-start confinement, approved broker-only wire request, strict output validation and complete job cleanup | Missing or changed dependency, lazy download, direct network, inherited credentials, host files, tools, transport fallback, excessive output or late completion: no unauthorised send, mutation or orphan |
+| T / remote profile | Authenticated edge-to-broker routing, OAuth across the actual topology, least disclosure, isolation, redacted logs and teardown | Reject cross-customer routing, stripped auth, control-plane exposure, a broker-access key outside broker custody or policy bypass; infrastructure identity alone never grants data |
+| S / personal hosted, optional | For the chosen route: documented support, a registered client presenting its own credential or key with identity and custody the broker can verify, short-lived, audience-bound, sender-constrained user OAuth, distinct processor and transfer grants, a separate one-shot consent and one request to an isolated fixture-only broker. A fresh, independent broker nonce bound to the run and request returns through the authenticated round trip, and the receipt matches the host tool result and trusted broker evidence | Static Sites-only output; unverifiable client identity or custody; broker credentials or keys in the adapter or host; a forwarded bearer; an IP address, client label, personal visibility, unsigned header or DPoP alone treated as identity; replayed, expired or revoked token, grant or nonce; unchecked error bodies; fixture or control endpoint reuse; relay or route fallback; live data or a second request. Unknown stays unknown |
+| W / external effect | Independently reviewed decision, matched actor, exact target, current permission, payload, audience and provider evidence | Deny changed head, unverifiable required condition, new member or altered mentions. Ambiguous delivery requires reconciliation; cleanup is another operation |
+| E / managed deployment | Demonstrate required federation, vault, hook and network controls on that deployment | Fail closed when any mandatory control loses coverage; never switch to personal identity or unmanaged transport |
+
+## Residual risks
+
+A privileged administrator, compromised OS, hook, provider or account may
+subvert controls. A valid stolen bearer may replay until expiry or effective
+revocation. Projection, fixed errors and quotas reduce but cannot eliminate
+timing, size, correlation and inference channels. Host memory, retention,
+training, cross-tool exfiltration and downstream processing after release are
+outside broker control. Revocation cannot recall data or undo an external
+effect. Local release evidence is not proof of remote receipt or processing.
+Review these risks again on changes to processor, tooling, route or custody.
 
 ## Implementation status (M0/M1, December 2026)
 
-Everything below runs in fixture mode unless marked **live**. "Simulated" means the fixture world, fixture vault and simulated hooks stand in for real providers; the broker, policy, consent, view, storage and transport code paths are the real ones.
+Snapshot at `75abfbc`, merged as `ad6562c` with an identical tree. Everything below runs in fixture mode unless marked **live**. "Simulated" means the fixture world, fixture vault and simulated hooks stand in for real providers; the broker, policy, consent, view, storage and transport code paths are the real ones. Test names identify coverage, not a passing result on every platform.
 
 | Boundary / abuse case | Implemented control | Evidence (Go tests unless marked e2e) |
 |---|---|---|
 | Source → collector | Strict decoding (unknown fields, duplicate/case-variant keys, depth, size and token limits). Text normalisation strips control and bidi characters and bounds length. Closed kinds/statuses. Links limited to registered HTTPS origins. Provenance and classification on every item. | `schema.TestUnmarshalStrictRejects`, `TestUnmarshalStrictLimits`, `TestText`; `collect.TestIncrementalDeltasAndSanitisation`; e2e "injected post renders as inert text" |
 | Collector → agent/model | The fake agent receives items filtered by processor classification ceiling. This does not authorise prompts, view documents or source metadata for external transfer. The runner attempts an audit append but does not enforce its success. | `agent.TestTransferPolicyWithholdsRestricted`; e2e "restricted data is withheld from the agent" |
 | Agent → view service | Closed view schema. Revisioned typed patches with atomic rejection; stale bases rejected. Server-controlled fields rejected. Text-only rendering; strict CSP with no inline script or style. | `view.TestInvalidPatchesRejectedAtomically`, `TestStalePatchRejectedAndPreserved`, `TestConcurrentPatchesSingleWinner`, `TestServerControlledFieldsRejectedOnCreate`; `web.TestIndexHasNoInlineScriptOrStyle`, `TestAssetsAreSelfContained`; e2e "schema-violating agent output is rejected…" |
-| Agent → broker | Typed proposals only. The agent has no credentials and cannot decide. Provenance rules for content-derived proposals apply. | `broker.TestInvalidProposals`, `TestProvenanceRules`; `agent.TestPromptInjectionLeakBlockedByHook` |
+| Agent → broker | The fake agent submits typed proposals without credentials or a decision interface. The broker can still auto-execute under saved grants. | `broker.TestInvalidProposals`, `TestProvenanceRules`; `agent.TestPromptInjectionLeakBlockedByHook` |
 | Broker → destination | Effective plan binds operation, connection, account, tenant, destination, audience, target revision and payload digest. Target revalidation at execution: a changed head becomes stale, and a changed audience is not covered by an earlier grant. Organisation audience limit. Connection modes are enforced. | `broker.TestApproveOnceBindsHeadAndCannotReplay`, `TestChangedHeadRejected`, `TestAudienceLimitAndRetarget`, `TestDestinationModes`; e2e 04-approve, 05-publish, "connection capability is enforced…" |
 | Consent | Once, exact and scoped grants with use/TTL bounds and revocation. Consumption is serialised in memory. Ambiguous results and loaded `executing` records become `unknown` and are not retried. The restart test seeds that state; it does not prove a durable pre-dispatch claim. | `broker.TestExactGrantReuseLimitAndScope`, `TestScopedGrantRevocation`, `TestScopeBoundsEnforced`, `TestConcurrentDecisionsExecuteOnce`, `TestConcurrentSavedGrantConsumption`, `TestAmbiguousOutcomeNotRetried`, `TestRestartMarksExecutingUnknown` |
 | Browser → broker | Single-use pairing tokens, HttpOnly SameSite=Strict session cookie, CSRF token. Exact Host allowlist and Origin and Fetch Metadata checks. Loopback bind by default. CSP, `frame-ancestors 'none'`, nosniff, no-referrer. COOP is sent on trustworthy origins only. The trusted panel is broker-rendered; views cannot change it. | `server.TestTransportProtections`, `TestConsentOverHTTP`, `TestCOOPOnlyOnTrustworthyOrigins`; e2e 01-pairing |
@@ -66,11 +167,11 @@ Codes expire at 15 minutes and are consumed once. After 20 failed exchanges, pai
 
 ### Not yet enforced or not yet verified
 
-- **Agent execution isolation.** Only the in-process fake agent exists. The Copilot adapter is disabled pending credential-custody and isolation approval ([ADR 0003](adr/0003-agent-transport.md)). Detected agent CLIs are never executed unless `doctor --probe-agents` is used, and then only with `--version` and an empty environment.
+- **Agent integration.** Only the in-process fake agent runs. The tested subscription path is blocked ([ADR 0003](adr/0003-agent-transport.md)); the [inbound proposal](adr/0007-inbound-mcp-interface.md) is not a deployed gateway. The [personal hosted test](#personal-hosted-evidence) reached no broker.
 - **Real hooks.** No real hook integration exists; all hooks are simulated. Hook discovery of repository hooks is not implemented.
 - **Real provider writes and live GitHub reads.** These are disabled, and their release gates above are not yet met with real credentials.
 - **Platforms.** Hosted race tests target Ubuntu and macOS, not the development Pi. The macOS Keychain and Windows Credential Manager paths require separate opt-in tests.
-- **Durability and scope.** The fixture broker does not transactionally persist a dispatch claim with grant consumption, and policy/audit save errors do not stop execution. Scoped grant matching checks audience size, not membership. The effective digest does not bind data references, classification or required hooks. Do not enable live actions on this evidence.
-- **Plain-HTTP LAN exposure.** Opt-in (`--allow-nonloopback`). Pairing and session cookies are unencrypted on the wire; TLS is M2.
+- **Durability and scope.** The fixture broker does not transactionally persist a dispatch claim with grant consumption, and policy/audit save errors do not stop execution. Scoped grant matching checks audience size, not membership. [Grant matching and digest](../internal/broker/types.go) lack authenticated proposer and processor registration binding. The digest omits data references, provenance, classification and required hooks. Do not enable live actions on this evidence.
+- **Plain-HTTP LAN exposure.** Opt-in (`--allow-nonloopback`). Pairing and session cookies are unencrypted on the wire; not suitable for remote live use.
 - **Multi-user, workspaces as security boundaries, hosted paths.** Not implemented; workspaces are organisational only.
-- **Covert-channel and inference leaks** through permitted outputs are out of scope, as stated above.
+- **Disclosure accounting.** No complete transfer boundary or cumulative disclosure budget is established by fixture item filtering.

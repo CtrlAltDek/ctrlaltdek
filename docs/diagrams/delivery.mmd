@@ -1,0 +1,16 @@
+flowchart TD
+    G["G0 Baseline merged"] --> F["F Shared broker"]
+    F --> R["R GitHub reads"]
+    F --> V["V Personal edits"]
+    F --> M["M Inbound MCP"]
+    F --> A["A Outbound agent"]
+    M --> O{"Either verified route"}
+    A --> O
+    R --> J{"All three"}
+    V --> J
+    O --> J
+    J --> U["U Live personalised Dek"]
+    M --> T["T Remote ChatGPT"]
+    M --> S["S Personal hosted phase 2"]
+    F --> W["W External actions"]
+    F --> E["E Enterprise profiles"]
