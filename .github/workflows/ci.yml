@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Must match the toolchain directive in go.mod.
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    name: go test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: go test
+        run: go test -count=1 ./...
+      - name: go test -race
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./...
+      - name: cross-build
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /dev/null ./cmd/ctrlaltdek
+          done
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: gitleaks
+        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git . --no-banner --redact
+      - name: web unit tests
+        run: node --test web/test/*.test.mjs
+
+  reproducible:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: build twice and compare
+        run: |
+          for i in 1 2; do
+            go clean -cache
+            CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -X github.com/ctrlaltdek/ctrlaltdek/internal/version.Commit=${GITHUB_SHA}" -o "out$i" ./cmd/ctrlaltdek
+          done
+          sha256sum out1 out2
+          cmp out1 out2
+
+  containers:
+    name: keyring and browser e2e (containers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OS vault and disk store (Debian 12, GNOME Keyring)
+        run: ./scripts/container.sh keyring debian
+      - name: OS vault and disk store (Ubuntu 24.04, GNOME Keyring)
+        run: ./scripts/container.sh keyring ubuntu
+      - name: Playwright e2e (desktop, mobile, axe)
+        run: ./scripts/container.sh e2e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: e2e-report
+          path: web/e2e/out/
+          retention-days: 7

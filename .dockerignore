@@ -1,0 +1,14 @@
+.git
+bin/
+dist/
+**/node_modules/
+web/e2e/out/
+*.zip
+runtime/
+data/
+secrets/
+local-config/
+logs/
+coverage/
+.env
+.env.*

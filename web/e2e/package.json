@@ -1,0 +1,14 @@
+{
+  "name": "ctrlaltdek-e2e",
+  "private": true,
+  "description": "Browser end-to-end tests for the fixture vertical slice. Runs inside the pinned Playwright container (scripts/container.sh e2e).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.66.1"
+  }
+}

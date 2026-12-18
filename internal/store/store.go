@@ -1,0 +1,464 @@
+// Package store provides encrypted runtime and policy persistence.
+//
+// Two SQLite databases are kept outside the Git worktree:
+//   - runtime.db: view revisions, observation snapshots and the audit log
+//   - policy.db:  grants, actions and other trusted policy state
+//
+// Each partition has its own random data key, wrapped by a root key that lives
+// only in the vault (OS keychain, or the simulated fixture vault in fixture
+// mode). Every sensitive value is sealed with AES-256-GCM, with associated data
+// binding installation, partition, table and record identity. Lookup keys are
+// keyed hashes, so identifiers such as view or source IDs are not stored in
+// plaintext. If the vault is unavailable the store refuses to open.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/crypt"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/privfs"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
+
+	_ "modernc.org/sqlite"
+)
+
+// Errors.
+var (
+	ErrVaultUnavailable = errors.New("store: credential store unavailable; refusing to open encrypted storage")
+	ErrRootKeyMissing   = errors.New("store: encrypted data exists but its root key is missing from the credential store")
+	ErrInWorktree       = errors.New("store: runtime directory must be outside any Git worktree")
+	ErrNewerSchema      = errors.New("store: database was written by a newer CtrlAltDek version")
+)
+
+// Mode selects persistence.
+type Mode string
+
+const (
+	Memory Mode = "memory"
+	Disk   Mode = "disk"
+)
+
+// Config configures Open.
+type Config struct {
+	Mode  Mode
+	Dir   string
+	Vault vault.Vault
+}
+
+const (
+	partViews  = "views"
+	partObs    = "observations"
+	partAudit  = "audit"
+	partPolicy = "policy"
+)
+
+// Store is the encrypted persistence layer.
+type Store struct {
+	mu        sync.Mutex
+	installID string
+	runtime   *sql.DB
+	policy    *sql.DB
+	keys      map[string]*crypt.Key
+	unlock    func()
+	Dir       string
+	Mode      Mode
+}
+
+type installMeta struct {
+	InstallID     string    `json:"installId"`
+	CreatedAt     time.Time `json:"createdAt"`
+	FormatVersion int       `json:"formatVersion"`
+}
+
+// Open opens or initialises storage.
+func Open(ctx context.Context, cfg Config) (*Store, error) {
+	if cfg.Vault == nil {
+		return nil, ErrVaultUnavailable
+	}
+	if st := cfg.Vault.Status(ctx); st.State != vault.StateAvailable {
+		return nil, fmt.Errorf("%w (%s: %s)", ErrVaultUnavailable, st.Backend, st.State)
+	}
+	s := &Store{keys: map[string]*crypt.Key{}, Mode: cfg.Mode, unlock: func() {}}
+	var runtimeDSN, policyDSN string
+	existing := false
+	switch cfg.Mode {
+	case Memory:
+		s.installID = "mem-" + crypt.RandomToken(8)
+		runtimeDSN = "file:" + s.installID + "-runtime?mode=memory"
+		policyDSN = "file:" + s.installID + "-policy?mode=memory"
+	case Disk:
+		dir, err := filepath.Abs(cfg.Dir)
+		if err != nil {
+			return nil, err
+		}
+		if err := CheckOutsideWorktree(dir); err != nil {
+			return nil, err
+		}
+		if err := privfs.MkdirPrivate(dir); err != nil {
+			return nil, err
+		}
+		if err := ensureFilesPrivate(dir); err != nil {
+			return nil, err
+		}
+		unlock, err := lockDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		s.unlock = unlock
+		s.Dir = dir
+		meta, isNew, err := loadOrCreateMeta(dir)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+		existing = !isNew
+		s.installID = meta.InstallID
+		runtimeDSN = sqliteDSN(filepath.Join(dir, "runtime.db"))
+		policyDSN = sqliteDSN(filepath.Join(dir, "policy.db"))
+	default:
+		return nil, fmt.Errorf("store: unknown mode %q", cfg.Mode)
+	}
+
+	root, err := s.rootKey(ctx, cfg.Vault, existing)
+	if err != nil {
+		s.unlock()
+		return nil, err
+	}
+	if s.runtime, err = openDB(runtimeDSN, runtimeMigrations); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if s.policy, err = openDB(policyDSN, policyMigrations); err != nil {
+		s.Close()
+		return nil, err
+	}
+	for _, p := range []string{partViews, partObs, partAudit} {
+		if s.keys[p], err = s.partitionKey(s.runtime, root, p); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
+	if s.keys[partPolicy], err = s.partitionKey(s.policy, root, partPolicy); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if cfg.Mode == Disk {
+		if err := ensureFilesPrivate(s.Dir); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// storeFiles are every file the store creates or SQLite may create beside it.
+var storeFiles = []string{"install.json", "broker.lock", "runtime.db", "runtime.db-wal", "runtime.db-shm", "runtime.db-journal", "policy.db", "policy.db-wal", "policy.db-shm", "policy.db-journal"}
+
+// ensureFilesPrivate verifies existing store files before use (see privfs).
+func ensureFilesPrivate(dir string) error {
+	for _, f := range storeFiles {
+		if err := privfs.EnsurePrivateFile(filepath.Join(dir, f)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sqliteDSN(path string) string {
+	return "file:" + filepath.ToSlash(path) + "?_pragma=journal_mode(WAL)&_pragma=secure_delete(ON)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)"
+}
+
+func (s *Store) rootKey(ctx context.Context, v vault.Vault, existing bool) (*crypt.Key, error) {
+	acct := "root/" + s.installID
+	b, err := v.Get(ctx, acct)
+	switch {
+	case err == nil:
+		return crypt.KeyFromBytes(b)
+	case errors.Is(err, vault.ErrNotFound):
+		if existing {
+			return nil, ErrRootKeyMissing
+		}
+		k, err := crypt.NewKey()
+		if err != nil {
+			return nil, err
+		}
+		if err := v.Set(ctx, acct, k.Bytes()); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrVaultUnavailable, err)
+		}
+		return k, nil
+	default:
+		return nil, fmt.Errorf("%w: %v", ErrVaultUnavailable, err)
+	}
+}
+
+func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*crypt.Key, error) {
+	var wrapped []byte
+	err := db.QueryRow(`SELECT wrapped FROM keys WHERE partition = ?`, partition).Scan(&wrapped)
+	if err == nil {
+		k, err := root.Unwrap(wrapped, s.installID, partition)
+		if err != nil {
+			return nil, fmt.Errorf("store: cannot unwrap %s key (wrong root key or tampered data)", partition)
+		}
+		return k, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	k, err := crypt.NewKey()
+	if err != nil {
+		return nil, err
+	}
+	w, err := root.Wrap(k, s.installID, partition)
+	if err != nil {
+		return nil, err
+	}
+	_, err = db.Exec(`INSERT INTO keys(partition, key_id, wrapped, created_at) VALUES(?,?,?,?)`, partition, k.IDHex(), w, time.Now().UTC().Format(time.RFC3339))
+	return k, err
+}
+
+func loadOrCreateMeta(dir string) (installMeta, bool, error) {
+	p := filepath.Join(dir, "install.json")
+	f, err := os.OpenFile(p, os.O_RDONLY|stateOpenFlags, 0)
+	if err == nil {
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		if err != nil {
+			return installMeta{}, false, err
+		}
+		var m installMeta
+		if err := json.Unmarshal(b, &m); err != nil || m.InstallID == "" {
+			return m, false, errors.New("store: install.json is corrupt")
+		}
+		if m.FormatVersion > 1 {
+			return m, false, ErrNewerSchema
+		}
+		return m, false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return installMeta{}, false, err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "runtime.db")); err == nil {
+		return installMeta{}, false, errors.New("store: runtime.db exists without install.json; refusing to reinitialise")
+	}
+	m := installMeta{InstallID: crypt.RandomToken(12), CreatedAt: time.Now().UTC(), FormatVersion: 1}
+	b, _ := json.MarshalIndent(m, "", "  ")
+	if err := privfs.WriteNew(p, b); err != nil {
+		return m, false, err
+	}
+	return m, true, nil
+}
+
+// CheckOutsideWorktree refuses directories inside (or equal to) a Git worktree.
+func CheckOutsideWorktree(dir string) error {
+	d := filepath.Clean(dir)
+	for {
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+			return fmt.Errorf("%w (found %s)", ErrInWorktree, filepath.Join(d, ".git"))
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return nil
+		}
+		d = parent
+	}
+}
+
+// DefaultDir returns the platform application-data directory.
+func DefaultDir() (string, error) {
+	return defaultDir()
+}
+
+// InstallID returns the installation identifier.
+func (s *Store) InstallID() string { return s.installID }
+
+// Close releases resources.
+func (s *Store) Close() error {
+	var errs []error
+	if s.runtime != nil && s.policy != nil {
+		// Fold the WAL back into the database so no write-ahead log outlives the broker.
+		errs = append(errs, s.Checkpoint())
+	}
+	if s.runtime != nil {
+		errs = append(errs, s.runtime.Close())
+	}
+	if s.policy != nil {
+		errs = append(errs, s.policy.Close())
+	}
+	s.unlock()
+	s.unlock = func() {}
+	return errors.Join(errs...)
+}
+
+func (s *Store) seal(part string, v any, aad ...string) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return s.keys[part].Seal(b, crypt.AAD(append([]string{s.installID, part}, aad...)...))
+}
+
+func (s *Store) open(part string, blob []byte, v any, aad ...string) error {
+	b, err := s.keys[part].Open(blob, crypt.AAD(append([]string{s.installID, part}, aad...)...))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+// AppendViewRevision implements view.Store.
+func (s *Store) AppendViewRevision(r view.Revision) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var seq int64
+	if err := s.runtime.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM view_revisions`).Scan(&seq); err != nil {
+		return err
+	}
+	blob, err := s.seal(partViews, r, "view_revisions", strconv.FormatInt(seq, 10), "1")
+	if err != nil {
+		return err
+	}
+	_, err = s.runtime.Exec(`INSERT INTO view_revisions(seq, blob) VALUES(?,?)`, seq, blob)
+	return err
+}
+
+// LoadViewRevisions implements view.Store.
+func (s *Store) LoadViewRevisions() ([]view.Revision, error) {
+	rows, err := s.runtime.Query(`SELECT seq, blob FROM view_revisions ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []view.Revision
+	for rows.Next() {
+		var seq int64
+		var blob []byte
+		if err := rows.Scan(&seq, &blob); err != nil {
+			return nil, err
+		}
+		var r view.Revision
+		if err := s.open(partViews, blob, &r, "view_revisions", strconv.FormatInt(seq, 10), "1"); err != nil {
+			return nil, fmt.Errorf("view revision %d: %w", seq, err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PutObservations stores an encrypted snapshot for one source.
+func (s *Store) PutObservations(sourceID string, snapshot any) error {
+	key := s.keys[partObs].Blind("obs", sourceID)
+	blob, err := s.seal(partObs, snapshot, "observations", key, "1")
+	if err != nil {
+		return err
+	}
+	_, err = s.runtime.Exec(`INSERT INTO observations(key, blob) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET blob=excluded.blob`, key, blob)
+	return err
+}
+
+// GetObservations loads a snapshot for one source; found=false if absent.
+func (s *Store) GetObservations(sourceID string, v any) (bool, error) {
+	key := s.keys[partObs].Blind("obs", sourceID)
+	var blob []byte
+	err := s.runtime.QueryRow(`SELECT blob FROM observations WHERE key=?`, key).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, s.open(partObs, blob, v, "observations", key, "1")
+}
+
+// AppendAudit appends an encrypted audit record and returns its sequence number.
+func (s *Store) AppendAudit(rec any) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var seq int64
+	if err := s.runtime.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM audit`).Scan(&seq); err != nil {
+		return 0, err
+	}
+	blob, err := s.seal(partAudit, rec, "audit", strconv.FormatInt(seq, 10), "1")
+	if err != nil {
+		return 0, err
+	}
+	_, err = s.runtime.Exec(`INSERT INTO audit(seq, blob) VALUES(?,?)`, seq, blob)
+	return seq, err
+}
+
+// LoadAudit returns decrypted audit records as raw JSON, oldest first.
+func (s *Store) LoadAudit() ([]json.RawMessage, error) {
+	rows, err := s.runtime.Query(`SELECT seq, blob FROM audit ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []json.RawMessage
+	for rows.Next() {
+		var seq int64
+		var blob []byte
+		if err := rows.Scan(&seq, &blob); err != nil {
+			return nil, err
+		}
+		var raw json.RawMessage
+		if err := s.open(partAudit, blob, &raw, "audit", strconv.FormatInt(seq, 10), "1"); err != nil {
+			return nil, fmt.Errorf("audit %d: %w", seq, err)
+		}
+		out = append(out, raw)
+	}
+	return out, rows.Err()
+}
+
+// PutPolicy upserts an encrypted policy record.
+func (s *Store) PutPolicy(kind, id string, v any) error {
+	key := s.keys[partPolicy].Blind(kind, id)
+	blob, err := s.seal(partPolicy, v, "records", kind, key, "1")
+	if err != nil {
+		return err
+	}
+	_, err = s.policy.Exec(`INSERT INTO records(kind, key, blob) VALUES(?,?,?) ON CONFLICT(kind, key) DO UPDATE SET blob=excluded.blob`, kind, key, blob)
+	return err
+}
+
+// LoadPolicy returns all records of a kind as raw JSON.
+func (s *Store) LoadPolicy(kind string) ([]json.RawMessage, error) {
+	rows, err := s.policy.Query(`SELECT key, blob FROM records WHERE kind=?`, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []json.RawMessage
+	for rows.Next() {
+		var key string
+		var blob []byte
+		if err := rows.Scan(&key, &blob); err != nil {
+			return nil, err
+		}
+		var raw json.RawMessage
+		if err := s.open(partPolicy, blob, &raw, "records", kind, key, "1"); err != nil {
+			return nil, fmt.Errorf("policy %s record: %w", kind, err)
+		}
+		out = append(out, raw)
+	}
+	return out, rows.Err()
+}
+
+// Checkpoint flushes WAL contents into the main database files.
+func (s *Store) Checkpoint() error {
+	for _, db := range []*sql.DB{s.runtime, s.policy} {
+		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}

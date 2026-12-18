@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "github-status",
+      "title": "GitHub status",
+      "kind": "status",
+      "format": "json",
+      "url": "https://www.githubstatus.com/api/v2/components.json",
+      "intervalSeconds": 300,
+      "classification": "public",
+      "itemKind": "status",
+      "itemsPath": "components",
+      "fields": { "id": "id", "title": "name", "status": "status", "updatedAt": "updated_at" },
+      "statusMap": { "operational": "up", "degraded_performance": "degraded", "partial_outage": "degraded", "major_outage": "down" },
+      "linkOrigins": ["https://www.githubstatus.com"]
+    },
+    {
+      "id": "go-blog",
+      "title": "Go blog",
+      "kind": "feed",
+      "format": "atom",
+      "url": "https://go.dev/blog/feed.atom",
+      "intervalSeconds": 3600,
+      "classification": "public",
+      "itemKind": "post",
+      "linkOrigins": ["https://go.dev"]
+    }
+  ]
+}
