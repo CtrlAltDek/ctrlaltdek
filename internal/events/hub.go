@@ -3,10 +3,18 @@
 // Subscribers resume with Last-Event-ID. If the requested cursor has been
 // evicted from the ring buffer, or a subscriber's queue overflows, the client
 // is told to resynchronise from a snapshot instead of silently missing data.
+//
+// Every hub has a random stream ID, and wire event IDs are "<stream>:<n>".
+// A cursor from another stream (an earlier process, or another profile) is
+// never resumed: its numbers mean nothing here, so the client must resync.
 package events
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,6 +30,7 @@ type Event struct {
 // Hub fans out events.
 type Hub struct {
 	mu      sync.Mutex
+	stream  string
 	next    int64
 	ring    []Event
 	ringCap int
@@ -39,7 +48,37 @@ type Sub struct {
 
 // NewHub creates a hub with the given replay capacity and per-subscriber queue length.
 func NewHub(ringCap, queue int) *Hub {
-	return &Hub{ringCap: ringCap, queue: queue, subs: map[*Sub]struct{}{}}
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return &Hub{stream: hex.EncodeToString(b), ringCap: ringCap, queue: queue, subs: map[*Sub]struct{}{}}
+}
+
+// Stream returns this hub's random stream ID.
+func (h *Hub) Stream() string { return h.stream }
+
+// WireID formats an event ID for the wire as "<stream>:<n>".
+func (h *Hub) WireID(id int64) string { return h.stream + ":" + strconv.FormatInt(id, 10) }
+
+// ParseWireID splits a wire event ID. A bare number has no stream.
+func ParseWireID(s string) (stream string, id int64, ok bool) {
+	stream, num, found := strings.Cut(s, ":")
+	if !found {
+		stream, num = "", s
+	}
+	id, err := strconv.ParseInt(num, 10, 64)
+	return stream, id, err == nil && id >= 0
+}
+
+// Resume subscribes from a cursor on the given stream. A positive cursor on any
+// other stream, including none, cannot be resumed and requires a resync.
+func (h *Hub) Resume(stream string, lastID int64) (s *Sub, backlog []Event, resync bool) {
+	if lastID > 0 && stream != h.stream {
+		s, _, _ = h.Subscribe(0)
+		return s, nil, true
+	}
+	return h.Subscribe(lastID)
 }
 
 // Publish marshals v and delivers it to all subscribers.
