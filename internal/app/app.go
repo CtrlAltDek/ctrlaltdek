@@ -5,15 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/collect"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/gitlocal"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/events"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/fixture"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -31,6 +35,11 @@ type Config struct {
 	Speed        time.Duration
 	WorldTick    time.Duration
 	Seed         int64
+	// HTTPSources optionally registers operator-configured, live, read-only HTTP
+	// sources (validated by httpsrc.Load). Nil means no outbound requests at all.
+	HTTPSources *httpsrc.Config
+	// GitRepos optionally registers operator-selected local repositories (read-only `git log`, no network).
+	GitRepos []gitlocal.Repo
 }
 
 // App holds all components.
@@ -110,7 +119,53 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			a.Sched.Seed(r.Desc.ID, snap)
 		}
 	}
-	b, err = broker.New(broker.Config{Connections: fixture.Connections(), Org: fixture.Org(),
+	conns := fixture.Connections()
+	if cfg.HTTPSources != nil {
+		if err := cfg.HTTPSources.Validate(); err != nil {
+			a.Store.Close()
+			return nil, err
+		}
+		for _, e := range cfg.HTTPSources.Sources {
+			if _, dup := a.Sched.Descriptor(e.ID); dup {
+				a.Store.Close()
+				return nil, fmt.Errorf("http source %q collides with a built-in source id", e.ID)
+			}
+			max := int64(e.MaxBytes)
+			if max == 0 {
+				max = httpsrc.DefaultMaxBody
+			}
+			client, err := netguard.New(netguard.Policy{AllowedHosts: []string{e.Host()}, MaxBytes: max})
+			if err != nil {
+				a.Store.Close()
+				return nil, err
+			}
+			d := e.Descriptor()
+			a.Sched.Register(d, httpsrc.Collector(e, client))
+			var snap collect.Snapshot
+			if found, err := a.Store.GetObservations(d.ID, &snap); err == nil && found {
+				a.Sched.Seed(d.ID, snap)
+			}
+			conns = append(conns, broker.Connection{ID: d.ConnectionID, Provider: "http", Title: e.Title + " (HTTP read)", Mode: broker.ModeReadOnly,
+				ReadOps: []string{"http.get"}, Egress: []string{e.Host()}, Simulated: false})
+		}
+	}
+	if len(cfg.GitRepos) > 0 {
+		for _, r := range cfg.GitRepos {
+			if _, dup := a.Sched.Descriptor(r.ID); dup {
+				a.Store.Close()
+				return nil, fmt.Errorf("git repo source %q is registered twice or collides with a built-in source", r.ID)
+			}
+			d := r.Descriptor(time.Minute)
+			a.Sched.Register(d, gitlocal.Collector(r))
+			var snap collect.Snapshot
+			if found, err := a.Store.GetObservations(d.ID, &snap); err == nil && found {
+				a.Sched.Seed(d.ID, snap)
+			}
+		}
+		conns = append(conns, broker.Connection{ID: gitlocal.ConnectionID, Provider: "git", Title: "Local Git (read)", Mode: broker.ModeReadOnly,
+			ReadOps: []string{"git.log.read"}, Egress: []string{}, Simulated: false})
+	}
+	b, err = broker.New(broker.Config{Connections: conns, Org: fixture.Org(),
 		Handlers: []broker.Handler{fixture.ApproveHandler{W: a.World}, fixture.PublishHandler{W: a.World}},
 		Hooks:    a.Hooks, Vault: a.CredVault, Items: a.Sched, Audit: a.Audit, Persist: a.Store, Hub: a.Hub, Simulated: true})
 	if err != nil {
@@ -126,6 +181,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		a.Hub.Publish("view", map[string]any{"workspaceId": ws, "viewId": r.ViewID, "revision": r.Revision, "actor": r.Actor, "summary": r.Summary, "deleted": r.Deleted, "doc": r.Doc})
 	})
 	a.Audit.OnAppend(func(r audit.Record) { a.Hub.Publish("audit", r) })
+	a.World.SetOnEffect(func() { a.Hub.Publish("fixture", a.FixtureState()) })
 	if err := a.seedViews(); err != nil {
 		a.Store.Close()
 		return nil, err
@@ -198,6 +254,20 @@ func (a *App) Start(ctx context.Context) {
 // Close releases resources.
 func (a *App) Close() error { return a.Store.Close() }
 
+// FixtureState is the fixture-lab view of the simulated world: the simulated
+// credential vault state, simulated provider effects and simulated hook modes.
+func (a *App) FixtureState() map[string]any {
+	st := map[string]any{"vault": a.FixtureVault.Status(context.Background()).State, "effects": a.World.Effects()}
+	hm := map[string]string{}
+	for _, h := range a.Hooks.List() {
+		if h.Simulated && h.Mode != "" {
+			hm[h.ID] = h.Mode
+		}
+	}
+	st["hookModes"] = hm
+	return st
+}
+
 // Mode describes the running mode for the UI.
 type Mode struct {
 	Fixture      bool         `json:"fixture"`
@@ -208,11 +278,27 @@ type Mode struct {
 	Version      version.Info `json:"version"`
 	Started      time.Time    `json:"started"`
 	Egress       string       `json:"egress"`
+	LiveSources  []string     `json:"liveSources"`
 }
 
 // ModeInfo returns mode details.
 func (a *App) ModeInfo(ctx context.Context) Mode {
-	return Mode{Fixture: a.Cfg.Fixture, Label: "Fixture mode — simulated data, no external effects", Store: string(a.Cfg.Store),
+	m := Mode{Fixture: a.Cfg.Fixture, Label: "Fixture mode — simulated data, no external effects", Store: string(a.Cfg.Store),
 		StorageVault: a.StorageVault.Status(ctx), CredVault: a.CredVault.Status(ctx), Version: version.Get(), Started: a.Started,
-		Egress: "none (fixture mode performs no network requests)"}
+		Egress: "none (fixture mode performs no network requests)", LiveSources: []string{}}
+	for _, r := range a.Cfg.GitRepos {
+		m.LiveSources = append(m.LiveSources, r.ID)
+	}
+	if c := a.Cfg.HTTPSources; c != nil && len(c.Sources) > 0 {
+		hosts := []string{}
+		for _, e := range c.Sources {
+			m.LiveSources = append(m.LiveSources, e.ID)
+			hosts = append(hosts, e.Host())
+		}
+		m.Egress = "read-only GET to operator-registered HTTP sources only: " + strings.Join(hosts, ", ")
+	}
+	if len(m.LiveSources) > 0 {
+		m.Label = "Fixture mode — simulated data and actions, except LIVE read-only sources; no external effects"
+	}
+	return m
 }

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,8 @@ import (
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/gitlocal"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/server"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -82,6 +85,9 @@ func serve(args []string) error {
 	storeMode := fs.String("store", "memory", "runtime storage: memory or disk")
 	dir := fs.String("runtime-dir", "", "runtime data directory for --store disk (default: platform app-data dir)")
 	vaultKind := fs.String("vault", "", "storage key custody: fixture (memory only) or os (OS credential store)")
+	var gitRepos multiFlag
+	fs.Var(&gitRepos, "git-repo", "local Git repository to read commit metadata from (repeatable; read-only, no network)")
+	httpSources := fs.String("http-sources", "", "operator config file registering live read-only HTTP JSON/RSS/Atom sources (default: none, no egress)")
 	extra := fs.Int("fixture-sources", 0, "additional synthetic fixture sources (benchmarks)")
 	speed := fs.Duration("fixture-speed", time.Second, "fixture collector interval unit")
 	tokenFile := fs.String("pairing-token-file", "", "also write the pairing token to this file (mode 0600)")
@@ -118,7 +124,21 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	a, err := app.New(ctx, app.Config{Fixture: *fixtureMode, Store: mode, Dir: rd, StorageVault: vk, ExtraSources: *extra, Speed: *speed, Seed: 2026})
+	var hs0 *httpsrc.Config
+	if *httpSources != "" {
+		if hs0, err = httpsrc.Load(*httpSources); err != nil {
+			return fmt.Errorf("--http-sources: %w", err)
+		}
+	}
+	var repos []gitlocal.Repo
+	for _, p := range gitRepos {
+		r, err := gitlocal.NewRepo(p)
+		if err != nil {
+			return err
+		}
+		repos = append(repos, r)
+	}
+	a, err := app.New(ctx, app.Config{Fixture: *fixtureMode, Store: mode, Dir: rd, StorageVault: vk, ExtraSources: *extra, Speed: *speed, Seed: 2026, HTTPSources: hs0, GitRepos: repos})
 	if err != nil {
 		return err
 	}
@@ -140,13 +160,16 @@ func serve(args []string) error {
 		}
 	}
 	v := version.Get()
-	fmt.Printf("CtrlAltDek %s (%s) — FIXTURE MODE: simulated data, no external effects\n", v.Version, v.Platform)
+	fmt.Printf("CtrlAltDek %s (%s) — %s\n", v.Version, v.Platform, a.ModeInfo(ctx).Label)
 	fmt.Printf("Storage: %s", mode)
 	if mode == store.Disk {
 		fmt.Printf(" at %s", a.Store.Dir)
 	}
 	st := a.StorageVault.Status(ctx)
 	fmt.Printf(" · key custody: %s (%s)\n", st.Backend, st.State)
+	if m := a.ModeInfo(ctx); len(m.LiveSources) > 0 {
+		fmt.Printf("LIVE read-only sources: %s — egress: %s\n", strings.Join(m.LiveSources, ", "), m.Egress)
+	}
 	fmt.Printf("Listening on http://%s\n", ln.Addr())
 	fmt.Printf("Pair this browser (single use, 15 min): http://127.0.0.1:%s/#pair=%s\n", port, token)
 
@@ -205,7 +228,7 @@ func doctor(args []string, w io.Writer) error {
 			proxies = append(proxies, k)
 		}
 	}
-	rep["networkEnvironment"] = map[string]any{"set": proxies, "note": "Only variable names are reported. Live connectors are disabled; fixture mode makes no network requests."}
+	rep["networkEnvironment"] = map[string]any{"set": proxies, "note": "Only variable names are reported. Fixture mode makes no network requests; opt-in HTTP sources refuse to run while proxy variables are set."}
 	var ambient []string
 	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DISCORD_TOKEN"} {
 		if _, ok := os.LookupEnv(k); ok {
@@ -215,11 +238,14 @@ func doctor(args []string, w io.Writer) error {
 	rep["ambientCredentialVariables"] = map[string]any{"present": ambient, "policy": "CtrlAltDek never reads these. Agent workers must run with a minimal environment."}
 	rep["agents"] = agent.DetectHarnesses()
 	rep["copilot"] = agent.Copilot{Probe: *probe}.Info(ctx)
+	_, gitErr := exec.LookPath("git")
 	caps := []map[string]string{
 		{"capability": "encrypted storage (memory)", "status": "available"},
 		{"capability": "encrypted storage (disk)", "status": statusIf(vs.State == vault.StateAvailable, "available", "blocked: OS credential store "+vs.State)},
 		{"capability": "fixture mode", "status": "available"},
-		{"capability": "live connectors", "status": "disabled (not yet approved)"},
+		{"capability": "live read: local Git (--git-repo)", "status": statusIf(gitErr == nil, "available (opt-in; read-only, no network)", "unavailable: git not on PATH")},
+		{"capability": "live read: HTTP JSON/RSS/Atom (--http-sources)", "status": statusIf(os.Getenv("HTTPS_PROXY")+os.Getenv("https_proxy")+os.Getenv("HTTP_PROXY")+os.Getenv("http_proxy")+os.Getenv("ALL_PROXY")+os.Getenv("all_proxy") == "", "available (opt-in; allowlisted public HTTPS GET only)", "blocked: proxy environment set (unsupported, fails closed)")},
+		{"capability": "live GitHub reads and provider writes", "status": "disabled (awaiting approved test resources and credentials)"},
 		{"capability": "agent: Copilot", "status": "disabled (pending credential custody and isolation approval)"},
 	}
 	rep["capabilities"] = caps

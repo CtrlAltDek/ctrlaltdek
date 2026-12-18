@@ -155,6 +155,7 @@ func (h ApproveHandler) Execute(_ context.Context, conn broker.Connection, eff b
 	}
 	repo, num, _ := parsePRDest(eff.Destination)
 	o := h.W.ApprovePR(repo, num, eff.TargetRevision, conn.Account)
+	h.W.notifyEffect()
 	return broker.Outcome{Result: o.Result, ProviderRequestID: o.RequestID, Detail: o.Detail}
 }
 
@@ -184,6 +185,7 @@ func (h PublishHandler) Execute(_ context.Context, conn broker.Connection, eff b
 		return broker.Outcome{Result: "failed", Detail: "No credential."}
 	}
 	o := h.W.PublishMessage(eff.DestinationID, conn.Account, eff.Payload)
+	h.W.notifyEffect()
 	return broker.Outcome{Result: o.Result, ProviderRequestID: o.RequestID, Detail: o.Detail}
 }
 

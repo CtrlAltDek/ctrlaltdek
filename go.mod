@@ -2,6 +2,8 @@ module github.com/ctrlaltdek/ctrlaltdek
 
 go 1.27.3
 
+toolchain go1.27.5
+
 require (
 	github.com/zalando/go-keyring v0.2.9
 	golang.org/x/sys v0.49.0

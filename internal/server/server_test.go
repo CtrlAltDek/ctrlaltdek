@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -200,7 +201,22 @@ func TestSSEStreamAndResume(t *testing.T) {
 		t.Fatalf("content type %s", resp.Header.Get("Content-Type"))
 	}
 	title := "Live title"
-	go h.do("POST", "/v1/view/patch", map[string]any{"workspaceId": "personal", "viewId": "release-watch", "baseRevision": 1, "ops": []any{map[string]any{"op": "setTitle", "title": title}}}, nil)
+	patchErr := make(chan error, 1)
+	go func() {
+		b, _ := json.Marshal(map[string]any{"workspaceId": "personal", "viewId": "release-watch", "baseRevision": 1, "ops": []any{map[string]any{"op": "setTitle", "title": title}}})
+		req, _ := http.NewRequest("POST", h.ts.URL+"/v1/view/patch", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", h.origin)
+		req.Header.Set("X-CAD-CSRF", h.csrf)
+		r, err := h.client.Do(req)
+		if err == nil {
+			r.Body.Close()
+			if r.StatusCode != 200 {
+				err = fmt.Errorf("patch status %d", r.StatusCode)
+			}
+		}
+		patchErr <- err
+	}()
 	sc := bufio.NewScanner(resp.Body)
 	var gotID string
 	for sc.Scan() {
@@ -211,6 +227,9 @@ func TestSSEStreamAndResume(t *testing.T) {
 		if strings.HasPrefix(line, "event: view") {
 			break
 		}
+	}
+	if err := <-patchErr; err != nil {
+		t.Fatal(err)
 	}
 	if gotID == "" {
 		t.Fatal("no view event")
@@ -253,5 +272,19 @@ func TestManifestMatchesRegisteredRoutes(t *testing.T) {
 		if !families[f] {
 			t.Errorf("missing family %s", f)
 		}
+	}
+}
+
+func TestCOOPOnlyOnTrustworthyOrigins(t *testing.T) {
+	cases := map[string]bool{"127.0.0.1:7317": true, "localhost:7317": true, "[::1]:7317": true, "gaia:7317": false, "192.168.1.5:7317": false}
+	for host, want := range cases {
+		r := httptest.NewRequest("GET", "http://"+host+"/", nil)
+		if got := trustworthyOrigin(r); got != want {
+			t.Errorf("%s: got %v want %v", host, got, want)
+		}
+	}
+	h := newHarness(t)
+	if r := h.do("GET", "/", nil, nil); r.Header.Get("Cross-Origin-Opener-Policy") != "same-origin" {
+		t.Fatalf("COOP missing on loopback: %v", r.Header)
 	}
 }

@@ -69,8 +69,13 @@ type Channel struct {
 
 // Published records a simulated outbound effect.
 type Published struct {
-	RequestID, Kind, Target, Account, Payload string
-	At                                        time.Time
+	RequestID string    `json:"requestId"`
+	Kind      string    `json:"kind"`
+	Target    string    `json:"target"`
+	Account   string    `json:"account"`
+	Payload   string    `json:"payload"`
+	At        time.Time `json:"at"`
+	Simulated bool      `json:"simulated"`
 }
 
 // World is the simulated environment.
@@ -91,7 +96,25 @@ type World struct {
 	advIdx      int
 	postIdx     int
 	reqSeq      int
+	onEffect    func()
 	Accounts    map[string]string // connectionID -> acting account
+}
+
+// SetOnEffect registers a callback run after each simulated provider execution,
+// outside the world lock, so observers can publish the updated effects list.
+func (w *World) SetOnEffect(fn func()) {
+	w.mu.Lock()
+	w.onEffect = fn
+	w.mu.Unlock()
+}
+
+func (w *World) notifyEffect() {
+	w.mu.Lock()
+	fn := w.onEffect
+	w.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // NewWorld builds the deterministic starting state.
@@ -397,7 +420,7 @@ func (w *World) ApprovePR(repo string, number int, head, account string) Outcome
 				return Outcome{Result: "failed", RequestID: id, Detail: "Simulated provider rejected: commit is not the PR head."}
 			}
 			p.Approvals = append(p.Approvals, account)
-			w.effects = append(w.effects, Published{RequestID: id, Kind: "review.approve", Target: fmt.Sprintf("%s#%d@%s", repo, number, head[:7]), Account: account, At: w.now().UTC()})
+			w.effects = append(w.effects, Published{RequestID: id, Kind: "review.approve", Target: fmt.Sprintf("%s#%d@%s", repo, number, head[:7]), Account: account, At: w.now().UTC(), Simulated: true})
 			return Outcome{Result: "succeeded", RequestID: id, Detail: "Simulated approval recorded in fixture world only."}
 		}
 	}
@@ -418,7 +441,7 @@ func (w *World) PublishMessage(channelID, account, text string) Outcome {
 	if _, ok := w.channels[channelID]; !ok {
 		return Outcome{Result: "failed", RequestID: id, Detail: "Simulated provider: unknown channel."}
 	}
-	w.effects = append(w.effects, Published{RequestID: id, Kind: "message.publish", Target: channelID, Account: account, Payload: text, At: w.now().UTC()})
+	w.effects = append(w.effects, Published{RequestID: id, Kind: "message.publish", Target: channelID, Account: account, Payload: text, At: w.now().UTC(), Simulated: true})
 	return Outcome{Result: "succeeded", RequestID: id, Detail: "Simulated post recorded in fixture world only."}
 }
 
@@ -426,5 +449,5 @@ func (w *World) PublishMessage(channelID, account, text string) Outcome {
 func (w *World) Effects() []Published {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return append([]Published(nil), w.effects...)
+	return append([]Published{}, w.effects...)
 }

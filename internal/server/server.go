@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -136,7 +137,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	if trustworthyOrigin(r) {
+		// Browsers ignore COOP on untrustworthy origins (plain HTTP to a LAN name) and log an
+		// error; framing is still prevented there by frame-ancestors and X-Frame-Options.
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	}
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), payment=()")
 	rec := &statusRecorder{ResponseWriter: w, status: 200}
@@ -165,6 +170,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mux.ServeHTTP(rec, r)
+}
+
+// trustworthyOrigin reports whether the request arrived over TLS or to a loopback host.
+func trustworthyOrigin(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type statusRecorder struct {
@@ -536,7 +558,7 @@ func (s *Server) Manifest() map[string]any {
 		"routes": routes, "operations": ops, "egress": egress,
 		"notes": []string{
 			"No generic RPC, tunnel or URL relay route exists.",
-			"Fixture mode performs no outbound network requests.",
+			"Egress: " + s.app.ModeInfo(context.Background()).Egress + ".",
 			"Outbound provider calls are made only by the broker after consent and recheck; browsers never receive connector or model credentials.",
 		},
 	}
@@ -560,7 +582,7 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) error {
 		"actions": s.app.Broker.Actions(), "grants": s.app.Broker.Grants(), "connections": s.app.Broker.Connections(),
 		"hooks": s.app.Hooks.List(), "org": s.app.Broker.Org(), "agent": s.app.Agent.Info(ctx), "agentExamples": agent.Examples,
 		"harnesses": agent.DetectHarnesses(), "counters": map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()},
-		"audit": s.app.Audit.List(50), "fixture": s.fixtureState(),
+		"audit": s.app.Audit.List(50), "fixture": s.app.FixtureState(),
 	})
 	return nil
 }
@@ -616,18 +638,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 			fl.Flush()
 		}
 	}
-}
-
-func (s *Server) fixtureState() map[string]any {
-	st := map[string]any{"vault": s.app.FixtureVault.Status(context.Background()).State, "effects": s.app.World.Effects()}
-	hm := map[string]string{}
-	for _, h := range s.app.Hooks.List() {
-		if h.Simulated && h.Mode != "" {
-			hm[h.ID] = h.Mode
-		}
-	}
-	st["hookModes"] = hm
-	return st
 }
 
 // FixtureControl is the closed set of fixture-mode world changes.
@@ -699,7 +709,7 @@ func (s *Server) fixtureControl(w http.ResponseWriter, r *http.Request) error {
 	default:
 		return schema.Errf("control", "unknown control")
 	}
-	s.app.Hub.Publish("fixture", s.fixtureState())
+	s.app.Hub.Publish("fixture", s.app.FixtureState())
 	writeJSON(w, 200, map[string]string{"detail": detail})
 	return nil
 }
