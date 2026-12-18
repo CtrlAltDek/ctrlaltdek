@@ -1,0 +1,21 @@
+:root {
+  --cad-ink: #101820;
+  --cad-ivory: #f5f1e8;
+  --cad-mint: #52e3bc;
+  --cad-persimmon: #ff6542;
+  --cad-sans: "Space Grotesk", system-ui, sans-serif;
+  --cad-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --cad-space: 4px;
+  --cad-radius-sm: 4px;
+  --cad-radius-md: 8px;
+  --cad-bg: var(--cad-ink);
+  --cad-fg: var(--cad-ivory);
+  --cad-primary-bg: var(--cad-mint);
+  --cad-primary-fg: var(--cad-ink);
+  --cad-attention-bg: var(--cad-persimmon);
+  --cad-attention-fg: var(--cad-ink);
+}
+[data-theme="light"] {
+  --cad-bg: var(--cad-ivory);
+  --cad-fg: var(--cad-ink);
+}

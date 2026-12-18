@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'">
+<title>CtrlAltDek · Pricing lab</title>
+<style>
+:root{color-scheme:dark;--orange:#ff795b;--ink:#f5f5f6;--dim:#a7aab4;--bg:#101114;--panel:#191b20;--hair:#30323a;--green:#61dbb4;--violet:#ab98ff;--blue:#79bcff}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:1170px;margin:auto;padding:26px 30px 48px}.flex,header,nav,.range,.key{display:flex;align-items:center;justify-content:space-between;gap:12px}.brand{font-size:20px;letter-spacing:-.9px;display:flex;align-items:center;gap:8px}.brand span{color:var(--dim);font-weight:400;font-size:15px;border-left:1px solid var(--hair);padding-left:14px;margin-left:5px;letter-spacing:0}button,input{font:inherit;color:inherit;border:1px solid #3a3c46;background:#202228;border-radius:8px;padding:8px 12px}button{cursor:pointer}button:hover{border-color:var(--orange)}header{padding-bottom:19px;border-bottom:1px solid var(--hair)}h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,34px);letter-spacing:-1.3px;line-height:1.2;margin:24px 0 7px}p,small,summary{color:var(--dim)}small{font-size:12px}h2{font-size:17px;letter-spacing:-.45px}.muted{color:var(--dim)}.grid{display:grid;grid-template-columns:1fr 1.26fr;gap:18px;align-items:start}nav{margin:22px 0 18px;gap:8px}nav button{flex:1;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:5px}nav span{font-size:12px;color:var(--dim)}nav button[aria-pressed=true]{border-color:#b5604c;background:#2c201e;color:var(--orange)}.panel{border-radius:14px;padding:21px;background:var(--panel);border:1px solid var(--hair);min-width:0}.inputs{display:grid;grid-template-columns:1fr 1fr;gap:13px;margin-top:16px}label{display:block;font-size:13px;color:#c3c6d0}input[type=number]{display:block;background:#121317;color:var(--ink);width:100%;margin-top:5px;font-size:15px;padding:8px 10px;min-width:0}input:disabled{opacity:.55}input[type=range]{width:100%;accent-color:var(--orange)}.range{margin-top:18px}.range output{font-variant-numeric:tabular-nums;color:var(--orange);font-weight:600}.toggle{display:flex;align-items:center;gap:10px;margin:18px 0 0;color:white}.toggle input{accent-color:var(--orange);height:17px;width:17px;margin:0}.stripe{border-top:1px solid var(--hair);margin-top:19px;padding-top:18px}.head{font-size:12px;letter-spacing:1.4px;text-transform:uppercase;color:var(--dim);font-weight:600}.big{font-size:clamp(36px,5vw,48px);font-weight:700;letter-spacing:-2px;margin:3px 0;line-height:1.25;overflow-wrap:anywhere}.good{color:var(--green)}.bad{color:var(--orange)}.stat{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:19px 0}.stat>div{background:#131519;padding:13px;border-radius:9px}.stat b{display:block;font-size:22px;letter-spacing:-.7px;overflow-wrap:anywhere}.bar{border-radius:5px;display:flex;overflow:hidden;background:#101114;height:14px;margin:14px 0}.key{font-size:13px;padding:5px 0}.key span{display:flex;align-items:center;gap:9px}.key i{height:8px;width:8px;border-radius:2px}.note{margin-top:17px;background:#121418;border-radius:10px;padding:15px;font-size:13px}.note p{margin-top:6px}.right{display:grid;gap:15px}.small{font-size:13px}summary{cursor:pointer}details{margin-top:15px}details p{font-size:13px;margin:9px 0}.warn{color:#fab975}footer{padding-top:20px;font-size:12px;color:var(--dim)}#planname{font-size:12px;color:var(--orange)}#desc{margin-top:9px}#goalmsg{font-size:13px}#goalmsg b{color:white}#status{border-radius:6px;padding:4px 8px;background:#25282c;font-size:12px}
+@media(max-width:900px){main{padding:18px}nav{display:grid;grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}.panel{padding:17px}.right{display:contents}.grid .result{grid-row:1}.brand{font-size:17px}.brand span{font-size:13px}nav button{padding:10px}nav span{font-size:11px}header button{font-size:12px}.stat b{font-size:19px}.inputs{gap:10px}}
+@media(max-width:490px){nav button{display:block;text-align:left}nav span{display:block}main{padding:13px}.panel{padding:14px}.brand span{padding-left:8px}label{font-size:12px}.stat>div{padding:10px}.key{font-size:12px}.stat{margin:12px 0}h1{margin-top:18px}}
+</style></head>
+<body><main>
+<header><b class="brand"><svg width="31" height="30" viewBox="0 0 38 34" fill="none" stroke="#ff795b" stroke-width="3.8" stroke-linecap="round"><path d="M3 14v6m5-10v14m5-19v24m5-17v10m5-19v28m5-24v20m5-14v8"/></svg>CtrlAltDek <span>Pricing lab</span></b><button id="reset">Reset inputs</button></header>
+<h1>What does one paying customer cover?</h1><p>Compare one plan at a time. Every figure is an editable assumption in GBP, excluding VAT.</p>
+<nav id="plans" aria-label="Plan"></nav>
+<div class="grid">
+<section class="panel"><div class="flex"><h2>Monthly assumptions</h2><b id="planname"></b></div>
+<div class="inputs" id="base"></div>
+<label class="range" for="buyers">Paying accounts <output id="qty"></output></label><input id="buyers" type="range" min="1" max="1000" step="1">
+<label class="range" for="mins">Support minutes per account <output id="support"></output></label><input id="mins" type="range" min="0" max="120" step="1">
+<div class="stripe"><h2>Who pays for inference?</h2><label class="toggle"><input type="checkbox" id="ai">Include model usage in the subscription</label><div class="inputs" id="model"></div><p id="modelnote" class="small" style="margin-top:9px"></p></div>
+<details open class="stripe"><summary>Shared costs and monthly target</summary><div class="inputs" id="shared"></div></details>
+</section>
+<div class="right"><section class="panel result" aria-live="polite">
+<div class="flex"><div class="head">Monthly surplus</div><span id="status"></span></div>
+<div class="big" id="net"></div><p id="goalmsg"></p>
+<div class="stat" id="stats"></div>
+<div class="flex stripe"><h2>Where the money goes</h2><small>per account</small></div>
+<div class="bar" id="bar"></div><div id="legend"></div>
+<div class="note"><b id="sensitivity"></b><p id="sdetail"></p></div></section>
+<section class="panel"><h2 id="deployment"></h2><p id="desc"></p><div class="note"><b>Credential custody</b><p id="cred"></p></div></section></div>
+</div>
+<details><summary>How to read the model</summary>
+<p>Revenue = accounts × seats × monthly price per seat. A solo plan always has one seat. Each account pays one monthly invoice. Payment costs equal the percentage of the invoice plus the fixed fee. All other variable inputs apply per account. Support includes the opportunity cost of your time.</p>
+<p>Contribution per account = monthly invoice less billing, infrastructure, support and any included model usage. Surplus = total contribution less fixed costs and the free tier subsidy. Accounts for target rounds up to a whole account. The bar shows costs and remaining surplus as shares of the larger of costs or revenue.</p>
+<p>Fixed cost should include monitoring, release signing, distribution and shared hosting. Include support and other variable costs for free users in the free subsidy. The model excludes initial build costs, acquisition, tax, refunds and churn. It is a sensitivity test, not a sales forecast.</p></details>
+<footer>All values are hypothetical. No provider prices, live calls, cookies or stored inputs. Reload to clear the session.</footer></main>
+<script>
+const $=id=>document.getElementById(id),fmt=(n,d=2)=>n.toLocaleString('en-GB',{style:'currency',currency:'GBP',minimumFractionDigits:d,maximumFractionDigits:d}),num=n=>n.toLocaleString('en-GB');
+const plans=[
+['Pro local','Personal · local execution',6,1,.2,2,100,'Sell multiple workspaces, advanced local history, comparisons and report packs. The customer runs all jobs and supplies their agent. No cloud account is needed for core use.','Keep secrets on the device. Issue an offline licence. The vendor needs entitlement and payment records only.'],
+['Pro Cloud','Personal · hosted coordination',12,1,1,2,100,'Charge for encrypted cross-device sync, remote approvals, device pairing and a queue. A customer runner still performs private work. If it is offline, work waits.','The runner uses the operating system keychain. The relay stores encrypted envelopes and minimal routing metadata. Recheck grants on the runner.'],
+['Team Cloud','Team · hosted coordination',24,5,8,18,10,'Charge per active member for shared workspaces, team policies, approval routing, managed updates and evidence exports. The customer still operates the execution environment.','Separate workspace and personal identities. Tenant-scoped encrypted records live in the service. Keep connector tokens with customer runners.'],
+['Team self-hosted','Team · customer infrastructure',15,5,1,25,10,'Charge per member for shared governance, offline licences, supported upgrades and support. Compare larger deployments by changing the seat count and support time.','The customer owns the database and credentials. A personal runner uses its OS keychain. A headless service requires an explicit supported credential solution.']];
+const fields={price:['Price / seat (£)',12,.01],seats:['Seats / account',1,1],infra:['Hosting & delivery (£)',1,.01],rate:['Support cost / hour (£)',30,1],calls:['Runs / account',600,1],unit:['Cost per run (£)',.02,.001],fixed:['Fixed costs (£)',100,1],goal:['Target surplus (£)',500,1],free:['Free accounts',1000,1],subsidy:['Cost / free account (£)',.05,.01],percent:['Payment fee (%)',2,.1],fee:['Fee / invoice (£)',.2,.01]};
+function build(where,keys){$(where).innerHTML=keys.split(' ').map(k=>'<label>'+fields[k][0]+'<input id="'+k+'" type="number" min="'+(k==='seats'?1:0)+'" max="'+(k==='percent'?100:10000000)+'" step="'+fields[k][2]+'"></label>').join('')}
+build('base','price seats infra rate');build('model','calls unit');build('shared','fixed goal free subsidy percent fee');
+let curr=1,values=[];
+function reset(){values=plans.map(p=>({price:p[2],seats:p[3],infra:p[4],mins:p[5],buyers:p[6],calls:600*p[3],unit:.02,ai:false}));for(let k in fields)$(k).value=fields[k][1];choose(curr)}
+function choose(j){curr=j;const plan=plans[j];for(let [k,v] of Object.entries(values[j])){if(k==='ai')$(k).checked=v;else $(k).value=v}
+$('seats').disabled=j<2;$('planname').textContent=plan[0];$('deployment').textContent=plan[1];$('desc').textContent=plan[7];$('cred').textContent=plan[8];draw()}
+function get(k){return Math.min(+( $(k).max||10000000),Math.max(+$(k).min,+$(k).value||0))}
+function draw(){const state=values[curr];for(const k of Object.keys(state))state[k]=k==='ai'?$('ai').checked:get(k);
+if(!$('plans').children.length)$('plans').innerHTML=plans.map((p,j)=>'<button data-id="'+j+'">'+p[0]+'<span></span></button>').join('');
+plans.forEach((p,j)=>{const b=$('plans').children[j];b.setAttribute('aria-pressed',String(j===curr));b.querySelector('span').textContent=fmt(values[j].price,values[j].price%1?2:0)+(j>1?' / seat':' / mo')});
+let {price,seats,infra,mins,buyers,calls,unit,ai}=state;
+const invoice=price*Math.max(1,Math.round(seats)),pay=invoice*get('percent')/100+get('fee'),labour=get('rate')*mins/60,models=ai?unit*calls:0,shared=get('fixed')+get('free')*get('subsidy'),cm=invoice-pay-infra-labour-models,net=cm*buyers-shared,per=net/buyers,goal=get('goal');
+$('calls').disabled=$('unit').disabled=!ai;$('qty').textContent=num(buyers);$('support').textContent=mins+' min';
+$('modelnote').textContent=ai?fmt(models)+' per account. Count billable requests, including retries.':'Customer pays their own provider. Routine data refreshes use no inference.';
+$('net').textContent=fmt(net);$('net').className='big '+(net>=0?'good':'bad');$('status').textContent=net>=goal?'Target met':net<0?'Below break-even':'Below target';
+$('goalmsg').innerHTML=cm>0?'<b>'+num(Math.ceil((goal+shared)/cm))+' accounts</b> to reach '+fmt(goal,0)+' a month after the costs below.':'Each additional account contributes zero or less. Change pricing or costs before scaling.';
+$('stats').innerHTML=[['Monthly revenue',fmt(invoice*buyers,0)],['Contribution / account',fmt(cm)],['Support time',num(+(buyers*mins/60).toFixed(1))+' h'],['Break-even accounts',cm>0?num(Math.ceil(shared/cm)):'Unreachable']].map(([k,v])=>'<div><small>'+k+'</small><b>'+v+'</b></div>').join('');
+const items=[['Infrastructure',infra,'#79bcff'],['Payment processing',pay,'#9ba2b0'],['Support',labour,'#b79cff'],['Included inference',models,'#ff795b'],['Fixed costs and free users',shared/buyers,'#eabb6c'],['Surplus',per,per>=0?'#61dbb4':'#ff795b']];
+$('bar').innerHTML=items.map(([k,v,c])=>'<div style="width:'+Math.max(0,v)*100/Math.max(.00001,invoice,invoice-per)+'%;background:'+c+'"></div>').join('');
+$('legend').innerHTML=items.map(([k,v,c])=>'<div class="key"><span><i style="background:'+c+'"></i>'+k+'</span><b>'+fmt(v)+'</b></div>').join('');
+const cost=unit*calls*buyers;
+$('sensitivity').textContent=(ai?'Customer-funded inference':'Bundling inference')+' would change surplus by '+(ai?'+':'−')+fmt(cost,0)+'/mo';
+$('sdetail').textContent=num(calls)+' runs per account at '+fmt(unit,3)+' each. '+(unit>0?'At the current price and volume, '+num(Math.max(0,Math.floor((per+models)/unit)))+' runs per account fit before the surplus runs out.':'Set a non-zero cost per run to test a usage cap.')}
+$('plans').onclick=e=>{let b=e.target.closest('button');if(b)choose(+b.dataset.id)};$('reset').onclick=reset;
+document.addEventListener('input',draw);document.addEventListener('change',e=>{let el=e.target;if(el.type==='number'){el.value=el.step==='1'?Math.round(get(el.id)):get(el.id);draw()}});reset()
+</script></body></html>
