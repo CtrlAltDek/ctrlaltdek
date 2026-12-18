@@ -233,3 +233,12 @@ export function nextIndex(i, delta, n) {
   if (n <= 0) return -1;
   return (((i + delta) % n) + n) % n;
 }
+
+// Event IDs are "<stream>:<n>". Returns n only for the stream this client's
+// snapshot came from; an ID from any other stream (another process or profile)
+// returns null and the client must reload its snapshot.
+export function eventCursor(id, stream) {
+  const m = /^([0-9a-f]{16}):(\d{1,15})$/.exec(String(id || ""));
+  if (!m || !stream || m[1] !== stream) return null;
+  return Number(m[2]);
+}
