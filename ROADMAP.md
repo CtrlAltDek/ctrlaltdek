@@ -1,56 +1,106 @@
 # Public roadmap
 
-Status: in progress, December 2026. Phases describe outcomes; no launch date or price is committed. A ticked item has tests or recorded evidence; *Progress* notes say what remains. Details: [RUNNING](docs/RUNNING.md), [threat model status](docs/THREAT-MODEL.md#implementation-status-m0m1-december-2026), [ADRs](docs/adr/).
+**Proposed sequence, 18 December 2026.** Give your agents a screen of their
+own without giving them control of yours. The first live milestone is a useful
+personalised Dek, not a particular provider, subscription, write or hosting
+model. This plan replaces the Copilot-first exit criterion. It authorises no
+live connections, credentials, spending or account changes.
 
-## M0 — foundations
+## Starting point
 
-- [ ] Establish the independent repository, CI, dependency management, security reporting and cross-platform build matrix.
-  *Progress:* [Hosted fixture CI](https://github.com/CtrlAltDek/ctrlaltdek/pull/1/checks) runs on pull requests and pushes to `main`. See [SECURITY.md](SECURITY.md) for confidential reporting; do not assume private vulnerability reporting is enabled.
-- [ ] Validate the runtime choice on Windows, macOS, Ubuntu and Debian; record architecture decisions and adapter capability tests.
-  *Progress:* Debian 12 (host, aarch64) and Debian/Ubuntu keyring container evidence are recorded in [ADR 0002](docs/adr/0002-stack-validation.md). Hosted Go tests are distinct from native Windows and macOS keychain checks.
-- [ ] Implement strict view, source, event, action and policy schemas. Establish controlled storage and a deterministic fake provider.
-  *Progress:* strict view and intent inputs, registered sources, encrypted records and fake provider; the event hub accepts arbitrary internal payloads and organisation policy is compiled fixture data.
-- [x] Complete a threat model and a minimal trusted control surface before allowing real secrets or writes.
+- **Implemented at `75abfbc`:** [offline fixtures](docs/RUNNING.md), browser columns, declarative revisions and restore, simulated agent, hooks and action inbox, encrypted disk option with private-root checks. Keep the labelled, zero-external-effect fixture experience permanently. [Opt-in HTTP/feed and local Git reads](docs/adr/0005-live-read-connectors.md) do not establish authenticated GitHub access.
+- **Experimental:** the [inbound prototype](docs/adr/0007-inbound-mcp-interface.md) exercised fixture tools only. [Outbound testing](docs/adr/0003-agent-transport.md) blocked subscription inference for the evaluated Copilot pair under required isolation. Neither experiment demonstrates a supported live agent.
+- **Not yet established:** baseline merge readiness, production broker enforcement, authenticated GitHub, processor grants, live personal edits, remote connectivity or provider writes. See [implementation evidence](docs/THREAT-MODEL.md#implementation-status-m0m1-december-2026), not the diagrams, for current behaviour.
 
-**Exit:** runnable test/demo shell with no external effects, reviewed boundaries and reproducible tests.
-*Status:* local fixture flow demonstrated (Go + web unit + browser e2e suites). Hosted checks are not an independent boundary review.
+## Delivery and dependencies
 
-## M1 — free self-hosted MVP
+Work in small reviewed increments, fixture contracts before implementation,
+denials before live opt-in. Order below expresses priority; **edges, not row
+order, are prerequisites**. Shared interfaces land once with the broker owner.
+Use one integration branch per change; do not merge spike trees wholesale.
 
-- [x] A lightweight browser UI with named workspaces, horizontally arranged independently scrollable feed columns, responsive mobile layout and keyboard controls.
-- [x] Versioned source bindings and view documents. Create, resize/reorder, filter, duplicate, save, expire and restore views; reject stale or invalid patches.
-- [ ] Deterministic collectors for selected local Git repo metadata, GitHub PRs/checks, registered HTTP JSON/RSS and status feeds. Support a starter threat/news view and imported threat-model summaries.
-  *Progress:* live opt-in local Git and HTTP JSON/RSS/Atom/status collectors; fixture GitHub PRs/checks, advisories and threat-model summary. Missing: live GitHub PR/check reads, which need an approved test repository and token.
-- [x] A generic HTTP/API connector driven by operator-approved fixed endpoints, methods and field mappings. No arbitrary live URL execution from views or prompts. (Read-only GET; see [ADR 0005](docs/adr/0005-live-read-connectors.md).)
-- [ ] Copilot adapter using a verified documented CLI/SDK transport, real provider capability checks, local fake-agent fallback for testing and agent-independent contracts.
-  *Progress:* agent-independent contract, strict output decoding, transfer policy and fake agent are done; Copilot transport and credential behaviour researched ([ADR 0003](docs/adr/0003-agent-transport.md)). The adapter stays disabled pending approval of credential custody and isolation.
-- [x] A visible action inbox with distinct source read and destination write grants. Propose a GitHub review or a message to an operator-selected Discord channel; require a reviewed and revalidated execution plan. Demonstrate read-only, write-only and disabled connectors. (Against the simulated provider.)
-- [ ] Durable, bounded consents (once, exact repeat and scoped rules), revocation, rule inspection, trusted approval UI and redacted action history.
-  *Progress:* fixture consent, revocation and in-process concurrency tests exist. Durable execution claims, atomic persistence and fail-closed handling of persistence errors remain outstanding.
-- [ ] Keychain-backed secret references on supported systems and encrypted sensitive persistent state; browser sessions never hold connector/model tokens.
-  *Progress:* encrypted state with the root key in the OS vault is done and verified with GNOME Keyring in containers. Missing: macOS/Windows verification, and connector secret references (fixture connectors use the simulated vault).
-- [ ] Hook discovery/status and an enforceable required-check interface; show effective operation and explicit failures. A simulated hook must remain clearly labelled.
-  *Progress:* the enforceable required-check interface and configured-vs-observed status are done, with simulated hooks labelled. Missing: discovery of real hooks.
-- [x] Versioned activity policy and endpoint contract suitable for enterprise network and endpoint controls. (`ctrlaltdek routes`, `/v1/manifest`.)
+| Gate and owner | Requires | Exit evidence |
+|---|---|---|
+| G0 · baseline maintainers | Existing [fixture PR](https://github.com/CtrlAltDek/ctrlaltdek/pull/1) | Verify the storage correction and CI on the reviewed head, retain dependency and secret scans, reproducibility, browser and platform tests, then obtain review and merge. No skipped security test counted as a pass. |
+| F · broker and platform | G0 | Separate profiles and protected state; bind identities, decisions and effective requests; enforce complete transfers, durable claims, audit and revocation. Verify the applicable native vault, session, network and required-hook controls. |
+| R · GitHub connector | F | Authenticate a selected account and repository IDs with read-only grants. Collect PRs, checks and workflow state with provenance, bounded pagination, rate-aware refresh and honest stale/partial status. Security findings, private data and other forge versions need their own scopes and evidence. |
+| M · inbound gateway | F | Deliver provider-neutral MCP, independent authentication, processor registration and response enforcement. For use in U, prove the exact local client or other approved host profile against the broker. No outbound worker, BYOK or ChatGPT prerequisite. |
+| V · view service and trusted UI | F | Implement scoped personal creation and editing through the shared service, with inspection, undo, delete, revocation and render-time checks. Prove independently with synthetic callers. Persistent/shared authority is separate. |
+| U · product and independent reviewer | R **and** V **and** (M **or** A), on one compatible profile | Demonstrate the live workflow below with explicit source and processor approval. A verified outbound route can substitute for M; neither route inherits evidence from the other. |
 
-**Exit:** the complete offline fixture flow passes end-to-end. A separately opted-in live test proves real GitHub reads and the chosen supported Copilot adapter. Real review/post execution is demonstrated only in explicitly approved test resources with appropriate scopes and after the enforcement tests pass. Document per-platform supported capabilities and any gaps; unsupported security-critical operations stay disabled.
-*Status:* the offline fixture flow passes end to end. Live reads are proven for HTTP/feeds and local Git only. Live GitHub reads, the Copilot adapter and real review/post execution await operator-approved test resources, credentials and decisions.
+```mermaid
+flowchart TD
+    G["G0 Baseline merged"] --> F["F Shared broker"]
+    F --> R["R GitHub reads"]
+    F --> V["V Personal edits"]
+    F --> M["M Inbound MCP"]
+    F --> A["A Outbound agent"]
+    M --> O{"Either verified route"}
+    A --> O
+    R --> J{"All three"}
+    V --> J
+    O --> J
+    J --> U["U Live personalised Dek"]
+    M --> T["T Remote ChatGPT"]
+    F --> W["W External actions"]
+    F --> E["E Enterprise profiles"]
+```
 
-## M2 — broader coverage and robustness
+[Diagram source](docs/diagrams/delivery.mmd). F applies to each profile; M
+includes the neutral gateway and the selected client checks. For a remote
+ChatGPT demonstration, verify the gateway first and add T to that route only.
+Offline design and synthetic work can proceed in parallel without relaxing
+release dependencies.
 
-- [ ] Claude Code, Codex and Antigravity as supported by their documented interfaces. Evaluate Cursor independently (native support remains theoretical in cARL at the time of writing), as well as Gemini CLI. Match cARL’s supported harness coverage without making cARL a dependency.
-- [ ] Broader connectors: Mastodon, Bluesky, X, Discord, additional Git forges and other registered API/HTTP/feeds; separate read and publish routes by provider.
-- [ ] More report types, scheduled watches, event-driven investigations, encrypted history/export and migration/restore.
-- [ ] Verified hook integrations for Headroom, JFrog Boost, available security tools and approved custom hooks. Provide version and coverage evidence.
-- [ ] Managed browser/PWA install, signed native packaging, release integrity and policy templates for corporate deployments.
-- [ ] Benchmark startup, update latency, inference cost and memory on low-power systems.
-  *Progress:* `cmd/cadbench` measures startup, idle CPU/RSS, snapshot and SSE sizes and latency; first results are in [BENCHMARKS](docs/BENCHMARKS.md). Inference cost needs a real adapter.
+### U: the live demonstration
 
-## M3 — paid offerings, subject to demand
+Ask an authorised agent for “my open PRs and failing builds, grouped by
+repository”, then move the most urgent items up without repeated layout
+approvals, code changes or a restart. Include security findings when separately
+authorised. Compare results and omissions with the approved sources, show
+freshness and keyboard access, reject a stale edit, undo, revoke and verify
+deterministic refresh **without further inference**. Record the actual route,
+released fields, request cost or unknown cost, latency and limits. No provider
+write. Follow with time-zone-aware changes since yesterday, release readiness
+and an attributed announcement draft, never automatic publication.
 
-- [ ] Optional workflow/report packs, convenience features, support, multi-device coordination and team collaboration.
-- [ ] Customer-managed team deployment and centrally governed multi-user capabilities, shared workspaces and approval routing.
-- [ ] Evaluate hosted encrypted coordination with paired self-hosted brokers.
-- [ ] Evaluate a full hosted service only after evidence of demand, sustainable economics and security design review.
+### Independently gated work
 
-All phases are subject to provider capabilities and security acceptance. Paid features are additive; the free self-hosted core and its security controls remain intact.
+| Owner | Dependency and scope |
+|---|---|
+| T · remote integration | Neutral M controls plus independently reviewed reachability, actual host eligibility and OAuth interoperability. Preserve free customer-managed remote access. The assessed tunnel is blocked. |
+| A · outbound adapter | F plus the [outbound gates](docs/adr/0003-agent-transport.md#proposed-outbound-boundary). Broker-mediated BYOK is a feasibility candidate, not a required purchase or fallback. Other documented agents can qualify separately. |
+| W · action connectors | F plus destination-specific authority, target verification and independent review. Gate comments, reviews, approvals and Discord publishing separately. No worker requirement for paths that never launch one. |
+| E · deployment owners | F plus the applicable managed network, federation, vault, hook or packaging evidence. A required control blocks that deployment until proven; optional extensions do not block others. |
+
+Parallel feasibility research is neither a release dependency nor authority
+to expose the broker. Broader connectors, history/export, signed clients and
+multi-user operation follow
+their own reviews. Optional [managed connectivity](docs/adr/0007-inbound-mcp-interface.md#reachability)
+and directory distribution remain future possibilities, not a SaaS build.
+The complete Apache-2.0 self-hosted core, including all security, remains free.
+
+## Release rule
+
+Apply the [positive and negative gates](docs/THREAT-MODEL.md#capability-gates)
+for the advertised capability **and** deployment profile. Record exact revision,
+OS/architecture, storage and vault, network path, mandatory controls, client
+and provider versions, redacted outcomes, independent reviewer, limitations
+and rollback. Compare startup, RSS/CPU, refresh and interaction latency with
+[fixture measurements](docs/BENCHMARKS.md) on claimed hardware. A cross-build,
+different OS, mock vault or provider success is not transferable evidence.
+Disable unsupported combinations explicitly. No universal all-provider,
+all-platform or enterprise launch gate.
+
+## Operator decisions and blockers, in priority order
+
+Only non-secret choices belong here. Provision secrets solely through an
+approved trusted flow. Pending decisions stop the affected boundary, not
+unrelated offline engineering.
+
+1. **G0 — merge:** the fixture PR includes the [Windows private-root correction](docs/THREAT-MODEL.md#windows-storage-evidence). [All six hosted jobs passed at `75abfbc`](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50350597899). Confirm [current checks](https://github.com/CtrlAltDek/ctrlaltdek/pull/1/checks) and maintainer review before merge; CI is not native vault sign-off.
+2. **F — authority and custody:** name the supported profile, policy owner and reviewer; approve principal mapping, data migration/recovery, vault testing, origins, egress, required checks, classification and disclosure budgets, consent lifetime, audit retention and unknown-outcome reconciliation.
+3. **R — collection:** choose host, disposable account, repository IDs, authentication method, read scopes, polling limits and test window. Approve the exact reads separately; no ambient developer credentials.
+4. **M — client authentication:** for a same-machine client, decide whether to allow [local registration](docs/adr/0007-inbound-mcp-interface.md#local-registration-without-an-identity-service) after verifying endpoint and keychain support and reviewing bearer replay risk. No identity service is required for that profile. Remote HTTP requires an approved OAuth issuer and client mode.
+5. **V/U — personal workflow:** review the proposed ADR and grants for the chosen M or A path. Select a distinguishable registration, handling policy, fields, purpose, expiry, view quotas and audience. Authorise a synthetic integration first, then the exact live transfer and demonstration independently. Private data is a separate decision.
+6. **Conditional routes:** for T require network and workspace approval, exposure and teardown plan; for A approve provisioned artifacts, isolation, model, endpoint and spending ceiling. For W approve each operation, actor, target, payload, audience and cleanup separately. For E obtain the applicable control owners' sign-off. No implied consent across routes.
