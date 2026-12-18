@@ -37,7 +37,7 @@ Tests, containers, LAN access and live sources: see [Running CtrlAltDek](docs/RU
 | [Roadmap](ROADMAP.md) | Proposed delivery phases and acceptance criteria |
 | [Architecture](docs/ARCHITECTURE.md) | Initial design, contracts and deployment boundaries |
 | [Technology decision](docs/adr/0001-initial-runtime.md) | Proposed stack, alternatives and validation |
-| [Decision records 0002–0005](docs/adr/) | Stack validation, agent transport, storage encryption, live read connectors |
+| [Decision records 0002–0006](docs/adr/) | Stack validation, agent transport, storage encryption, live read connectors, managed network (proposed) |
 | [Running](docs/RUNNING.md) | Build, test, containers, ports and live sources |
 | [Threat model](docs/THREAT-MODEL.md) | Trust boundaries, abuse cases and release gates |
 | [Commercial model](docs/COMMERCIAL.md) | Free core and possible monetisation |
