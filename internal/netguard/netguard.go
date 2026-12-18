@@ -57,12 +57,21 @@ type Client struct {
 	hc    *http.Client
 }
 
-// New builds a client. It fails closed when an environment proxy is configured.
-func New(p Policy) (*Client, error) {
+// ProxyConfigured reports whether a proxy environment variable is set, in which
+// case New refuses to build a client.
+func ProxyConfigured() bool {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
 		if os.Getenv(k) != "" {
-			return nil, ErrProxyConfigured
+			return true
 		}
+	}
+	return false
+}
+
+// New builds a client. It fails closed when an environment proxy is configured.
+func New(p Policy) (*Client, error) {
+	if ProxyConfigured() {
+		return nil, ErrProxyConfigured
 	}
 	if p.MaxBytes <= 0 {
 		p.MaxBytes = DefaultMaxBytes

@@ -264,6 +264,10 @@ func (s *Store) InstallID() string { return s.installID }
 // Close releases resources.
 func (s *Store) Close() error {
 	var errs []error
+	if s.runtime != nil && s.policy != nil {
+		// Fold the WAL back into the database so no write-ahead log outlives the broker.
+		errs = append(errs, s.Checkpoint())
+	}
 	if s.runtime != nil {
 		errs = append(errs, s.runtime.Close())
 	}

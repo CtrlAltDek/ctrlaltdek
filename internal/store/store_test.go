@@ -80,9 +80,15 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); err == nil {
 		t.Fatal("second broker opened a locked runtime directory")
 	}
-	s.Checkpoint()
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	scan("closed")
+	for _, db := range []string{"runtime.db", "policy.db"} {
+		if info, err := os.Stat(filepath.Join(dir, db+"-wal")); err == nil && info.Size() > 0 {
+			t.Errorf("%s-wal still holds %d bytes after Close", db, info.Size())
+		}
+	}
 
 	s2, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
 	if err != nil {

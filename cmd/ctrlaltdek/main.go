@@ -24,6 +24,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/gitlocal"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/server"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -244,7 +245,7 @@ func doctor(args []string, w io.Writer) error {
 		{"capability": "encrypted storage (disk)", "status": statusIf(vs.State == vault.StateAvailable, "available", "blocked: OS credential store "+vs.State)},
 		{"capability": "fixture mode", "status": "available"},
 		{"capability": "live read: local Git (--git-repo)", "status": statusIf(gitErr == nil, "available (opt-in; read-only, no network)", "unavailable: git not on PATH")},
-		{"capability": "live read: HTTP JSON/RSS/Atom (--http-sources)", "status": statusIf(os.Getenv("HTTPS_PROXY")+os.Getenv("https_proxy")+os.Getenv("HTTP_PROXY")+os.Getenv("http_proxy")+os.Getenv("ALL_PROXY")+os.Getenv("all_proxy") == "", "available (opt-in; allowlisted public HTTPS GET only)", "blocked: proxy environment set (unsupported, fails closed)")},
+		{"capability": "live read: HTTP JSON/RSS/Atom (--http-sources)", "status": statusIf(!netguard.ProxyConfigured(), "available (opt-in; allowlisted public HTTPS GET only)", "blocked: proxy environment set (unsupported, fails closed)")},
 		{"capability": "live GitHub reads and provider writes", "status": "disabled (awaiting approved test resources and credentials)"},
 		{"capability": "agent: Copilot", "status": "disabled (pending credential custody and isolation approval)"},
 	}
@@ -266,7 +267,7 @@ func doctor(args []string, w io.Writer) error {
 	fmt.Fprintf(w, "Ambient credentials : %s (never used)\n\n", strings.Join(orNone(ambient), ", "))
 	fmt.Fprintln(w, "Capabilities:")
 	for _, c := range caps {
-		fmt.Fprintf(w, "  %-28s %s\n", c["capability"], c["status"])
+		fmt.Fprintf(w, "  %-48s %s\n", c["capability"], c["status"])
 	}
 	fmt.Fprintln(w, "\nAgent CLIs on PATH (not executed unless --probe-agents):")
 	for _, h := range agent.DetectHarnesses() {
