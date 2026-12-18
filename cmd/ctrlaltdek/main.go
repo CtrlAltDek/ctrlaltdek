@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -31,6 +32,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/version"
 	"github.com/ctrlaltdek/ctrlaltdek/web"
+	"golang.org/x/term"
 )
 
 const usage = `CtrlAltDek — give your agents a screen of their own without giving them control of yours.
@@ -39,6 +41,7 @@ Usage:
   ctrlaltdek serve   [flags]   Run the broker and browser client (fixture profile by default)
   ctrlaltdek pairing-token <socket>  Request one fresh code from a local broker
   ctrlaltdek doctor  [flags]   Report platform capabilities (credential store, runtime dir, agents)
+  ctrlaltdek vault   <command> Manage the local encrypted vault from a trusted terminal
   ctrlaltdek routes  [--mode]  Print the activity route and egress manifest (JSON)
   ctrlaltdek migrate-profile --runtime-dir <dir>  Move a pre-profile disk store into the fixture profile
   ctrlaltdek version           Print build information
@@ -63,6 +66,8 @@ func main() {
 		}
 	case "doctor":
 		err = doctor(os.Args[2:], os.Stdout)
+	case "vault":
+		err = vaultCommand(os.Args[2:], os.Stdout)
 	case "routes":
 		err = routes(os.Args[2:], os.Stdout)
 	case "migrate-profile":
@@ -96,7 +101,7 @@ func serve(args []string) error {
 	modeFlag := fs.String("mode", "fixture", "profile: fixture (offline simulation, the default) or live (operator-registered read-only sources only)")
 	storeMode := fs.String("store", "memory", "runtime storage: memory or disk")
 	dir := fs.String("runtime-dir", "", "runtime base directory for --store disk; each profile uses its own subdirectory (default: platform app-data dir)")
-	vaultKind := fs.String("vault", "", "storage key custody: fixture (fixture memory only), memory (live memory only) or os (OS credential store; required for disk)")
+	vaultKind := fs.String("vault", "", "storage key custody: fixture, memory, os or local (experimental, operator-unlocked)")
 	var gitRepos multiFlag
 	fs.Var(&gitRepos, "git-repo", "live profile: local Git repository to read commit metadata from (repeatable; read-only, no network)")
 	httpSources := fs.String("http-sources", "", "live profile: operator config file registering read-only HTTP JSON/RSS/Atom sources (default: none, no egress)")
@@ -156,7 +161,18 @@ func serve(args []string) error {
 		}
 		repos = append(repos, r)
 	}
-	cfg := app.Config{Mode: pmode, Store: mode, Dir: rd, StorageVault: vk, HTTPSources: hs0, GitRepos: repos}
+	var localPassphrase []byte
+	if vk == "local" {
+		if pmode != profile.Live || mode != store.Disk {
+			return errors.New("--vault local requires --mode live --store disk")
+		}
+		localPassphrase, err = readTerminalSecret("Vault passphrase: ")
+		if err != nil {
+			return err
+		}
+		defer clear(localPassphrase)
+	}
+	cfg := app.Config{Mode: pmode, Store: mode, Dir: rd, StorageVault: vk, LocalVaultPassphrase: localPassphrase, HTTPSources: hs0, GitRepos: repos}
 	if pmode == profile.Fixture {
 		cfg.ExtraSources, cfg.Speed, cfg.Seed = *extra, *speed, 2026
 	}
@@ -275,21 +291,232 @@ func migrateProfile(args []string, w io.Writer) error {
 	return err
 }
 
+func vaultCommand(args []string, w io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: ctrlaltdek vault init|change-passphrase|rotate-master-key|backup|restore")
+	}
+	switch args[0] {
+	case "init":
+		return vaultInit(args[1:], w)
+	case "change-passphrase":
+		return vaultWithUnlock(args[1:], "change-passphrase", func(v *vault.Local, _ string) error {
+			next, err := readTerminalSecret("New vault passphrase: ")
+			if err != nil {
+				return err
+			}
+			defer clear(next)
+			confirm, err := readTerminalSecret("Repeat new vault passphrase: ")
+			if err != nil {
+				return err
+			}
+			defer clear(confirm)
+			if subtle.ConstantTimeCompare(next, confirm) != 1 {
+				return errors.New("new passphrases do not match")
+			}
+			return v.ChangePassphrase(context.Background(), next)
+		})
+	case "rotate-master-key":
+		return vaultWithUnlock(args[1:], "rotate-master-key", func(v *vault.Local, _ string) error {
+			return v.RotateMasterKey(context.Background())
+		})
+	case "backup":
+		return vaultBackup(args[1:])
+	case "restore":
+		return vaultRestore(args[1:], w)
+	default:
+		return fmt.Errorf("unknown vault command %q", args[0])
+	}
+}
+
+func vaultInit(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("vault init", flag.ExitOnError)
+	base := fs.String("runtime-dir", "", "runtime base directory (default: platform application-data directory)")
+	mode := fs.String("mode", string(profile.Live), "profile mode; local vault is live-profile only")
+	fs.Parse(args)
+	if *mode != string(profile.Live) {
+		return errors.New("local vault initialization is restricted to --mode live")
+	}
+	runtimeBase, err := resolveRuntimeBase(*base)
+	if err != nil {
+		return err
+	}
+	if err := store.CheckOutsideWorktree(runtimeBase); err != nil {
+		return err
+	}
+	id, dir, err := profile.Open(runtimeBase, profile.Live)
+	if err != nil {
+		return err
+	}
+	local, err := vault.NewLocal(dir, id)
+	if err != nil {
+		return err
+	}
+	passphrase, err := readTerminalSecret("New vault passphrase (12+ UTF-8 bytes): ")
+	if err != nil {
+		return err
+	}
+	defer clear(passphrase)
+	confirm, err := readTerminalSecret("Repeat new vault passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer clear(confirm)
+	if subtle.ConstantTimeCompare(passphrase, confirm) != 1 {
+		return errors.New("new passphrases do not match")
+	}
+	if err := local.Initialize(context.Background(), passphrase); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "Initialized encrypted local vault for live profile %s under %s. The vault is locked; serve prompts for operator unlock.\n", id.Profile, dir)
+	return err
+}
+
+func vaultWithUnlock(args []string, command string, action func(*vault.Local, string) error) error {
+	fs := flag.NewFlagSet("vault "+command, flag.ExitOnError)
+	base := fs.String("runtime-dir", "", "runtime base directory (default: platform application-data directory)")
+	fs.Parse(args)
+	runtimeBase, err := resolveRuntimeBase(*base)
+	if err != nil {
+		return err
+	}
+	id, dir, err := openExistingLiveProfile(runtimeBase)
+	if err != nil {
+		return err
+	}
+	local, err := vault.NewLocal(dir, id)
+	if err != nil {
+		return err
+	}
+	passphrase, err := readTerminalSecret("Vault passphrase: ")
+	if err != nil {
+		return err
+	}
+	if err := local.Unlock(context.Background(), passphrase); err != nil {
+		clear(passphrase)
+		return err
+	}
+	clear(passphrase)
+	defer local.Lock()
+	return action(local, dir)
+}
+
+func vaultBackup(args []string) error {
+	fs := flag.NewFlagSet("vault backup", flag.ExitOnError)
+	base := fs.String("runtime-dir", "", "runtime base directory (default: platform application-data directory)")
+	output := fs.String("output", "", "new private destination for an encrypted vault-only backup")
+	fs.Parse(args)
+	if *output == "" {
+		return errors.New("vault backup requires --output")
+	}
+	return vaultWithUnlock([]string{"--runtime-dir", *base}, "backup", func(v *vault.Local, _ string) error {
+		return v.Backup(context.Background(), *output)
+	})
+}
+
+func vaultRestore(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("vault restore", flag.ExitOnError)
+	base := fs.String("runtime-dir", "", "existing runtime base directory (default: platform application-data directory)")
+	input := fs.String("input", "", "encrypted vault-only backup to restore")
+	fs.Parse(args)
+	if *input == "" {
+		return errors.New("vault restore requires --input")
+	}
+	runtimeBase, err := resolveRuntimeBase(*base)
+	if err != nil {
+		return err
+	}
+	id, dir, err := openExistingLiveProfile(runtimeBase)
+	if err != nil {
+		return err
+	}
+	if err := vault.RestoreBackup(context.Background(), *input, dir, id); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "Restored encrypted vault file for live profile %s. Verify it by unlocking before starting the broker.\n", id.Profile)
+	return err
+}
+
+func openExistingLiveProfile(runtimeBase string) (profile.Identity, string, error) {
+	if _, err := os.Lstat(filepath.Join(runtimeBase, profile.InstallationFile)); err != nil {
+		return profile.Identity{}, "", errors.New("live profile is not initialized; run 'ctrlaltdek vault init' first")
+	}
+	if _, err := os.Lstat(filepath.Join(runtimeBase, string(profile.Live), profile.ProfileFile)); err != nil {
+		return profile.Identity{}, "", errors.New("live profile identity is missing; keep the runtime data and inspect it before recovery")
+	}
+	return profile.Open(runtimeBase, profile.Live)
+}
+
+func resolveRuntimeBase(path string) (string, error) {
+	if path != "" {
+		return filepath.Abs(path)
+	}
+	return store.DefaultDir()
+}
+
+func readTerminalSecret(prompt string) ([]byte, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return nil, errors.New("vault passphrase requires an interactive trusted terminal; no stdin, argv or environment fallback is allowed")
+	}
+	fmt.Fprint(os.Stderr, prompt)
+	secret, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		clear(secret)
+		return nil, errors.New("could not read vault passphrase from terminal")
+	}
+	return secret, nil
+}
+
 func doctor(args []string, w io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
 	probe := fs.Bool("probe-agents", false, "run detected agent CLIs with --version (empty environment)")
+	backend := fs.String("vault", "os", "selected storage-key backend: os or local")
+	mode := fs.String("mode", string(profile.Live), "profile to inspect when --vault local is selected")
+	base := fs.String("runtime-dir", "", "runtime base directory (default: platform application-data directory)")
 	fs.Parse(args)
 	ctx := context.Background()
 	rep := map[string]any{"version": version.Get(), "os": runtime.GOOS, "arch": runtime.GOARCH, "cpus": runtime.NumCPU()}
 
-	vs := vault.NewOS().Status(ctx)
-	rep["osCredentialStore"] = vs
-	dir, derr := store.DefaultDir()
-	rd := map[string]any{"path": dir}
+	osVault := vault.NewOS().Status(ctx)
+	rep["osCredentialStore"] = osVault
+	selected := osVault
+	runtimeBase, derr := resolveRuntimeBase(*base)
 	if derr != nil {
-		rd["error"] = derr.Error()
-	} else if err := store.CheckOutsideWorktree(dir); err != nil {
+		return derr
+	}
+	if *backend == "local" {
+		if *mode != string(profile.Live) {
+			return errors.New("doctor --vault local requires --mode live")
+		}
+		id, _, err := profile.Inspect(runtimeBase, profile.Live)
+		if err != nil {
+			selected = vault.Status{Backend: "local-encrypted", Persistent: true, CheckedAt: time.Now().UTC()}
+			if errors.Is(err, os.ErrNotExist) {
+				selected.State = vault.StateMissing
+				selected.UnlockRequired = true
+				selected.Detail = "Live profile or local vault is not initialized; run the trusted vault initialization command."
+			} else {
+				selected.State = vault.StateError
+				selected.Detail = "Live profile identity is unavailable or invalid; inspect the runtime directory."
+			}
+		} else {
+			selected = vault.InspectLocal(runtimeBase, id)
+		}
+	} else if *backend != "os" {
+		return errors.New("doctor --vault must be os or local")
+	}
+	rep["selectedCredentialBackend"] = *backend
+	rep["credentialBackendStatus"] = selected
+	rep["persistentStorageReady"] = selected.State == vault.StateAvailable
+	rep["restartRequiresOperatorUnlock"] = selected.UnlockRequired
+	rep["recovery"] = selected.Recovery
+	rep["liveOperationsPermitted"] = false
+	rep["liveOperationsReason"] = "No credentialed live connector or verified live agent is enabled in this build."
+	dir := runtimeBase
+	rd := map[string]any{"path": dir}
+	if err := store.CheckOutsideWorktree(dir); err != nil {
 		rd["error"] = err.Error()
 	} else {
 		rd["outsideWorktree"] = true
@@ -314,7 +541,7 @@ func doctor(args []string, w io.Writer) error {
 	_, gitErr := exec.LookPath("git")
 	caps := []map[string]string{
 		{"capability": "encrypted storage (memory)", "status": "available"},
-		{"capability": "encrypted storage (disk)", "status": statusIf(vs.State == vault.StateAvailable, "available", "blocked: OS credential store "+vs.State)},
+		{"capability": "encrypted storage (disk)", "status": statusIf(selected.State == vault.StateAvailable, "available", "blocked: selected "+*backend+" vault "+selected.State)},
 		{"capability": "fixture profile (default)", "status": "available (offline; simulated sources, agent, vault and outcomes)"},
 		{"capability": "live profile (--mode live)", "status": "available (opt-in; separate storage, keys and history; read-only sources only, no agent or provider writes)"},
 		{"capability": "live read: local Git (--mode live --git-repo)", "status": statusIf(gitErr == nil, "available (opt-in; read-only, no network)", "unavailable: git not on PATH")},
@@ -330,7 +557,14 @@ func doctor(args []string, w io.Writer) error {
 	}
 	v := version.Get()
 	fmt.Fprintf(w, "CtrlAltDek %s · %s · %s\n\n", v.Version, v.Platform, v.GoVersion)
-	fmt.Fprintf(w, "OS credential store : %s — %s %s\n", vs.Backend, vs.State, vs.Detail)
+	fmt.Fprintf(w, "OS credential store : %s — %s %s\n", osVault.Backend, osVault.State, osVault.Detail)
+	fmt.Fprintf(w, "Selected vault       : %s — %s %s\n", selected.Backend, selected.State, selected.Detail)
+	fmt.Fprintf(w, "Persistent storage   : %s\n", statusIf(selected.State == vault.StateAvailable, "ready", "not ready"))
+	fmt.Fprintf(w, "Restart unlock       : %s\n", statusIf(selected.UnlockRequired, "operator required", "not required"))
+	if selected.Recovery != "" {
+		fmt.Fprintf(w, "Recovery             : %s\n", selected.Recovery)
+	}
+	fmt.Fprintf(w, "Live operations      : disabled (%s)\n", rep["liveOperationsReason"])
 	fmt.Fprintf(w, "Runtime directory   : %s", dir)
 	if e, ok := rd["error"]; ok {
 		fmt.Fprintf(w, " (%v)", e)

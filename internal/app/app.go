@@ -39,8 +39,13 @@ type Config struct {
 	Dir string
 	// StorageVault selects storage key custody: "fixture" (simulated, fixture
 	// memory stores only), "memory" (process memory, live memory stores only)
-	// or "os" (OS credential store, required for disk). Empty picks the default.
+	// "os" (OS credential store) or "local" (operator-unlocked encrypted file,
+	// live disk only). Empty picks the default.
 	StorageVault string
+	// LocalVaultPassphrase is accepted only from trusted operator input and is
+	// cleared by New immediately after unlocking. Never load it from config,
+	// argv, environment, browser or agent data.
+	LocalVaultPassphrase []byte
 
 	// Fixture-only inputs.
 	ExtraSources int
@@ -150,7 +155,15 @@ func (cfg *Config) resolve() error {
 		default:
 			cfg.StorageVault = "memory"
 		}
-	case "os":
+	case "os", "local":
+		if cfg.StorageVault == "local" {
+			if cfg.Mode != profile.Live {
+				return fmt.Errorf("%w: the local credential vault is live-profile only", ErrMixedInput)
+			}
+			if cfg.Store != store.Disk {
+				return errors.New("the local credential vault requires encrypted disk storage")
+			}
+		}
 	case "fixture", "memory":
 		if cfg.Store == store.Disk {
 			return errors.New("disk storage requires the OS credential store (--vault os); a simulated or process-memory vault cannot protect persistent data")
@@ -166,21 +179,11 @@ func (cfg *Config) resolve() error {
 
 // New builds the application for one profile.
 func New(ctx context.Context, cfg Config) (*App, error) {
+	defer clear(cfg.LocalVaultPassphrase)
 	if err := cfg.resolve(); err != nil {
 		return nil, err
 	}
 	a := &App{Cfg: cfg, Started: time.Now().UTC(), Hub: events.NewHub(2048, 512)}
-	switch {
-	case cfg.storageVault != nil:
-		a.StorageVault = cfg.storageVault
-	case cfg.StorageVault == "os":
-		a.StorageVault = vault.NewOS()
-	case cfg.StorageVault == "fixture":
-		a.StorageVault = vault.NewFixture()
-	default:
-		a.StorageVault = vault.NewEphemeral()
-	}
-
 	var dir string
 	var err error
 	if cfg.Store == store.Disk {
@@ -197,11 +200,36 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	switch {
+	case cfg.storageVault != nil:
+		a.StorageVault = cfg.storageVault
+	case cfg.StorageVault == "os":
+		a.StorageVault = vault.NewOS()
+	case cfg.StorageVault == "local":
+		local, err := vault.NewLocal(dir, a.Profile)
+		if err != nil {
+			return nil, err
+		}
+		if len(cfg.LocalVaultPassphrase) == 0 {
+			return nil, errors.New("local vault is locked; supply a passphrase through the trusted terminal")
+		}
+		if err := local.Unlock(ctx, cfg.LocalVaultPassphrase); err != nil {
+			return nil, err
+		}
+		a.StorageVault = local
+	case cfg.StorageVault == "fixture":
+		a.StorageVault = vault.NewFixture()
+	default:
+		a.StorageVault = vault.NewEphemeral()
+	}
 	if a.Store, err = store.Open(ctx, store.Config{Mode: cfg.Store, Dir: dir, Vault: a.StorageVault, Profile: a.Profile}); err != nil {
+		if l, ok := a.StorageVault.(interface{ Lock() error }); ok {
+			_ = l.Lock()
+		}
 		return nil, err
 	}
 	if err := a.wire(ctx); err != nil {
-		a.Store.Close()
+		_ = a.Close()
 		return nil, err
 	}
 	return a, nil
@@ -381,7 +409,16 @@ func (a *App) Start(ctx context.Context) {
 }
 
 // Close releases resources.
-func (a *App) Close() error { return a.Store.Close() }
+func (a *App) Close() error {
+	var err error
+	if a.Store != nil {
+		err = a.Store.Close()
+	}
+	if l, ok := a.StorageVault.(interface{ Lock() error }); ok {
+		err = errors.Join(err, l.Lock())
+	}
+	return err
+}
 
 // FixtureState is the fixture-lab view of the simulated world: the simulated
 // credential vault state, simulated provider effects and simulated hook modes.
@@ -403,24 +440,27 @@ func (a *App) FixtureState() map[string]any {
 
 // Mode describes the running profile for the UI.
 type Mode struct {
-	Fixture      bool              `json:"fixture"`
-	Profile      profile.Mode      `json:"profile"`
-	ProfileID    profile.ProfileID `json:"profileId"`
-	Label        string            `json:"label"`
-	Store        string            `json:"store"`
-	StorageVault vault.Status      `json:"storageVault"`
-	CredVault    vault.Status      `json:"credentialVault"`
-	Version      version.Info      `json:"version"`
-	Started      time.Time         `json:"started"`
-	Egress       string            `json:"egress"`
-	LiveSources  []string          `json:"liveSources"`
+	Fixture                 bool              `json:"fixture"`
+	Profile                 profile.Mode      `json:"profile"`
+	ProfileID               profile.ProfileID `json:"profileId"`
+	Label                   string            `json:"label"`
+	Store                   string            `json:"store"`
+	StorageVault            vault.Status      `json:"storageVault"`
+	CredVault               vault.Status      `json:"credentialVault"`
+	LiveOperationsPermitted bool              `json:"liveOperationsPermitted"`
+	LiveOperationsReason    string            `json:"liveOperationsReason"`
+	Version                 version.Info      `json:"version"`
+	Started                 time.Time         `json:"started"`
+	Egress                  string            `json:"egress"`
+	LiveSources             []string          `json:"liveSources"`
 }
 
 // ModeInfo returns mode details.
 func (a *App) ModeInfo(ctx context.Context) Mode {
 	m := Mode{Fixture: a.Profile.Mode == profile.Fixture, Profile: a.Profile.Mode, ProfileID: a.Profile.Profile, Store: string(a.Cfg.Store),
 		StorageVault: a.StorageVault.Status(ctx), CredVault: a.CredVault.Status(ctx), Version: version.Get(), Started: a.Started,
-		LiveSources: []string{}}
+		LiveSources: []string{}, LiveOperationsPermitted: false,
+		LiveOperationsReason: "No credentialed live connector or verified live agent is enabled in this build."}
 	if m.Fixture {
 		m.Label = "Fixture mode — simulated data, no external effects"
 		m.Egress = "none (fixture mode performs no network requests)"

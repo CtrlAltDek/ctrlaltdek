@@ -32,6 +32,9 @@ Assets: connector and model credentials, encryption keys, source records, privat
 - PR changes after approval, account/channel changes, consent revocation, duplicate/replayed request, race or ambiguous remote response. Bind resource revision and destination, check current grant, atomic consumption for once-only consent, idempotency and explicit unknown outcome. Test concurrent requests and cancellation.
 - Unauthorised browser page invokes localhost API, action UI is spoofed by a generated view, session fixation/CSRF or stolen cookie. Origin/host and session checks, non-agent-controlled trusted UI, CSP, authenticated pairing and separate administrative permission.
 - Keychain locked/missing, wrong account, corrupted/tampered ciphertext or backup, disk exfiltration. Block, surface safe error, authenticate ciphertext and minimise metadata; verify no unencrypted credentials, payloads or sensitive data in storage/logs.
+- Headless vault passphrase guessing, malicious KDF metadata, profile/purpose substitution, vault-file rollback, crash during rotation or recovery from a stale backup. Bound and version KDF parameters before allocation; authenticate canonical profile and purpose context; commit only complete encrypted generations; distinguish rollback limits and require an operator recovery drill.
+- Unattended container restart, host/container credential crossover, Docker daemon compromise or vault-control socket abuse. Default to locked after restart; never mount the Docker socket, host keychain or D-Bus; keep the app non-root and the unlock interface local and operator-only. Treat sudo Docker access as host-root authority.
+- Agent or browser tries to unlock, lock, rotate, export or read raw secrets. Keep vault lifecycle outside agent APIs and normal web routes; allow only trusted operator control and return status/remediation without secret bytes.
 - Hook bypass, outdated evidence, timeout, rewrite or discovered malicious repository hook. Required control enforced by broker, recheck effective operation; quarantine unknown code and fail closed on mandatory missing evidence.
 - Multi-user cross-workspace access or confusion. Enforce workspace and subject at each access path; do not claim multi-tenancy until tested.
 
@@ -138,9 +141,11 @@ outside broker control. Revocation cannot recall data or undo an external
 effect. Local release evidence is not proof of remote receipt or processing.
 Review these risks again on changes to processor, tooling, route or custody.
 
-## Implementation status (M0/M1, December 2026)
+## Implementation status (fixture baseline M0/M1, December 2026)
 
 Snapshot at `75abfbc`, merged as `ad6562c` with an identical tree. Everything below runs in fixture mode unless marked **live**. "Simulated" means the fixture world, fixture vault and simulated hooks stand in for real providers; the broker, policy, consent, view, storage and transport code paths are the real ones. Test names identify coverage, not a passing result on every platform.
+The headless-vault row and extension below describe the current experimental
+branch; the remaining rows preserve the historical fixture baseline.
 
 | Boundary / abuse case | Implemented control | Evidence (Go tests unless marked e2e) |
 |---|---|---|
@@ -152,6 +157,7 @@ Snapshot at `75abfbc`, merged as `ad6562c` with an identical tree. Everything be
 | Consent | Once, exact and scoped grants with use/TTL bounds and revocation. Consumption is serialised in memory. Ambiguous results and loaded `executing` records become `unknown` and are not retried. The restart test seeds that state; it does not prove a durable pre-dispatch claim. | `broker.TestExactGrantReuseLimitAndScope`, `TestScopedGrantRevocation`, `TestScopeBoundsEnforced`, `TestConcurrentDecisionsExecuteOnce`, `TestConcurrentSavedGrantConsumption`, `TestAmbiguousOutcomeNotRetried`, `TestRestartMarksExecutingUnknown` |
 | Browser → broker | Single-use pairing tokens, HttpOnly SameSite=Strict session cookie, CSRF token. Exact Host allowlist and Origin and Fetch Metadata checks. Loopback bind by default. CSP, `frame-ancestors 'none'`, nosniff, no-referrer. COOP is sent on trustworthy origins only. The trusted panel is broker-rendered; views cannot change it. | `server.TestTransportProtections`, `TestConsentOverHTTP`, `TestCOOPOnlyOnTrustworthyOrigins`; e2e 01-pairing |
 | Broker → OS vault / data store | Root key in the OS vault only. Per-partition wrapped data keys; AES-256-GCM with identity-bound AAD; blind indexes. Fails closed on a missing key, tampering or a newer schema. Refuses directories inside a Git worktree. | `store.TestDiskRoundTripNoPlaintext`, `TestFailClosed`, `TestTamperAndSwapDetected`, `TestRefusesWorktreeAndNewerSchema`; `vault.*`; `scripts/keyring-check.sh` (containers) |
+| Broker → local headless vault | **Experimental implementation, not production approved.** Explicit operator-assisted Argon2id unlock of a random vault key; profile/purpose-bound encrypted entries; atomic snapshots; no unattended bootstrap secret. | `vault.TestLocalInitializeUnlockAndRestartPersistence`, `TestLocalCrossProfileAndPurposeSubstitutionFail`, `TestLocalTamperingAndInterruptedTemporaryWrite`, `TestLocalPersistenceFailureDoesNotContinueWithStaleState`, `TestLocalPassphraseAndMasterKeyRotation`, `TestLocalBackupAndRestore`, `TestLocalConcurrentReferencesAndExclusiveUnlock`; backup is vault-only |
 | Hooks → broker | Required hooks per operation. Any non-pass result (deny, timeout, unavailable) blocks, and a recheck is required. Configured vs observed state is shown. All hooks are **simulated** and labelled. | `broker.TestRequiredHooksFailClosed`, `TestSecretPayloadBlocked`; e2e "required hook … blocks publishing" |
 | Credentials missing | Execution blocks with an explicit reason; Recheck runs only under the existing grant. | `broker.TestMissingVaultFailsClosedThenRecheck`; e2e "missing credential blocks execution…" |
 | Audit | Hash-chained records with payload redaction (digests, not text); verifiable in the UI. | `audit.TestChainAndRedaction` |
@@ -164,6 +170,43 @@ Snapshot at `75abfbc`, merged as `ad6562c` with an identical tree. Everything be
 `scripts/container.sh token` requires Docker exec access to the running development container. Its broker issues one fresh code per connection to a `0600` Unix socket in a private `0700` tmpfs directory. Socket access is operator authority: never share or forward this socket. This mode replaces the startup link, so no pairing code is written to the development container's logs or volume. HTTP issuance still requires a paired operator session, origin and CSRF checks.
 
 Codes expire at 15 minutes and are consumed once. After 20 failed exchanges, pairing stays locked until an operator issues a fresh code, invalidating all outstanding codes without closing existing sessions. See `TestLocalPairing`, `TestPairingRenewalAfterExpiry` and `TestPairingLockoutRequiresFreshCode`.
+
+## Headless vault and container extension
+
+The current Linux desktop backend is Secret Service over D-Bus; the existing
+test container creates an ephemeral GNOME Keyring and does not establish a
+persistent headless deployment. A local encrypted vault and a foreground Docker
+wrapper now exist as experimental implementation in
+[ADR 0009](adr/0009-headless-vault-and-provider-custody.md). They are not
+production-approved; do not use real provider credentials or expose a live
+container based on the diagram or wrapper alone.
+
+The local-vault threat model adds offline passphrase attacks, hostile KDF
+descriptors, tampering, profile/purpose/key substitution, rollback, crash
+consistency, concurrent writers, rotation, backup/recovery, memory disclosure
+and malicious local control callers. A successful unlock exposes secrets to
+the broker process; Go cannot guarantee complete zeroisation. Operator-
+assisted unlock protects a stopped broker's encrypted files but not a
+compromised unlocked host. Unattended unlock expands trust to the boot chain,
+workload identity, TPM policy or external provider and is not equivalent to
+operator presence.
+
+Container release evidence must independently show non-root UID, no privileged
+mode, dropped capabilities, read-only image root, no Docker socket or host
+keychain/D-Bus mounts, private explicit data volumes, loopback-only bind by
+default, secure session behavior after restart and no automatic unlock. The
+wrapper is not yet verified by container CI. `sudo docker` access remains
+equivalent to host-root control; do not weaken host permissions to make it more
+convenient.
+
+The local-vault prototype's ARM64 sample measured 732 ms per derivation, 761 ms
+per vault unlock, 755 ms per app startup/close and 109 us per scoped retrieval.
+The benchmark process peak RSS was 200,568 KiB, including the Go test harness
+and runtime, not an isolated product-process measurement. Doctor/status and UI
+report the selected backend and lock state; the broker itself currently
+requires unlock at startup and has no locked UI mode.
+External providers, unattended unlock/TPM, full-runtime backup, general
+secret-leak testing and independent cryptographic review remain open gates.
 
 ### Not yet enforced or not yet verified
 

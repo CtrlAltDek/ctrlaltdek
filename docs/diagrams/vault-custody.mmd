@@ -1,0 +1,18 @@
+flowchart TD
+    O["Operator terminal"] -->|"passphrase over protected local input"| B["Trusted broker"]
+    B -->|"Argon2id derives KEK"| K["KEK (unlock only)"]
+    K -->|"unwrap"| VMK["Random vault master key"]
+    VMK -->|"decrypt/encrypt scoped entries"| V["Private encrypted vault file"]
+    B -->|"root key only"| S["Encrypted profile store"]
+    S -->|"profile-bound AES-GCM records"| D["Runtime and policy data"]
+    A["Agent / model"] -->|"typed request only"| B
+    B -->|"policy + consent + recheck"| X["Scoped connector adapter"]
+    X -->|"one operation, short-lived secret use"| P["Approved provider"]
+    E["Optional workload identity"] -.->|"future, separately gated"| W["Enterprise secret manager"]
+    W -.->|"versioned secret/key reference"| B
+    T["Optional TPM"] -.->|"future sealed unlock material"| B
+
+    classDef trusted fill:#101820,color:#F5F1E8,stroke:#52E3BC
+    classDef data fill:#F5F1E8,color:#101820,stroke:#101820
+    class B,K,VMK,X trusted
+    class V,S,D,W data
