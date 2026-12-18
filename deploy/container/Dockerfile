@@ -3,7 +3,7 @@
 # multi-arch index digest; update them deliberately together with the tag comment.
 #
 # Targets:
-#   app      minimal runtime image for fixture mode (no Secret Service)
+#   app      minimal runtime image for fixture and explicit local-vault workflows
 #   keyring  Go toolchain + private D-Bus session + ephemeral GNOME Keyring for
 #            OS-vault and disk-store tests (Debian bookworm)
 #   keyring-ubuntu  the same on Ubuntu 24.04
@@ -28,7 +28,9 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false \
 
 FROM ${RUNTIME_IMAGE} AS app
 RUN useradd --system --uid 10001 --create-home --home-dir /home/cad cad \
- && mkdir -p /shared && chown cad:cad /shared && chmod 0700 /shared
+ && mkdir -p /shared /var/lib/ctrlaltdek \
+ && chown cad:cad /shared /var/lib/ctrlaltdek \
+ && chmod 0700 /shared /var/lib/ctrlaltdek
 COPY --from=build /out/ctrlaltdek /usr/local/bin/ctrlaltdek
 USER cad
 WORKDIR /home/cad

@@ -114,6 +114,47 @@ func Open(base string, mode Mode) (Identity, string, error) {
 	return id, dir, nil
 }
 
+// Inspect returns an existing profile identity without creating or changing
+// runtime state. It is intended for status and health reporting.
+func Inspect(base string, mode Mode) (Identity, string, error) {
+	if !mode.Valid() {
+		return Identity{}, "", fmt.Errorf("%w: mode %q", ErrInvalid, mode)
+	}
+	base, err := filepath.Abs(base)
+	if err != nil {
+		return Identity{}, "", err
+	}
+	if err := privfs.EnsurePrivate(base); err != nil {
+		return Identity{}, "", err
+	}
+	var inst installationFile
+	if err := readStrict(filepath.Join(base, InstallationFile), &inst); err != nil {
+		return Identity{}, "", err
+	}
+	if inst.FormatVersion > formatVersion {
+		return Identity{}, "", fmt.Errorf("%w (%s)", ErrNewerFormat, filepath.Join(base, InstallationFile))
+	}
+	if err := inst.Installation.Validate(); err != nil || inst.FormatVersion < 1 {
+		return Identity{}, "", fmt.Errorf("%w: %s is corrupt", ErrMismatch, filepath.Join(base, InstallationFile))
+	}
+	dir := Dir(base, mode)
+	if err := privfs.EnsurePrivate(dir); err != nil {
+		return Identity{}, "", err
+	}
+	p, err := readProfile(dir)
+	if err != nil {
+		return Identity{}, "", err
+	}
+	id := Identity{Installation: p.Installation, Profile: p.Profile, Mode: p.Mode, Operator: p.Operator, Persistent: true}
+	if err := id.Validate(); err != nil {
+		return Identity{}, "", err
+	}
+	if id.Installation != inst.Installation || id.Mode != mode {
+		return Identity{}, "", fmt.Errorf("%w: %s does not match installation and requested mode", ErrMismatch, filepath.Join(dir, ProfileFile))
+	}
+	return id, dir, nil
+}
+
 // DetectLegacy reports whether base holds a pre-profile store.
 func DetectLegacy(base string) (bool, error) {
 	for _, f := range legacyFiles {

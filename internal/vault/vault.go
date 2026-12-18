@@ -1,8 +1,7 @@
-// Package vault abstracts OS-backed secret custody.
-//
-// The broker only resolves secrets through a Vault. There is deliberately no
-// file, environment-variable or browser-storage implementation: if the OS
-// credential store is unavailable, callers must fail closed.
+// Package vault abstracts explicit storage-key and credential custody
+// backends. The broker resolves secrets only through a Vault. The encrypted
+// local backend is operator-selected and never an automatic fallback; there is
+// no plaintext, environment-variable or browser-storage implementation.
 package vault
 
 import (
@@ -29,11 +28,15 @@ const (
 
 // Status is reported to the trusted UI and doctor command.
 type Status struct {
-	Backend   string    `json:"backend"`
-	State     string    `json:"state"`
-	Simulated bool      `json:"simulated"`
-	Detail    string    `json:"detail,omitempty"`
-	CheckedAt time.Time `json:"checkedAt"`
+	Backend        string    `json:"backend"`
+	State          string    `json:"state"`
+	Simulated      bool      `json:"simulated"`
+	Persistent     bool      `json:"persistent,omitempty"`
+	Initialized    bool      `json:"initialized,omitempty"`
+	UnlockRequired bool      `json:"unlockRequired,omitempty"`
+	Recovery       string    `json:"recovery,omitempty"`
+	Detail         string    `json:"detail,omitempty"`
+	CheckedAt      time.Time `json:"checkedAt"`
 }
 
 // Vault stores opaque secrets by account name under the "ctrlaltdek" service.

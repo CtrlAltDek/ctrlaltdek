@@ -54,18 +54,34 @@ func TestMixedOrAmbiguousInputsAreRejected(t *testing.T) {
 		}
 	}
 	invalid := map[string]Config{
-		"unknown mode":        {Mode: "lab"},
-		"mode case":           {Mode: "Live"},
-		"unknown store":       {Store: "cloud"},
-		"unknown vault":       {StorageVault: "env"},
-		"disk without dir":    {Store: store.Disk},
-		"disk with sim vault": {Store: store.Disk, Dir: t.TempDir(), StorageVault: "fixture"},
-		"live disk mem vault": {Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "memory"},
+		"unknown mode":             {Mode: "lab"},
+		"mode case":                {Mode: "Live"},
+		"unknown store":            {Store: "cloud"},
+		"unknown vault":            {StorageVault: "env"},
+		"disk without dir":         {Store: store.Disk},
+		"disk with sim vault":      {Store: store.Disk, Dir: t.TempDir(), StorageVault: "fixture"},
+		"live disk mem vault":      {Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "memory"},
+		"fixture local vault":      {Store: store.Disk, Dir: t.TempDir(), StorageVault: "local"},
+		"local vault memory store": {Mode: profile.Live, StorageVault: "local"},
 	}
 	for name, cfg := range invalid {
 		if _, err := New(context.Background(), cfg); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestNewClearsLocalPassphraseOnValidationFailure(t *testing.T) {
+	passphrase := []byte("synthetic-local-vault-passphrase")
+	_, err := New(context.Background(), Config{
+		Mode: profile.Fixture, Store: store.Disk, Dir: t.TempDir(), StorageVault: "local",
+		LocalVaultPassphrase: passphrase,
+	})
+	if err == nil {
+		t.Fatal("fixture accepted the local vault")
+	}
+	if !bytes.Equal(passphrase, make([]byte, len(passphrase))) {
+		t.Fatal("New retained the supplied passphrase after validation failed")
 	}
 }
 
@@ -97,6 +113,91 @@ func TestLiveProfileHasNoFixtureWorldOrAuthority(t *testing.T) {
 	}
 	if _, err := a.Agent.Run(ctx, "personal", "", "summarise"); err == nil {
 		t.Fatal("live agent ran")
+	}
+}
+
+func TestLocalVaultPersistsLiveStoreWithoutEnablingCredentials(t *testing.T) {
+	ctx := context.Background()
+	base := filepath.Join(t.TempDir(), "runtime")
+	id, dir, err := profile.Open(base, profile.Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := vault.NewLocal(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passphrase := []byte("synthetic-local-vault-passphrase")
+	if err := local.Initialize(ctx, passphrase); err != nil {
+		t.Fatal(err)
+	}
+	clear(passphrase)
+
+	a, err := New(ctx, Config{
+		Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "local",
+		LocalVaultPassphrase: []byte("synthetic-local-vault-passphrase"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode := a.ModeInfo(ctx)
+	if mode.StorageVault.Backend != "local-encrypted" || mode.StorageVault.State != vault.StateAvailable ||
+		mode.CredVault.Backend != "none" || mode.LiveOperationsPermitted {
+		t.Fatalf("local profile status: storage %+v credentials %+v liveOps=%v", mode.StorageVault, mode.CredVault, mode.LiveOperationsPermitted)
+	}
+	statusJSON, err := json.Marshal(mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(statusJSON), "synthetic-local-vault-passphrase") {
+		t.Fatal("vault passphrase leaked into the mode status")
+	}
+	if a.Agent.Info(ctx).Enabled || len(a.Broker.Connections()) != 0 {
+		t.Fatal("local storage vault enabled an agent or connector")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(ctx, Config{
+		Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "local",
+		LocalVaultPassphrase: []byte("synthetic-local-vault-passphrase"),
+	})
+	if err != nil {
+		t.Fatalf("reopen after process lock: %v", err)
+	}
+	defer reopened.Close()
+	if reopened.Profile != id {
+		t.Fatalf("profile changed across restart: got %+v want %+v", reopened.Profile, id)
+	}
+}
+
+func BenchmarkLocalVaultAppStartup(b *testing.B) {
+	ctx := context.Background()
+	base := filepath.Join(b.TempDir(), "runtime")
+	id, dir, err := profile.Open(base, profile.Live)
+	if err != nil {
+		b.Fatal(err)
+	}
+	local, err := vault.NewLocal(dir, id)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := local.Initialize(ctx, []byte("synthetic-local-vault-passphrase")); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a, err := New(ctx, Config{
+			Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "local",
+			LocalVaultPassphrase: []byte("synthetic-local-vault-passphrase"),
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := a.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

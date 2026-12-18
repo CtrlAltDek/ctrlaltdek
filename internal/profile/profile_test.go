@@ -98,6 +98,27 @@ func TestOpenSeparatesModesAndIsStable(t *testing.T) {
 	}
 }
 
+func TestInspectIsReadOnlyAndChecksProfileBinding(t *testing.T) {
+	base := privateBase(t)
+	if _, _, err := Inspect(base, Live); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inspect absent profile: %v", err)
+	}
+	if exists(filepath.Join(base, InstallationFile)) || exists(Dir(base, Live)) {
+		t.Fatal("inspect created runtime state")
+	}
+	want, _, err := Open(base, Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, dir, err := Inspect(base, Live)
+	if err != nil || got != want || dir != Dir(base, Live) {
+		t.Fatalf("inspect = %+v, %s, %v; want %+v", got, dir, err, want)
+	}
+	if _, _, err := Inspect(base, Fixture); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inspect absent fixture profile: %v", err)
+	}
+}
+
 func TestOpenRefusesMismatchedAndAmbiguousRoots(t *testing.T) {
 	base := privateBase(t)
 	if _, _, err := Open(base, Fixture); err != nil {
