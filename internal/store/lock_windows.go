@@ -10,6 +10,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const stateOpenFlags = 0
+
 func lockDir(dir string) (func(), error) {
 	f, err := os.OpenFile(filepath.Join(dir, "broker.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

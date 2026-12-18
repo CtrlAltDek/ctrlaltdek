@@ -40,7 +40,7 @@ func checkPrivate(t *testing.T, path string, _ os.FileMode) {
 		if sid.Equals(user.User.Sid) {
 			userAccess = true
 		} else if !sid.IsWellKnown(windows.WinLocalSystemSid) && !sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
-			t.Errorf("%s: unexpected access grant to %s", path, sid)
+			t.Error("unexpected access grant on runtime path")
 		}
 	}
 	if !userAccess {

@@ -46,6 +46,7 @@ func TestExistingOwnedPathsAreTightened(t *testing.T) {
 	if err := os.Mkdir(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
+
 	wal := filepath.Join(root, "runtime.db-wal")
 	if err := os.WriteFile(wal, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -61,5 +62,30 @@ func TestExistingOwnedPathsAreTightened(t *testing.T) {
 	}
 	if err := privfs.EnsurePrivate(filepath.Join(root, "absent")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLinkedPathsAreNotTightened(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "rt")
+	if err := os.Symlink(parent, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := privfs.MkdirPrivate(root); !errors.Is(err, privfs.ErrNotPrivate) {
+		t.Fatalf("linked directory: %v", err)
+	}
+	target := filepath.Join(parent, "unrelated")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, "broker.lock")
+	if err := os.Link(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := privfs.EnsurePrivate(link); !errors.Is(err, privfs.ErrNotPrivate) || mode(t, target) != 0o644 {
+		t.Fatalf("hard link was not safely refused: %v", err)
 	}
 }

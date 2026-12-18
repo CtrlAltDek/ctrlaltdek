@@ -31,6 +31,8 @@ Useful flags:
 | `--http-sources file` | none | Opt-in live read-only HTTP JSON/RSS/Atom sources (see below). |
 | `--git-repo path` | none | Opt-in local Git commit metadata (repeatable; no network). |
 
+Disk mode refuses unsafe runtime paths. On Windows, an existing directory must restrict access to the user, SYSTEM and Administrators and pass private access to new files. If startup refuses an existing store, keep its data and vault entry intact and have the owner review the dedicated directory and files. Do not relax permissions on a shared parent or link state files to another location.
+
 ## Tests
 
 ```sh

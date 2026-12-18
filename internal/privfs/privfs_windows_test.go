@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/privfs"
@@ -43,8 +42,8 @@ func TestDefaultInheritanceIsRefused(t *testing.T) {
 		if err := os.WriteFile(p, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := privfs.EnsurePrivate(p); !errors.Is(err, privfs.ErrNotPrivate) || !strings.Contains(err.Error(), "S-1-5-11") {
-			t.Errorf("%s with inherited access: %v", name, err)
+		if err := privfs.EnsurePrivate(p); !errors.Is(err, privfs.ErrNotPrivate) || err.Error() != privfs.ErrNotPrivate.Error()+": untrusted access grant" {
+			t.Errorf("%s: expected a non-identifying denial for inherited access", name)
 		}
 	}
 }
@@ -88,7 +87,7 @@ func TestExistingUnsafePathsFailClosedWithoutRewrite(t *testing.T) {
 		t.Fatalf("existing private directory: %v", err)
 	}
 	if after := privfstest.SDDL(t, root); after != before {
-		t.Fatalf("existing private directory was rewritten:\n%s\n%s", before, after)
+		t.Fatal("existing private directory was rewritten")
 	}
 
 	privfstest.Grant(t, root, windows.WinWorldSid, windows.NO_INHERITANCE)

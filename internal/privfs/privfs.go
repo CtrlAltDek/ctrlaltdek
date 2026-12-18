@@ -8,9 +8,8 @@
 // entry for another principal, an unexpected owner, a NULL DACL, an unsupported
 // entry type or a reparse point fails closed with ErrNotPrivate.
 //
-// Unix: directories are 0700 and files 0600. Existing paths owned by the
-// current user are tightened to those modes (the existing store behaviour)
-// and then verified; a path owned by another user fails closed.
+// Unix: directories are 0700 and regular files 0600. Tightening uses the
+// verified descriptor, never a symlink or a multiply linked file.
 package privfs
 
 import (
@@ -32,12 +31,26 @@ func MkdirPrivate(dir string) error { return mkdirPrivate(dir) }
 // EnsurePrivate verifies an existing runtime file or directory before use. A
 // missing path is not an error. See the package comment for platform rules.
 func EnsurePrivate(path string) error {
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	return checkExisting(path, false)
+}
+
+// EnsurePrivateFile is like EnsurePrivate but rejects directories in file slots.
+func EnsurePrivateFile(path string) error {
+	return checkExisting(path, true)
+}
+
+func checkExisting(path string, fileOnly bool) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
 	}
-	return ensurePrivate(path)
+	if fileOnly && !info.Mode().IsRegular() {
+		return notPrivate("expected a regular file")
+	}
+	return ensurePrivate(path, info.IsDir())
 }
 
 // WriteNew creates path exclusively inside a private directory, writes data
@@ -54,7 +67,7 @@ func WriteNew(path string, data []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = ensurePrivate(path)
+		err = ensurePrivate(path, false)
 	}
 	if err != nil {
 		os.Remove(path)
@@ -62,6 +75,6 @@ func WriteNew(path string, data []byte) error {
 	return err
 }
 
-func notPrivate(path, format string, a ...any) error {
-	return fmt.Errorf("%w: %s %s", ErrNotPrivate, path, fmt.Sprintf(format, a...))
+func notPrivate(reason string) error {
+	return fmt.Errorf("%w: %s", ErrNotPrivate, reason)
 }

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -167,7 +168,7 @@ var storeFiles = []string{"install.json", "broker.lock", "runtime.db", "runtime.
 // ensureFilesPrivate verifies existing store files before use (see privfs).
 func ensureFilesPrivate(dir string) error {
 	for _, f := range storeFiles {
-		if err := privfs.EnsurePrivate(filepath.Join(dir, f)); err != nil {
+		if err := privfs.EnsurePrivateFile(filepath.Join(dir, f)); err != nil {
 			return err
 		}
 	}
@@ -228,8 +229,13 @@ func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*cr
 
 func loadOrCreateMeta(dir string) (installMeta, bool, error) {
 	p := filepath.Join(dir, "install.json")
-	b, err := os.ReadFile(p)
+	f, err := os.OpenFile(p, os.O_RDONLY|stateOpenFlags, 0)
 	if err == nil {
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		if err != nil {
+			return installMeta{}, false, err
+		}
 		var m installMeta
 		if err := json.Unmarshal(b, &m); err != nil || m.InstallID == "" {
 			return m, false, errors.New("store: install.json is corrupt")
@@ -242,11 +248,11 @@ func loadOrCreateMeta(dir string) (installMeta, bool, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return installMeta{}, false, err
 	}
-	if _, err := os.Stat(filepath.Join(dir, "runtime.db")); err == nil {
+	if _, err := os.Lstat(filepath.Join(dir, "runtime.db")); err == nil {
 		return installMeta{}, false, errors.New("store: runtime.db exists without install.json; refusing to reinitialise")
 	}
 	m := installMeta{InstallID: crypt.RandomToken(12), CreatedAt: time.Now().UTC(), FormatVersion: 1}
-	b, _ = json.MarshalIndent(m, "", "  ")
+	b, _ := json.MarshalIndent(m, "", "  ")
 	if err := privfs.WriteNew(p, b); err != nil {
 		return m, false, err
 	}

@@ -9,8 +9,10 @@ import (
 	"syscall"
 )
 
+const stateOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
 func lockDir(dir string) (func(), error) {
-	f, err := os.OpenFile(filepath.Join(dir, "broker.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, "broker.lock"), os.O_CREATE|os.O_RDWR|stateOpenFlags, 0o600)
 	if err != nil {
 		return nil, err
 	}

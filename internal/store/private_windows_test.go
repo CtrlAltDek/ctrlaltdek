@@ -53,11 +53,46 @@ func TestExistingInheritedStoreRootFailsClosed(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()}); !errors.Is(err, privfs.ErrNotPrivate) {
 		t.Fatalf("inherited root accepted: %v", err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("store wrote %d entries into a refused directory", len(entries))
+	}
+}
+
+func TestStoreRefusesNonInheritingDirectoryBeforeCreatingFiles(t *testing.T) {
+	dir := tempDir(t)
+	if err := privfs.MkdirPrivate(dir); err != nil {
+		t.Fatal(err)
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The directory itself is private, but the grant applies to directories only.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;CI;FA;;;" + u.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := privfstest.SDDL(t, dir)
+	s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()})
+	if s != nil {
+		s.Close()
+	}
+	if !errors.Is(err, privfs.ErrNotPrivate) {
+		t.Fatalf("missing file inheritance: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 || before != privfstest.SDDL(t, dir) {
+		t.Fatal("refused directory must remain empty with its original ACL")
 	}
 }
 
