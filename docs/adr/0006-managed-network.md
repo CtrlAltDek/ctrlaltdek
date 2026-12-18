@@ -16,17 +16,18 @@ Two findings drive this decision:
 1. **A route's path family does not identify the external effect.** An admin route executes a publish. A review/publish proposal can execute immediately under a saved grant. An inference request can create proposals that do the same. The scheduler causes egress with no browser request at all. See [§2.2](#22-effects-triggered-indirectly).
 2. **Agent runtimes must not own egress.** The outbound Copilot spike (an offline evaluation on 18 December 2026, SDK v2.0.15 and runtime 1.0.128) found that subscription mode attempts token validation and managed telemetry outside the model request hook. A proxy-resolution callback can refuse that traffic but cannot mediate it. Subscription inference therefore stays disabled. Broker-mediated BYOK remains a candidate only. The network design here assumes a worker with **no network**; inference egress, if ever approved, is a broker operation.
 
-The inbound MCP / ChatGPT app spike was fixture-only. It verified no live path, so inbound reachability is [blocked, not selected](#inbound-client-reachability), and no ingress is approved.
+Inbound clients are first-class and independent of outbound. The inbound MCP / ChatGPT app spike was fixture-only and verified no live path. No ingress is approved yet, and the reachability options [stay open](#inbound-client-reachability).
 
 ## Decision summary
 
 1. **Two planes, labelled separately.** Every control-plane route and every broker operation gets a stable **operation ID**, an **activity class** (`read`, `process` or `write`) and a **scope** (`local` or `external`). Gateways and policy authors read the manifest. They never infer an egress effect from a browser path.
-2. **One egress client.** All broker egress goes through a single centralised transport that receives the operation ID, the registered destination and the transport policy. There are no per-connector HTTP clients, no worker egress and no generic relay or tunnel route.
+2. **One egress client.** All broker egress goes through a single centralised transport that receives the operation ID, the registered destination and the transport policy. There are no per-connector HTTP clients, no worker egress, and no generic relay or tunnel route in the broker API. Inbound reachability options are separate (§7).
 3. **Direct transport stays the default.** The environment-proxy refusal is retained by default. Proxy variables are never trusted for selection and never bypassed.
 4. **The enterprise proxy is explicit, optional and policy-selected.** It uses HTTP CONNECT to registered destinations only, with managed CA trust and broker-side destination enforcement before every tunnel. It **never falls back** to direct or to another route.
 5. **Fail closed with typed reasons.** A denial is reported, audited and shown. It is never retried on another route, and a write is never retried automatically.
 6. **Internal destinations are denied by default.** An exception needs exact trusted configuration. Loopback, link-local/metadata and the broker's own listener can never be approved.
 7. **Residency and central policy are data in the policy contract.** Neither needs a CtrlAltDek-hosted service. The free self-hosted core contains every control here; none is a paid gate.
+8. **Inbound is first-class and independent of outbound.** Local MCP, customer-managed connectivity and supported private tunnels stay available as options. Directory distribution is not ruled out. Hosted routing is future and optional. No ingress is approved yet ([§7](#inbound-client-reachability)).
 
 ```mermaid
 flowchart LR
@@ -47,7 +48,7 @@ flowchart LR
     E -->|"CONNECT, policy-selected"| X["Enterprise proxy or SWG"]
     X --> D
     M["Signed policy bundle"] -.->|"read-only file"| P
-    I["Inbound client: blocked"] -.-> K
+    I["Inbound client: not yet approved"] -.-> K
     K -.->|"broker-initiated relay"| H["Future hosted coordination"]
 ```
 
@@ -204,7 +205,7 @@ A manifest describes configuration. It is not evidence of enforcement.
 - **PAC/WPAD:** requires script execution and is open to discovery spoofing.
 - **Relying on a transparent proxy as the control:** it provides observability, not policy.
 - **SOCKS:** weaker gateway semantics; deferred.
-- **A generic tunnel or relay route in the broker:** forbidden by the architecture.
+- **A generic tunnel or URL-relay route in the broker API:** forbidden by the architecture. This concerns broker egress only; inbound reachability options are covered in [§7](#inbound-client-reachability).
 - **Giving the agent runtime a proxy tunnel:** it relocates TLS and credentials outside the broker, as the outbound spike showed.
 
 ### 3.6 Deny semantics
@@ -254,7 +255,7 @@ Rules:
 | Browser → broker, remote | Host and SNI, once TLS exists | Method, path → family; operation ID once manifest v2 exists | Plain HTTP today; TLS O (F3) |
 | Broker → destination, direct | Destination IP and SNI, timing, process identity (endpoint agent) | Full request, if the inspection root is in the OS store | I for `http.get`; inspection untested |
 | Broker → proxy CONNECT | CONNECT `host:port`, proxy identity, optional operation metadata | Inner request | P (N3) |
-| Inbound client → broker, and its responses | Not assumed | Not assumed: may travel inside a client- or tunnel-initiated connection | Blocked; no ingress approved |
+| Inbound client → broker, and its responses | Not assumed | Not assumed: may travel inside a client- or tunnel-initiated connection | No ingress approved yet |
 
 - **P: operation metadata only to the proxy.** When the operator opts in, the broker adds `CtrlAltDek-Operation: <operation ID>` and `CtrlAltDek-Activity: read|process|write` to the **CONNECT request only**. A conforming proxy does not forward CONNECT headers to the origin, and tunnels are per operation ([§3.5](#35-direct-versus-explicit-proxy)). This metadata is asserted by the broker. Gateways must treat it as labelling, **not authorisation**; their destination policy remains authoritative. Direct mode sends no extra headers to third parties. The `User-Agent` stays product identification only (`netguard.go:176`).
 - **I: logs and audit.**
@@ -329,18 +330,23 @@ This leaves commercial hosting possible later without a rewrite, and does not st
 
 ### Inbound client reachability
 
-**Blocked, not selected.** The inbound MCP / ChatGPT app spike ran against fixtures only. No live ChatGPT path was verified, and **no ingress is approved**: no public listener, tunnel, relay or app registration. This record fixes the network rules that any future inbound route must meet. It does not choose a route.
+**First-class, independent of outbound, and not yet approved.** Inbound clients, such as an MCP client or a CtrlAltDek ChatGPT app, are a supported product direction in their own right. They do not depend on the outbound agent result. The inbound MCP / ChatGPT app spike ran against fixtures only: it verified no live ChatGPT path. **No ingress is approved yet**, meaning no public listener, tunnel, relay or app registration. This record does not choose an inbound route. It keeps the reachability options open and sets the network rules any route must meet. A separate inbound ADR, owned outside this PR, records the inbound design.
 
-| Finding or rule | Status |
+| Reachability option | Status |
+|---|---|
+| **Local MCP.** A client on the same host as the broker, with no ingress from the network. | Retained option; O |
+| **Customer-managed connectivity.** For example the customer's own VPN, reverse proxy or relay in front of the broker. It is not an automatic fallback for any other route. | Retained option; unevaluated, O |
+| **Supported private tunnel.** The tunnel design evaluated in the spike is **not approved**: as evaluated it needs a runtime key held outside broker custody, and private OAuth forwarding is unverified. This is not a permanent prohibition. A supported tunnel that keeps credentials in broker custody and passes the rules below can be re-evaluated. | Retained option; current design not approved |
+| **Public plugin-directory distribution.** Not ruled out. Individual self-hosted brokers lack stable public endpoints, so directory distribution would need customer-managed connectivity or a future, optional hosted routing layer ([§7](#7-client-and-deployment-boundaries)). Neither is designed here. | Not ruled out; O |
+| **Hosted routing.** Future and optional, never required for the free self-hosted core. It needs the same custody boundary as hosted coordination. | Future, optional; P |
+
+| Rule for any inbound route | Status |
 |---|---|
 | **Separate listener.** An inbound client endpoint is separate from the browser control plane and its admin routes. Consent, policy, credentials, pairing and connection modes are not reachable from it. | P (rule) |
 | **Responses are processor transfers.** Data returned to an inbound client is `process` / `external`, like `model.transfer`. It goes through the same projection, classification, residency, consent and audit. Being on an inbound connection does not exempt it from egress policy. | P (rule) |
 | **No gateway visibility assumed.** Responses travel on a connection the client or a tunnel opened. A proxy or SWG on the endpoint may not see them and may not be able to enforce on them. Enforcement stays at the broker. | P (rule) |
-| **Candidate OpenAI tunnel.** As evaluated, it needs a runtime key held outside broker custody, and private OAuth forwarding is unverified. | Blocked |
-| **Customer-managed relay.** It has not been evaluated and is not an authorised fallback. | O |
+| **No silent fallback.** Choosing one reachability option never authorises another. A failed or denied route is reported, not replaced. | P (rule) |
 | **Plan constraints (M1a).** An inbound client cannot own consent, policy or approval. A client request cannot authorise its own effect. Inbound operations get their own operation IDs and activity classes in the manifest. | Carried forward |
-
-No inbound ADR number is reserved. A separate ADR, reviewed by the operator, would record any future inbound decision.
 
 ## 8. Status summary
 
@@ -362,7 +368,7 @@ No inbound ADR number is reserved. A separate ADR, reviewed by the operator, wou
 | Signed central policy bundle | P | F4 |
 | PWA, native, managed packaging | O | D1 |
 | Hosted coordination relay | P (not built) | Separate approval |
-| Inbound client reachability | Blocked, not selected; fixture-only spike; no ingress approved | M1a, separate ADR |
+| Inbound client reachability | First-class, independent of outbound; options retained (local MCP, customer-managed connectivity, supported private tunnel; directory distribution not ruled out); fixture-only spike; no ingress approved yet | M1a, separate inbound ADR |
 | Gateway, proxy or inspection evidence | O | N3 with an approved gateway |
 
 ## 9. Consequences
@@ -390,5 +396,5 @@ None of these is assumed. Until each is decided, the corresponding live path sta
 11. **Supported clients:** managed operating systems, browsers and devices, and whether PWA or native packaging is wanted.
 12. **Remote control plane:** TLS termination owner and allowed remote origins (with F3).
 13. **Saved-grant auto-dispatch:** whether it is permitted for live writes, and for which operations (with F4/F6).
-14. **Inbound reachability:** whether to evaluate any ingress route at all (the tunnel candidate is blocked; a customer-managed relay is unevaluated); client identity; and the operations and data exposed. No ingress is approved until then.
+14. **Inbound reachability:** which options to evaluate first: local MCP, customer-managed connectivity, a supported private tunnel that keeps credentials in broker custody (the evaluated design is not approved), or later directory distribution through customer-managed or optional hosted routing. Also client identity, and the operations and data exposed. No ingress is approved until then.
 15. **Hosted coordination:** whether to pursue it at all. This would be a separate approval and threat-model revision.
