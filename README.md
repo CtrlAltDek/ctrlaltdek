@@ -10,7 +10,15 @@ CtrlAltDek is an independent, agent-powered operational console for the projects
 
 The agent can shape the workspace in seconds. The application retains control of credentials, capabilities, policy and execution.
 
-> **Project status:** pre-MVP. This repository is a design and implementation starting point. The included interactive HTML prototypes use synthetic data and local simulations. They are neither deployed services nor verified security controls.
+> **Project status:** pre-release (M0/M1 in progress). The broker, view service, consent and policy engine, encrypted storage and browser UI run end to end in **fixture mode**: simulated sources, a simulated provider world and simulated hooks, all labelled `SIMULATED`, with no external effects. Opt-in live **read-only** sources (registered HTTP JSON/RSS/Atom feeds and local Git metadata) are available. Live GitHub reads, real provider writes and the Copilot adapter are not enabled yet; see the [roadmap](ROADMAP.md). The historical HTML prototypes use synthetic data and are neither deployed services nor verified security controls.
+
+## Quick start
+
+```sh
+make build && ./bin/ctrlaltdek serve   # fixture mode on http://127.0.0.1:7317; open the printed pairing link
+```
+
+Tests, containers, LAN access and live sources: see [Running CtrlAltDek](docs/RUNNING.md).
 
 ## What makes it different
 
@@ -29,6 +37,8 @@ The agent can shape the workspace in seconds. The application retains control of
 | [Roadmap](ROADMAP.md) | Proposed delivery phases and acceptance criteria |
 | [Architecture](docs/ARCHITECTURE.md) | Initial design, contracts and deployment boundaries |
 | [Technology decision](docs/adr/0001-initial-runtime.md) | Proposed stack, alternatives and validation |
+| [Decision records 0002–0005](docs/adr/) | Stack validation, agent transport, storage encryption, live read connectors |
+| [Running](docs/RUNNING.md) | Build, test, containers, ports and live sources |
 | [Threat model](docs/THREAT-MODEL.md) | Trust boundaries, abuse cases and release gates |
 | [Commercial model](docs/COMMERCIAL.md) | Free core and possible monetisation |
 | [Brand guide](branding/STYLE.md) | Approved identity, tokens and Deksy |

@@ -1,6 +1,6 @@
-# Initial threat model
+# Threat model
 
-Pre-implementation baseline. Maintain this as a living design and verification document.
+Living design and verification document. The sections up to "Residual risks" are the baseline; "Implementation status" records what the M0/M1 code enforces today and the tests that show it.
 
 ## Assets and boundaries
 
@@ -36,3 +36,34 @@ Assets: connector and model credentials, encryption keys, source records, privat
 A malicious privileged host administrator, compromised OS, provider, approved hook or compromised user account may access secrets or subvert control. Remote providers process permitted data according to their own terms and capabilities. A saved consent deliberately enables actions within its scope. No absolute guarantee against all inference or covert exfiltration is claimed.
 
 Before any real side-effecting connector is enabled: verify input validation, source/model transfer controls, execution boundary, OS vault, encryption, trusted UI, revocation, concurrency, target revalidation, audit redaction, hook enforcement and network denial tests. Document omissions and disabled paths. Revisit this threat model when adding a new connector, adapter, runner, processor, delivery mechanism or hosting topology.
+
+## Implementation status (M0/M1, December 2026)
+
+Everything below runs in fixture mode unless marked **live**. "Simulated" means the fixture world, fixture vault and simulated hooks stand in for real providers; the broker, policy, consent, view, storage and transport code paths are the real ones.
+
+| Boundary / abuse case | Implemented control | Evidence (Go tests unless marked e2e) |
+|---|---|---|
+| Source → collector | Strict decoding (unknown fields, duplicate/case-variant keys, depth, size and token limits). Text normalisation strips control and bidi characters and bounds length. Closed kinds/statuses. Links limited to registered HTTPS origins. Provenance and classification on every item. | `schema.TestUnmarshalStrictRejects`, `TestUnmarshalStrictLimits`, `TestText`; `collect.TestIncrementalDeltasAndSanitisation`; e2e "injected post renders as inert text" |
+| Collector → agent/model | Transfer policy per processor ceiling. Restricted items are withheld and counted, and every transfer is audited. | `agent.TestTransferPolicyWithholdsRestricted`; e2e "restricted data is withheld from the agent" |
+| Agent → view service | Closed view schema. Revisioned typed patches with atomic rejection; stale bases rejected. Server-controlled fields rejected. Text-only rendering; strict CSP with no inline script or style. | `view.TestInvalidPatchesRejectedAtomically`, `TestStalePatchRejectedAndPreserved`, `TestConcurrentPatchesSingleWinner`, `TestServerControlledFieldsRejectedOnCreate`; `web.TestIndexHasNoInlineScriptOrStyle`, `TestAssetsAreSelfContained`; e2e "schema-violating agent output is rejected…" |
+| Agent → broker | Typed proposals only. The agent has no credentials and cannot decide. Provenance rules for content-derived proposals apply. | `broker.TestInvalidProposals`, `TestProvenanceRules`; `agent.TestPromptInjectionLeakBlockedByHook` |
+| Broker → destination | Effective plan binds operation, connection, account, tenant, destination, audience, target revision and payload digest. Target revalidation at execution: a changed head becomes stale, and a changed audience is not covered by an earlier grant. Organisation audience limit. Connection modes are enforced. | `broker.TestApproveOnceBindsHeadAndCannotReplay`, `TestChangedHeadRejected`, `TestAudienceLimitAndRetarget`, `TestDestinationModes`; e2e 04-approve, 05-publish, "connection capability is enforced…" |
+| Consent | Once, exact (≤ uses/TTL) and scoped grants with spec bounds. Atomic consumption. Revocation. Ambiguous outcomes become `unknown` and are never retried. An action in progress at restart becomes `unknown`. | `broker.TestExactGrantReuseLimitAndScope`, `TestScopedGrantRevocation`, `TestScopeBoundsEnforced`, `TestConcurrentDecisionsExecuteOnce`, `TestConcurrentSavedGrantConsumption`, `TestAmbiguousOutcomeNotRetried`, `TestRestartMarksExecutingUnknown` |
+| Browser → broker | Single-use pairing tokens, HttpOnly SameSite=Strict session cookie, CSRF token. Exact Host allowlist and Origin and Fetch Metadata checks. Loopback bind by default. CSP, `frame-ancestors 'none'`, nosniff, no-referrer. COOP is sent on trustworthy origins only. The trusted panel is broker-rendered; views cannot change it. | `server.TestTransportProtections`, `TestConsentOverHTTP`, `TestCOOPOnlyOnTrustworthyOrigins`; e2e 01-pairing |
+| Broker → OS vault / data store | Root key in the OS vault only. Per-partition wrapped data keys; AES-256-GCM with identity-bound AAD; blind indexes. Fails closed on a missing key, tampering or a newer schema. Refuses directories inside a Git worktree. | `store.TestDiskRoundTripNoPlaintext`, `TestFailClosed`, `TestTamperAndSwapDetected`, `TestRefusesWorktreeAndNewerSchema`; `vault.*`; `scripts/keyring-check.sh` (containers) |
+| Hooks → broker | Required hooks per operation. Any non-pass result (deny, timeout, unavailable) blocks, and a recheck is required. Configured vs observed state is shown. All hooks are **simulated** and labelled. | `broker.TestRequiredHooksFailClosed`, `TestSecretPayloadBlocked`; e2e "required hook … blocks publishing" |
+| Credentials missing | Execution blocks with an explicit reason; Recheck runs only under the existing grant. | `broker.TestMissingVaultFailsClosedThenRecheck`; e2e "missing credential blocks execution…" |
+| Audit | Hash-chained records with payload redaction (digests, not text); verifiable in the UI. | `audit.TestChainAndRedaction` |
+| SSRF / DNS rebinding (**live** HTTP sources) | Exact host allowlist, HTTPS only, no userinfo. Dial-time IP check of the connected address (private, loopback, link-local/metadata, CGNAT, ULA, documentation ranges, multicast, mapped/NAT64/6to4 forms). Same-origin redirects only. Size and time limits. Refuses when proxy variables are set. No methods, headers or credentials in config. | `netguard.*`, `httpsrc.TestConfigRejectsUnsafeOrAmbiguousEntries`, `TestCollectorUsesGuardedClient`, `TestFeedRejectsEntityExpansion` |
+| Malicious repository (**live** Git source) | Fixed `git log` with hooks, fsmonitor, pager, signature programs, external diff/textconv, credential helpers and protocols disabled. System/global config ignored. Bounded output and time. | `gitlocal.TestHostileRepoConfigDoesNotExecute` (includes a positive control), `TestOversizedOutputFailsClosed` |
+| Egress | No outbound requests unless the operator registers live sources; the manifest lists every egress host. | `app.TestFixtureOnlyHasNoEgress`, `TestHTTPSourcesAreLiveReadOnlyAndListedInEgress`, `server.TestManifestMatchesRegisteredRoutes` |
+
+### Not yet enforced or not yet verified
+
+- **Agent execution isolation.** Only the in-process fake agent exists. The Copilot adapter is disabled pending credential-custody and isolation approval ([ADR 0003](adr/0003-agent-transport.md)). Detected agent CLIs are never executed unless `doctor --probe-agents` is used, and then only with `--version` and an empty environment.
+- **Real hooks.** No real hook integration exists; all hooks are simulated. Hook discovery of repository hooks is not implemented.
+- **Real provider writes and live GitHub reads.** These are disabled, and their release gates above are not yet met with real credentials.
+- **Platforms.** The macOS Keychain and Windows Credential Manager paths are untested (CI defined, no runner yet). The race detector has not run (unsupported on the development host).
+- **Plain-HTTP LAN exposure.** Opt-in (`--allow-nonloopback`). Pairing and session cookies are unencrypted on the wire; TLS is M2.
+- **Multi-user, workspaces as security boundaries, hosted paths.** Not implemented; workspaces are organisational only.
+- **Covert-channel and inference leaks** through permitted outputs are out of scope, as stated above.

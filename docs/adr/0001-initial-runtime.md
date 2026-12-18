@@ -1,6 +1,6 @@
 # ADR 0001 — Initial runtime and delivery
 
-Status: proposed for validation during M0.
+Status: accepted for M0/M1; validation results, deviations and open items are recorded in [ADR 0002](0002-stack-validation.md) (stack) and [ADR 0004](0004-storage-encryption.md) (record encryption chosen over SQLCipher).
 
 ## Decision
 
