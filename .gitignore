@@ -23,3 +23,7 @@
 node_modules/
 .DS_Store
 Thumbs.db
+
+# Test output
+/web/e2e/out/
+/bench-out/
