@@ -1,1 +1,161 @@
-<!doctype html><title>CtrlAltDek</title>
+<!doctype html>
+<html lang="en-GB" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<title>CtrlAltDek</title>
+<link rel="icon" href="/assets/brand/app-icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/brand/tokens.css">
+<link rel="stylesheet" href="/assets/app.css">
+<script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#columns">Skip to columns</a>
+
+<div id="pairing" class="pairing" hidden>
+  <div class="pairing-card">
+    <img src="/assets/brand/logo-dark.svg" alt="Ctrl Alt Dek" class="pairing-logo theme-dark-only" width="210" height="56">
+    <img src="/assets/brand/logo.svg" alt="Ctrl Alt Dek" class="pairing-logo theme-light-only" width="210" height="56">
+    <h1>Pair this browser</h1>
+    <p>Open the pairing link printed by <code>ctrlaltdek serve</code>, or paste its code below. Pairing codes are single use and expire after 15 minutes.</p>
+    <form id="pair-form" class="pair-form">
+      <label for="pair-token">Pairing code</label>
+      <input id="pair-token" name="token" type="text" autocomplete="off" spellcheck="false" required>
+      <button type="submit" class="btn btn-primary">Pair</button>
+    </form>
+    <p id="pair-error" class="error-text" role="alert"></p>
+  </div>
+</div>
+
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/assets/brand/app-icon.svg" alt="" class="brand-mark" width="24" height="24">
+      <span class="wordmark">CtrlAlt<span>Dek</span></span>
+    </div>
+    <label class="sr-only" for="workspace">Workspace</label>
+    <select id="workspace" class="select"></select>
+    <nav id="view-tabs" class="view-tabs" aria-label="Views"></nav>
+    <div class="topbar-right">
+      <span id="mode-badge" class="badge badge-fixture" title="All data, agents, hooks, vaults and provider outcomes are simulated">FIXTURE</span>
+      <span id="live" class="live" role="status"><span class="dot" aria-hidden="true"></span><span class="live-text">Connecting…</span></span>
+      <button id="theme" class="btn btn-ghost" type="button" aria-label="Switch to light theme">◐</button>
+      <button id="help" class="btn btn-ghost" type="button" aria-label="Keyboard shortcuts">?</button>
+    </div>
+  </header>
+  <div id="fixture-banner" class="fixture-banner" role="note">
+    <strong>Fixture mode.</strong> Sources, agent, hooks, credential vault and provider outcomes are simulated and entirely local. Nothing here demonstrates a production integration.
+  </div>
+
+  <main class="shell">
+    <nav class="rail pane" id="rail" aria-label="Agent, sources and views">
+      <section class="rail-section" aria-labelledby="agent-h">
+        <h2 id="agent-h" class="section-h">Ask the agent <span id="agent-name" class="mono"></span></h2>
+        <form id="prompt-form" class="prompt-form">
+          <label for="prompt" class="sr-only">Prompt</label>
+          <textarea id="prompt" rows="3" maxlength="1000" placeholder="e.g. Create a temporary view of failing checks" required></textarea>
+          <div class="prompt-actions">
+            <button type="submit" class="btn btn-secondary" id="prompt-send">Send</button>
+            <span class="muted small">The agent edits views and proposes actions. It cannot approve them.</span>
+          </div>
+        </form>
+        <div id="examples" class="chips" role="group" aria-label="Example prompts"></div>
+        <div id="agent-result" class="agent-result" aria-live="polite"></div>
+      </section>
+      <section class="rail-section" aria-labelledby="sources-h">
+        <h2 id="sources-h" class="section-h">Sources</h2>
+        <ul id="sources" class="source-list"></ul>
+      </section>
+      <section class="rail-section" aria-labelledby="views-h">
+        <h2 id="views-h" class="section-h">Views</h2>
+        <ul id="views" class="view-list"></ul>
+      </section>
+      <section class="rail-section fixture-lab" aria-labelledby="lab-h">
+        <h2 id="lab-h" class="section-h">Fixture lab <span class="badge badge-sim">SIMULATED</span></h2>
+        <p class="small muted">Change the simulated world to exercise policy paths.</p>
+        <div id="lab" class="lab"></div>
+      </section>
+    </nav>
+
+    <section class="board pane" id="board" aria-labelledby="view-title">
+      <div class="view-bar">
+        <div class="view-heading">
+          <h1 id="view-title">—</h1>
+          <span id="view-meta" class="muted small mono"></span>
+        </div>
+        <div class="view-actions">
+          <span class="editable-note small" title="Agents may change this view through typed, revisioned patches">Agent-editable view</span>
+          <button id="view-history" class="btn btn-ghost" type="button">History</button>
+          <button id="view-duplicate" class="btn btn-ghost" type="button">Duplicate</button>
+          <button id="view-delete" class="btn btn-ghost" type="button">Delete</button>
+        </div>
+      </div>
+      <div id="columns" class="columns" tabindex="-1"></div>
+    </section>
+
+    <aside class="trusted pane" id="trusted" aria-labelledby="trusted-h">
+      <div class="trusted-head">
+        <img src="/assets/brand/deksy-avatar.png" alt="" class="deksy-avatar" width="40" height="40">
+        <div>
+          <h2 id="trusted-h">Needs you</h2>
+          <p class="small trusted-note"><span aria-hidden="true">🔒</span> Trusted controls, served by the broker. Agents and views cannot change this panel.</p>
+        </div>
+      </div>
+      <div id="vault-line" class="vault-line small mono"></div>
+      <div class="tabs" role="tablist" aria-label="Trusted controls">
+        <button type="button" role="tab" id="tab-inbox" aria-controls="panel-inbox" aria-selected="true" class="tab">Inbox <span id="inbox-count" class="count">0</span></button>
+        <button type="button" role="tab" id="tab-grants" aria-controls="panel-grants" aria-selected="false" class="tab" tabindex="-1">Grants</button>
+        <button type="button" role="tab" id="tab-connections" aria-controls="panel-connections" aria-selected="false" class="tab" tabindex="-1">Connections</button>
+        <button type="button" role="tab" id="tab-hooks" aria-controls="panel-hooks" aria-selected="false" class="tab" tabindex="-1">Hooks</button>
+        <button type="button" role="tab" id="tab-history" aria-controls="panel-history" aria-selected="false" class="tab" tabindex="-1">History</button>
+      </div>
+      <div id="panel-inbox" role="tabpanel" aria-labelledby="tab-inbox" class="tabpanel" tabindex="0"></div>
+      <div id="panel-grants" role="tabpanel" aria-labelledby="tab-grants" class="tabpanel" tabindex="0" hidden></div>
+      <div id="panel-connections" role="tabpanel" aria-labelledby="tab-connections" class="tabpanel" tabindex="0" hidden></div>
+      <div id="panel-hooks" role="tabpanel" aria-labelledby="tab-hooks" class="tabpanel" tabindex="0" hidden></div>
+      <div id="panel-history" role="tabpanel" aria-labelledby="tab-history" class="tabpanel" tabindex="0" hidden></div>
+    </aside>
+  </main>
+
+  <nav class="mobile-tabs" aria-label="Panes">
+    <button type="button" data-pane="rail">Agent</button>
+    <button type="button" data-pane="board">Columns</button>
+    <button type="button" data-pane="trusted">Needs you <span id="inbox-count-m" class="count">0</span></button>
+  </nav>
+
+  <footer class="statusbar small mono">
+    <img src="/assets/brand/deksy-runner.png" alt="" width="36" height="18" class="runner">
+    <span id="stat-sources"></span>
+    <span id="stat-refreshes"></span>
+    <span id="stat-agent"></span>
+    <span id="stat-version" class="push"></span>
+  </footer>
+</div>
+
+<dialog id="history-dialog" class="dialog" aria-labelledby="history-title">
+  <h2 id="history-title">View history</h2>
+  <ol id="history-list" class="history-list"></ol>
+  <form method="dialog"><button class="btn btn-ghost">Close</button></form>
+</dialog>
+
+<dialog id="help-dialog" class="dialog" aria-labelledby="help-title">
+  <h2 id="help-title">Keyboard shortcuts</h2>
+  <dl class="shortcuts">
+    <dt><kbd>/</kbd></dt><dd>Ask the agent</dd>
+    <dt><kbd>c</kbd></dt><dd>Focus the first column</dd>
+    <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Previous or next column</dd>
+    <dt><kbd>↑</kbd> <kbd>↓</kbd> / <kbd>k</kbd> <kbd>j</kbd></dt><dd>Previous or next item in a column</dd>
+    <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next view</dd>
+    <dt><kbd>i</kbd></dt><dd>Open the Needs you inbox</dd>
+    <dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Send the prompt</dd>
+    <dt><kbd>?</kbd></dt><dd>This help</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Leave a text field or close a dialog</dd>
+  </dl>
+  <form method="dialog"><button class="btn btn-ghost">Close</button></form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
