@@ -30,7 +30,7 @@ func TestStoreRefusesLinkedStateBeforeUse(t *testing.T) {
 			if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
 				t.Fatal(err)
 			}
-			s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()})
+			s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture(), Profile: testDiskProfile})
 			if s != nil {
 				s.Close()
 			}

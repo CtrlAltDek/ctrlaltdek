@@ -36,7 +36,7 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	ctx := context.Background()
 	dir := tempDir(t)
 	v := vault.NewFixture()
-	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	}
 	scan("open (WAL)")
 	checkPrivate(t, dir, 0o700)
-	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); err == nil {
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile}); err == nil {
 		t.Fatal("second broker opened a locked runtime directory")
 	}
 	if err := s.Close(); err != nil {
@@ -107,7 +107,7 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 		}
 	}
 
-	s2, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s2, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestFailClosed(t *testing.T) {
 	ctx := context.Background()
 	dir := tempDir(t)
 	v := vault.NewFixture()
-	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,17 +139,17 @@ func TestFailClosed(t *testing.T) {
 	s.Close()
 
 	v.SetState(vault.StateLocked)
-	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); !errors.Is(err, ErrVaultUnavailable) {
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile}); !errors.Is(err, ErrVaultUnavailable) {
 		t.Fatalf("locked vault: %v", err)
 	}
 	v.SetState(vault.StateMissing)
-	if _, err := Open(ctx, Config{Mode: Memory, Vault: v}); !errors.Is(err, ErrVaultUnavailable) {
+	if _, err := Open(ctx, Config{Mode: Memory, Vault: v, Profile: testMemoryProfile}); !errors.Is(err, ErrVaultUnavailable) {
 		t.Fatalf("missing vault (memory mode): %v", err)
 	}
-	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()}); !errors.Is(err, ErrRootKeyMissing) {
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture(), Profile: testDiskProfile}); !errors.Is(err, ErrRootKeyMissing) {
 		t.Fatalf("fresh vault against existing data: %v", err)
 	}
-	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: nil}); !errors.Is(err, ErrVaultUnavailable) {
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: nil, Profile: testDiskProfile}); !errors.Is(err, ErrVaultUnavailable) {
 		t.Fatalf("nil vault: %v", err)
 	}
 }
@@ -158,7 +158,7 @@ func TestTamperAndSwapDetected(t *testing.T) {
 	ctx := context.Background()
 	dir := tempDir(t)
 	v := vault.NewFixture()
-	s, _ := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s, _ := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 	s.AppendViewRevision(rev(1, "first"))
 	s.AppendViewRevision(rev(2, "second"))
 	s.Close()
@@ -173,7 +173,7 @@ func TestTamperAndSwapDetected(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	s, err = Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s, err = Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,24 +187,24 @@ func TestRefusesWorktreeAndNewerSchema(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	os.Mkdir(filepath.Join(root, ".git"), 0o700)
-	if _, err := Open(ctx, Config{Mode: Disk, Dir: filepath.Join(root, "rt"), Vault: vault.NewFixture()}); !errors.Is(err, ErrInWorktree) {
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: filepath.Join(root, "rt"), Vault: vault.NewFixture(), Profile: testDiskProfile}); !errors.Is(err, ErrInWorktree) {
 		t.Fatalf("worktree: %v", err)
 	}
 
 	dir := tempDir(t)
 	v := vault.NewFixture()
-	s, _ := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s, _ := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 	s.Close()
 	db, _ := sql.Open("sqlite", "file:"+filepath.Join(dir, "policy.db"))
 	db.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(99, 'future')`)
 	db.Close()
-	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); !errors.Is(err, ErrNewerSchema) {
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile}); !errors.Is(err, ErrNewerSchema) {
 		t.Fatalf("newer schema: %v", err)
 	}
 }
 
 func TestMemoryMode(t *testing.T) {
-	s, err := Open(context.Background(), Config{Mode: Memory, Vault: vault.NewFixture()})
+	s, err := Open(context.Background(), Config{Mode: Memory, Vault: vault.NewFixture(), Profile: testMemoryProfile})
 	if err != nil {
 		t.Fatal(err)
 	}

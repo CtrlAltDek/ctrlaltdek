@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/fixture"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -99,7 +101,26 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	var err error
-	if a.Store, err = store.Open(ctx, store.Config{Mode: cfg.Store, Dir: cfg.Dir, Vault: a.StorageVault}); err != nil {
+	if cfg.Store == store.Disk && cfg.Dir == "" {
+		return nil, errors.New("disk storage needs a runtime directory")
+	}
+	// Refuse a runtime directory inside a Git worktree before any identity file is written.
+	var id profile.Identity
+	dir := cfg.Dir
+	if cfg.Store == store.Disk {
+		var base string
+		if base, err = filepath.Abs(cfg.Dir); err == nil {
+			if err = store.CheckOutsideWorktree(base); err == nil {
+				id, dir, err = profile.Open(base, profile.Fixture)
+			}
+		}
+	} else {
+		id, err = profile.Ephemeral(profile.Fixture)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if a.Store, err = store.Open(ctx, store.Config{Mode: cfg.Store, Dir: dir, Vault: a.StorageVault, Profile: id}); err != nil {
 		return nil, err
 	}
 	if a.Audit, err = audit.Open(a.Store); err != nil {

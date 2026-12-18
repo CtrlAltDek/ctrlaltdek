@@ -25,7 +25,7 @@ func permissiveParent(t *testing.T) string {
 // A new store root must not inherit access from a parent that grants other principals.
 func TestNewStoreRootIsPrivateUnderPermissiveParent(t *testing.T) {
 	dir := filepath.Join(permissiveParent(t), "rt")
-	s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()})
+	s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture(), Profile: testDiskProfile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestExistingInheritedStoreRootFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()}); !errors.Is(err, privfs.ErrNotPrivate) {
+	if _, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture(), Profile: testDiskProfile}); !errors.Is(err, privfs.ErrNotPrivate) {
 		t.Fatalf("inherited root accepted: %v", err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
@@ -84,7 +84,7 @@ func TestStoreRefusesNonInheritingDirectoryBeforeCreatingFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := privfstest.SDDL(t, dir)
-	s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()})
+	s, err := Open(context.Background(), Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture(), Profile: testDiskProfile})
 	if s != nil {
 		s.Close()
 	}
@@ -103,7 +103,7 @@ func TestUnsafeStoreFilesFailClosed(t *testing.T) {
 			ctx := context.Background()
 			dir := tempDir(t)
 			v := vault.NewFixture()
-			s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+			s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func TestUnsafeStoreFilesFailClosed(t *testing.T) {
 				}
 			}
 			privfstest.Grant(t, p, windows.WinWorldSid, windows.NO_INHERITANCE)
-			if s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); !errors.Is(err, privfs.ErrNotPrivate) {
+			if s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile}); !errors.Is(err, privfs.ErrNotPrivate) {
 				if s != nil {
 					s.Close()
 				}
