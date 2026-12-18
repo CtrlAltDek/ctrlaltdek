@@ -68,6 +68,7 @@ const S = {
   counters: {},
   fixture: null,
   cursor: 0,
+  stream: "",
   es: null,
   colEls: new Map(),
   openTools: new Set(),
@@ -161,7 +162,14 @@ $("pair-form").addEventListener("submit", async (ev) => {
 
 async function loadSnapshot() {
   const snap = await api("GET", "/v1/read/snapshot?workspace=" + encodeURIComponent(S.ws));
+  if (!(snap.workspaces || []).includes(S.ws) && (snap.workspaces || []).length) {
+    // A different profile answered (for example after a restart in another mode): start from its own workspace.
+    S.ws = snap.workspaces[0];
+    S.viewId = null;
+    return loadSnapshot();
+  }
   S.cursor = snap.cursor;
+  S.stream = snap.stream || "";
   S.mode = snap.mode;
   S.workspaces = snap.workspaces || [];
   S.views = snap.views || [];
@@ -196,7 +204,7 @@ function setLive(state, text) {
 
 function connectEvents() {
   if (S.es) S.es.close();
-  const es = new EventSource("/v1/read/events?cursor=" + encodeURIComponent(S.cursor));
+  const es = new EventSource("/v1/read/events?cursor=" + encodeURIComponent(S.cursor) + "&stream=" + encodeURIComponent(S.stream));
   S.es = es;
   es.onopen = () => setLive("on", "Live");
   es.onerror = async () => {
@@ -215,7 +223,14 @@ function connectEvents() {
   const on = (type, fn) =>
     es.addEventListener(type, (ev) => {
       if (S.es !== es) return;
-      if (ev.lastEventId) S.cursor = Number(ev.lastEventId) || S.cursor;
+      if (ev.lastEventId) {
+        const c = R.eventCursor(ev.lastEventId, S.stream);
+        if (c === null) {
+          loadSnapshot().catch((e) => toast(e.message, true));
+          return;
+        }
+        S.cursor = c;
+      }
       let data;
       try {
         data = JSON.parse(ev.data);
@@ -330,14 +345,28 @@ function currentView() {
 
 function renderTop() {
   const fixture = !!(S.mode && S.mode.fixture);
-  $("mode-badge").hidden = !fixture;
-  $("fixture-banner").hidden = !fixture;
+  const badge = $("mode-badge");
+  badge.hidden = !S.mode;
+  badge.textContent = fixture ? "FIXTURE" : "LIVE";
+  badge.classList.toggle("badge-fixture", fixture);
+  badge.classList.toggle("badge-live", !fixture);
+  badge.title = fixture
+    ? "All data, agents, hooks, vaults and provider outcomes are simulated"
+    : "Live profile: separate storage, keys and history; operator-registered read-only sources only";
+  $("fixture-banner").hidden = !S.mode;
   const live = (S.mode && S.mode.liveSources) || [];
-  setKids($("fixture-banner"), 
-    h("strong", null, "Fixture mode."),
-    " Sources, agent, hooks, credential vault and provider outcomes are simulated and entirely local. Nothing here demonstrates a production integration.",
-    live.length ? h("strong", null, ` Exception: ${live.length} operator-registered read-only source${live.length > 1 ? "s are" : " is"} read live (${live.join(", ")}) and marked LIVE.`) : null,
-  );
+  if (fixture) {
+    setKids($("fixture-banner"),
+      h("strong", null, "Fixture mode."),
+      " Sources, agent, hooks, credential vault and provider outcomes are simulated and entirely local. Nothing here demonstrates a production integration.",
+    );
+  } else if (S.mode) {
+    setKids($("fixture-banner"),
+      h("strong", null, "Live profile."),
+      live.length ? ` Reading ${live.length} operator-registered read-only source${live.length > 1 ? "s" : ""} (${live.join(", ")}).` : " No sources are registered.",
+      " No agent, no provider writes, no fixture lab. Its storage, keys, history and grants are separate from the fixture profile.",
+    );
+  }
   const sel = $("workspace");
   setKids(sel, ...S.workspaces.map((w) => h("option", { value: w, selected: w === S.ws, text: w })));
 }

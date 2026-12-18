@@ -7,7 +7,9 @@
 // Each partition has its own random data key, wrapped by a root key that lives
 // only in the vault (OS keychain, or the simulated fixture vault in fixture
 // mode). Every sensitive value is sealed with AES-256-GCM, with associated data
-// binding installation, partition, table and record identity. Lookup keys are
+// binding the profile, partition, table and record identity. A disk store
+// belongs to exactly one profile (see internal/profile) and refuses to open for
+// another. Lookup keys are
 // keyed hashes, so identifiers such as view or source IDs are not stored in
 // plaintext. If the vault is unavailable the store refuses to open.
 package store
@@ -27,6 +29,7 @@ import (
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/crypt"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/privfs"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 
@@ -39,6 +42,7 @@ var (
 	ErrRootKeyMissing   = errors.New("store: encrypted data exists but its root key is missing from the credential store")
 	ErrInWorktree       = errors.New("store: runtime directory must be outside any Git worktree")
 	ErrNewerSchema      = errors.New("store: database was written by a newer CtrlAltDek version")
+	ErrProfileMismatch  = errors.New("store: runtime directory belongs to a different profile")
 )
 
 // Mode selects persistence.
@@ -54,6 +58,10 @@ type Config struct {
 	Mode  Mode
 	Dir   string
 	Vault vault.Vault
+	// Profile is the identity this store belongs to (required). Disk stores
+	// record it and refuse to open for any other profile or mode; the root key
+	// account and every record's associated data are bound to its profile ID.
+	Profile profile.Identity
 }
 
 const (
@@ -71,12 +79,17 @@ type Store struct {
 	policy    *sql.DB
 	keys      map[string]*crypt.Key
 	unlock    func()
+	profile   profile.Identity
 	Dir       string
 	Mode      Mode
 }
 
+// installMeta is the store's own record of which profile it belongs to. Its
+// installId is the profile ID. Mode is absent only in pre-profile stores,
+// which ran in fixture mode.
 type installMeta struct {
 	InstallID     string    `json:"installId"`
+	Mode          string    `json:"mode,omitempty"`
 	CreatedAt     time.Time `json:"createdAt"`
 	FormatVersion int       `json:"formatVersion"`
 }
@@ -89,14 +102,22 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if st := cfg.Vault.Status(ctx); st.State != vault.StateAvailable {
 		return nil, fmt.Errorf("%w (%s: %s)", ErrVaultUnavailable, st.Backend, st.State)
 	}
-	s := &Store{keys: map[string]*crypt.Key{}, Mode: cfg.Mode, unlock: func() {}}
+	if err := cfg.Profile.Validate(); err != nil {
+		return nil, fmt.Errorf("store: %w", err)
+	}
+	if cfg.Profile.Persistent != (cfg.Mode == Disk) {
+		return nil, fmt.Errorf("store: profile persistence does not match %s storage", cfg.Mode)
+	}
+	s := &Store{keys: map[string]*crypt.Key{}, Mode: cfg.Mode, unlock: func() {}, profile: cfg.Profile}
 	var runtimeDSN, policyDSN string
 	existing := false
 	switch cfg.Mode {
 	case Memory:
-		s.installID = "mem-" + crypt.RandomToken(8)
-		runtimeDSN = "file:" + s.installID + "-runtime?mode=memory"
-		policyDSN = "file:" + s.installID + "-policy?mode=memory"
+		s.installID = string(cfg.Profile.Profile)
+		// A fresh database name per Open, so two stores never share an in-memory database.
+		name := "mem-" + crypt.RandomToken(8)
+		runtimeDSN = "file:" + name + "-runtime?mode=memory"
+		policyDSN = "file:" + name + "-policy?mode=memory"
 	case Disk:
 		dir, err := filepath.Abs(cfg.Dir)
 		if err != nil {
@@ -117,7 +138,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 		s.unlock = unlock
 		s.Dir = dir
-		meta, isNew, err := loadOrCreateMeta(dir)
+		meta, isNew, err := loadOrCreateMeta(dir, cfg.Profile)
 		if err != nil {
 			unlock()
 			return nil, err
@@ -227,7 +248,7 @@ func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*cr
 	return k, err
 }
 
-func loadOrCreateMeta(dir string) (installMeta, bool, error) {
+func loadOrCreateMeta(dir string, id profile.Identity) (installMeta, bool, error) {
 	p := filepath.Join(dir, "install.json")
 	f, err := os.OpenFile(p, os.O_RDONLY|stateOpenFlags, 0)
 	if err == nil {
@@ -243,6 +264,13 @@ func loadOrCreateMeta(dir string) (installMeta, bool, error) {
 		if m.FormatVersion > 1 {
 			return m, false, ErrNewerSchema
 		}
+		mode := m.Mode
+		if mode == "" {
+			mode = string(profile.Fixture)
+		}
+		if m.InstallID != string(id.Profile) || mode != string(id.Mode) {
+			return m, false, fmt.Errorf("%w: %s holds profile %s (%s), not %s (%s)", ErrProfileMismatch, dir, m.InstallID, mode, id.Profile, id.Mode)
+		}
 		return m, false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -251,7 +279,7 @@ func loadOrCreateMeta(dir string) (installMeta, bool, error) {
 	if _, err := os.Lstat(filepath.Join(dir, "runtime.db")); err == nil {
 		return installMeta{}, false, errors.New("store: runtime.db exists without install.json; refusing to reinitialise")
 	}
-	m := installMeta{InstallID: crypt.RandomToken(12), CreatedAt: time.Now().UTC(), FormatVersion: 1}
+	m := installMeta{InstallID: string(id.Profile), Mode: string(id.Mode), CreatedAt: time.Now().UTC(), FormatVersion: 1}
 	b, _ := json.MarshalIndent(m, "", "  ")
 	if err := privfs.WriteNew(p, b); err != nil {
 		return m, false, err
@@ -279,8 +307,12 @@ func DefaultDir() (string, error) {
 	return defaultDir()
 }
 
-// InstallID returns the installation identifier.
+// InstallID returns the ID bound into this store's root key account and
+// record associated data: the profile ID.
 func (s *Store) InstallID() string { return s.installID }
+
+// Profile returns the identity this store belongs to.
+func (s *Store) Profile() profile.Identity { return s.profile }
 
 // Close releases resources.
 func (s *Store) Close() error {

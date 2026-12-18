@@ -8,6 +8,7 @@ import (
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 )
 
@@ -18,7 +19,7 @@ func httpCfg(id string) *httpsrc.Config {
 }
 
 func TestFixtureOnlyHasNoEgress(t *testing.T) {
-	a, err := New(context.Background(), Config{Fixture: true, Store: store.Memory})
+	a, err := New(context.Background(), Config{Store: store.Memory})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,13 +36,13 @@ func TestFixtureOnlyHasNoEgress(t *testing.T) {
 }
 
 func TestHTTPSourcesAreLiveReadOnlyAndListedInEgress(t *testing.T) {
-	a, err := New(context.Background(), Config{Fixture: true, Store: store.Memory, HTTPSources: httpCfg("ext-status")})
+	a, err := New(context.Background(), Config{Mode: profile.Live, Store: store.Memory, HTTPSources: httpCfg("ext-status")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if m := a.ModeInfo(context.Background()); !strings.Contains(m.Label, "except LIVE read-only sources") {
-		t.Fatalf("mode label hides live sources: %q", m.Label)
+	if m := a.ModeInfo(context.Background()); m.Fixture || !strings.HasPrefix(m.Label, "Live profile") {
+		t.Fatalf("mode label: %q", m.Label)
 	}
 	d, ok := a.Sched.Descriptor("ext-status")
 	if !ok || d.Simulated || d.ConnectionID != "http-ext-status" {
@@ -72,28 +73,24 @@ func TestHTTPSourcesAreLiveReadOnlyAndListedInEgress(t *testing.T) {
 	}
 }
 
-func TestHTTPSourceCannotShadowBuiltin(t *testing.T) {
-	if _, err := New(context.Background(), Config{Fixture: true, Store: store.Memory, HTTPSources: httpCfg("forge-prs")}); err == nil {
-		t.Fatal("http source shadowing a built-in source id was accepted")
+func TestHTTPSourceCannotRegisterTwice(t *testing.T) {
+	cfg := httpCfg("ext-status")
+	cfg.Sources = append(cfg.Sources, cfg.Sources[0])
+	if _, err := New(context.Background(), Config{Mode: profile.Live, Store: store.Memory, HTTPSources: cfg}); err == nil {
+		t.Fatal("duplicate http source id was accepted")
 	}
 }
 
 func TestDiskStoreRequiresOSVault(t *testing.T) {
-	if _, err := New(context.Background(), Config{Fixture: true, Store: store.Disk, Dir: t.TempDir(), StorageVault: "fixture"}); err == nil {
+	if _, err := New(context.Background(), Config{Store: store.Disk, Dir: t.TempDir(), StorageVault: "fixture"}); err == nil {
 		t.Fatal("disk store accepted a simulated vault")
-	}
-}
-
-func TestLiveModeUnavailable(t *testing.T) {
-	if _, err := New(context.Background(), Config{Fixture: false}); err != ErrLiveModeUnavailable {
-		t.Fatalf("got %v", err)
 	}
 }
 
 // An executed simulated action must push the updated fixture state, so the
 // browser's list of simulated provider effects does not go stale.
 func TestExecutionPublishesFixtureEffects(t *testing.T) {
-	a, err := New(context.Background(), Config{Fixture: true, Store: store.Memory})
+	a, err := New(context.Background(), Config{Store: store.Memory})
 	if err != nil {
 		t.Fatal(err)
 	}

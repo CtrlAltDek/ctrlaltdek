@@ -25,6 +25,42 @@ func TestReplayAndResync(t *testing.T) {
 	}
 }
 
+func TestCursorFromAnotherStreamNeverResumes(t *testing.T) {
+	old, cur := NewHub(16, 8), NewHub(16, 8)
+	if old.Stream() == cur.Stream() || len(cur.Stream()) != 16 {
+		t.Fatalf("streams %q %q", old.Stream(), cur.Stream())
+	}
+	for i := 0; i < 5; i++ {
+		old.Publish("x", i)
+		cur.Publish("x", i)
+	}
+	// Same number, different stream (an earlier process or another profile): resync, no backlog.
+	for _, stream := range []string{old.Stream(), ""} {
+		if _, b, resync := cur.Resume(stream, 2); !resync || len(b) != 0 {
+			t.Fatalf("stream %q: resync %v backlog %d", stream, resync, len(b))
+		}
+	}
+	if _, b, resync := cur.Resume(cur.Stream(), 2); resync || len(b) != 3 {
+		t.Fatalf("own stream: resync %v backlog %d", resync, len(b))
+	}
+	if _, _, resync := cur.Resume("", 0); resync {
+		t.Fatal("fresh subscriber told to resync")
+	}
+
+	stream, id, ok := ParseWireID(cur.WireID(42))
+	if !ok || stream != cur.Stream() || id != 42 {
+		t.Fatalf("round trip %q %d %v", stream, id, ok)
+	}
+	if stream, id, ok := ParseWireID("17"); !ok || stream != "" || id != 17 {
+		t.Fatalf("bare id %q %d %v", stream, id, ok)
+	}
+	for _, bad := range []string{"", "abc:", "abc:x", ":-1", "a:b:3"} {
+		if _, _, ok := ParseWireID(bad); ok {
+			t.Fatalf("parsed %q", bad)
+		}
+	}
+}
+
 func TestSlowSubscriberOverflows(t *testing.T) {
 	h := NewHub(16, 2)
 	s, _, _ := h.Subscribe(0)

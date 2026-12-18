@@ -34,6 +34,14 @@ test("applyQuery severity sort and limit", () => {
   assert.equal(R.applyQuery(many, {}, NOW).length, R.DEFAULT_LIMIT);
 });
 
+test("eventCursor resumes only the snapshot's own stream", () => {
+  const s = "0123456789abcdef";
+  assert.equal(R.eventCursor(s + ":42", s), 42);
+  assert.equal(R.eventCursor("fedcba9876543210:42", s), null);
+  for (const bad of ["42", "", null, s + ":", s + ":x", s + ":-1", s.toUpperCase() + ":1", s + ":1:2"]) assert.equal(R.eventCursor(bad, s), null);
+  assert.equal(R.eventCursor(s + ":1", ""), null);
+});
+
 test("applyDelta is idempotent and handles removals", () => {
   const d = { upserts: [{ id: "a", title: "new" }, { id: "z", title: "z" }], removed: ["b"] };
   const once = R.applyDelta(bySource.s1, d);

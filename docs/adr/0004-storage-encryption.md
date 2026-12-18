@@ -2,6 +2,8 @@
 
 Status: accepted, December 2026.
 
+[ADR 0008](0008-profile-boundary.md) proposes to supersede the layout and root key scope below: each profile has its own store and `root/<profileID>` entry. A migrated fixture store keeps its existing entry.
+
 ## Decision
 
 - **Layout:** two SQLite databases in a per-user application-data directory outside a Git worktree (path checked at startup):

@@ -12,7 +12,7 @@ import (
 
 func newApp(t *testing.T) *app.App {
 	t.Helper()
-	a, err := app.New(context.Background(), app.Config{Fixture: true, Store: store.Memory, Seed: 7, Speed: time.Millisecond})
+	a, err := app.New(context.Background(), app.Config{Store: store.Memory, Seed: 7, Speed: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}

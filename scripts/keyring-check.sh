@@ -36,7 +36,7 @@ CAD_TEST_OS_VAULT=1 go test -count=1 ./internal/vault/ ./internal/store/
 
 start() {
   rm -f "$TOK"
-  "$BIN" serve --store disk --vault os --runtime-dir "$RUN" --pairing-token-file "$TOK" --listen "127.0.0.1:$PORT" >/tmp/serve.log 2>&1 &
+  "$BIN" serve --store disk --vault os --runtime-dir "$RUN" --pairing-token-file "$TOK" --listen "127.0.0.1:$PORT" "$@" >/tmp/serve.log 2>&1 &
   PID=$!
   i=0
   until [ -s "$TOK" ] && curl -fsS "$B/healthz" >/dev/null 2>&1; do
@@ -61,10 +61,17 @@ curl -fsS -b /tmp/jar -H "Origin: $B" -H 'Content-Type: application/json' -H "X-
   "$B/v1/view/create" >/dev/null
 echo "created view with sentinel title"
 stop
-ls -la "$RUN"
+ls -la "$RUN" "$RUN/fixture"
+
+say "profile layout: one installation, the default profile is fixture"
+[ -s "$RUN/installation.json" ] || { echo "FAIL: no installation.json" >&2; exit 1; }
+grep -q '"mode": *"fixture"' "$RUN/fixture/profile.json" || { echo "FAIL: fixture/profile.json is not a fixture profile" >&2; exit 1; }
+[ ! -e "$RUN/live" ] || { echo "FAIL: a fixture start created a live profile" >&2; exit 1; }
+if [ -e "$RUN/install.json" ] || [ -e "$RUN/runtime.db" ]; then echo "FAIL: store files outside the profile directory" >&2; exit 1; fi
+echo "ok: store confined to $RUN/fixture"
 
 say "clean shutdown leaves no write-ahead log behind"
-for f in "$RUN"/*-wal; do
+for f in "$RUN"/*/*-wal; do
   [ -e "$f" ] || continue
   if [ -s "$f" ]; then echo "FAIL: $f still holds $(wc -c <"$f") bytes after shutdown" >&2; exit 1; fi
 done
@@ -75,10 +82,27 @@ if grep -rl "$SENTINEL" "$RUN"; then echo "FAIL: plaintext sentinel found on dis
 echo "ok: sentinel absent from $(find "$RUN" -type f | wc -l) files"
 
 say "keyring holds the root key entry (value not printed)"
-INSTALL=$(sed -n 's/.*"installId": *"\([^"]*\)".*/\1/p' "$RUN/install.json")
-[ -n "$INSTALL" ] || { echo "no installId in install.json" >&2; exit 1; }
+INSTALL=$(sed -n 's/.*"installId": *"\([^"]*\)".*/\1/p' "$RUN/fixture/install.json")
+[ -n "$INSTALL" ] || { echo "no installId in fixture/install.json" >&2; exit 1; }
 secret-tool lookup service ctrlaltdek username "root/$INSTALL" >/dev/null
 echo "ok: root key present"
+
+say "live profile in the same runtime directory shares nothing with fixture"
+start --mode live
+curl -fsS "$B/healthz" | grep -q '"mode":"live"' || { echo "FAIL: healthz does not report the live profile" >&2; exit 1; }
+CSRF=$(pair)
+SNAP=$(curl -fsS -b /tmp/jar "$B/v1/read/snapshot?workspace=personal")
+case "$SNAP" in *"$SENTINEL"*) echo "FAIL: live profile served the fixture view" >&2; exit 1 ;; esac
+case "$SNAP" in *'"stream":"'*) ;; *) echo "FAIL: live snapshot has no event stream id" >&2; exit 1 ;; esac
+code=$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/jar -H "Origin: $B" -H 'Content-Type: application/json' -H "X-CAD-CSRF: $CSRF" \
+  -d '{"control":"vault","state":"missing"}' "$B/v1/fixture/control")
+[ "$code" = 404 ] || { echo "FAIL: live profile serves fixture lab routes ($code)" >&2; exit 1; }
+stop
+LIVE=$(sed -n 's/.*"installId": *"\([^"]*\)".*/\1/p' "$RUN/live/install.json")
+[ -n "$LIVE" ] && [ "$LIVE" != "$INSTALL" ] || { echo "FAIL: live profile is not a separate store" >&2; exit 1; }
+secret-tool lookup service ctrlaltdek username "root/$LIVE" >/dev/null
+if grep -rl "$SENTINEL" "$RUN"; then echo "FAIL: plaintext sentinel found on disk" >&2; exit 1; fi
+echo "ok: separate store, root key and no fixture view or lab routes in live"
 
 say "restart: view persists and decrypts"
 start

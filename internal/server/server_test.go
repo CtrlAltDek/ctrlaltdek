@@ -36,7 +36,7 @@ var testStatic = fstest.MapFS{
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	a, err := app.New(context.Background(), app.Config{Fixture: true, Store: store.Memory, Seed: 3, Speed: 20 * time.Millisecond})
+	a, err := app.New(context.Background(), app.Config{Store: store.Memory, Seed: 3, Speed: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
