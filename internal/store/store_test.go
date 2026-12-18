@@ -1,0 +1,198 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
+)
+
+const sentinel = "SENTINEL-c0ffee-7Q9"
+
+func rev(seq int64, title string) view.Revision {
+	return view.Revision{Workspace: "personal", ViewID: "release-watch", Revision: seq, Actor: "operator", At: time.Now(), Summary: "s",
+		Doc: &view.View{SchemaVersion: 1, ID: "release-watch", Title: title, Revision: seq, Lifetime: "persistent",
+			Columns: []view.Column{{ID: "c", Title: "c", Renderer: "feed", SourceIDs: []string{"s"}, Width: "normal"}}}}
+}
+
+func tempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := CheckOutsideWorktree(d); err != nil {
+		t.Skipf("temp dir is inside a worktree: %v", err)
+	}
+	return filepath.Join(d, "rt")
+}
+
+func TestDiskRoundTripNoPlaintext(t *testing.T) {
+	ctx := context.Background()
+	dir := tempDir(t)
+	v := vault.NewFixture()
+	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendViewRevision(rev(1, "View "+sentinel)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutObservations("gh-prs-"+sentinel, map[string]string{"title": "PR " + sentinel}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendAudit(map[string]string{"detail": "audit " + sentinel}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPolicy("grant", "g-"+sentinel, map[string]string{"target": "#releases " + sentinel}); err != nil {
+		t.Fatal(err)
+	}
+	scan := func(stage string) {
+		entries, _ := os.ReadDir(dir)
+		if len(entries) == 0 {
+			t.Fatal("no files written")
+		}
+		for _, e := range entries {
+			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(b, []byte(sentinel)) || bytes.Contains(b, []byte("c0ffee")) {
+				t.Fatalf("%s: plaintext sentinel found in %s", stage, e.Name())
+			}
+			if strings.HasSuffix(e.Name(), ".db") {
+				info, _ := os.Stat(filepath.Join(dir, e.Name()))
+				if info.Mode().Perm() != 0o600 {
+					t.Errorf("%s mode %v", e.Name(), info.Mode().Perm())
+				}
+			}
+		}
+	}
+	scan("open (WAL)")
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o700 {
+		t.Errorf("dir mode %v", info.Mode().Perm())
+	}
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); err == nil {
+		t.Fatal("second broker opened a locked runtime directory")
+	}
+	s.Checkpoint()
+	s.Close()
+	scan("closed")
+
+	s2, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revs, err := s2.LoadViewRevisions()
+	if err != nil || len(revs) != 1 || revs[0].Doc.Title != "View "+sentinel {
+		t.Fatalf("reload: %+v %v", revs, err)
+	}
+	var obs map[string]string
+	found, err := s2.GetObservations("gh-prs-"+sentinel, &obs)
+	if !found || err != nil || obs["title"] != "PR "+sentinel {
+		t.Fatalf("observations: %v %v %v", found, err, obs)
+	}
+	g, err := s2.LoadPolicy("grant")
+	if err != nil || len(g) != 1 {
+		t.Fatalf("policy: %v %v", g, err)
+	}
+	s2.Close()
+}
+
+func TestFailClosed(t *testing.T) {
+	ctx := context.Background()
+	dir := tempDir(t)
+	v := vault.NewFixture()
+	s, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AppendViewRevision(rev(1, "x"))
+	s.Close()
+
+	v.SetState(vault.StateLocked)
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); !errors.Is(err, ErrVaultUnavailable) {
+		t.Fatalf("locked vault: %v", err)
+	}
+	v.SetState(vault.StateMissing)
+	if _, err := Open(ctx, Config{Mode: Memory, Vault: v}); !errors.Is(err, ErrVaultUnavailable) {
+		t.Fatalf("missing vault (memory mode): %v", err)
+	}
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: vault.NewFixture()}); !errors.Is(err, ErrRootKeyMissing) {
+		t.Fatalf("fresh vault against existing data: %v", err)
+	}
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: nil}); !errors.Is(err, ErrVaultUnavailable) {
+		t.Fatalf("nil vault: %v", err)
+	}
+}
+
+func TestTamperAndSwapDetected(t *testing.T) {
+	ctx := context.Background()
+	dir := tempDir(t)
+	v := vault.NewFixture()
+	s, _ := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s.AppendViewRevision(rev(1, "first"))
+	s.AppendViewRevision(rev(2, "second"))
+	s.Close()
+
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Swap two ciphertexts: each is bound to its own sequence number.
+	_, err = db.Exec(`UPDATE view_revisions SET blob = (SELECT blob FROM view_revisions WHERE seq=2) WHERE seq=1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err = Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LoadViewRevisions(); err == nil {
+		t.Fatal("swapped record accepted")
+	}
+	s.Close()
+}
+
+func TestRefusesWorktreeAndNewerSchema(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	os.Mkdir(filepath.Join(root, ".git"), 0o700)
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: filepath.Join(root, "rt"), Vault: vault.NewFixture()}); !errors.Is(err, ErrInWorktree) {
+		t.Fatalf("worktree: %v", err)
+	}
+
+	dir := tempDir(t)
+	v := vault.NewFixture()
+	s, _ := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v})
+	s.Close()
+	db, _ := sql.Open("sqlite", "file:"+filepath.Join(dir, "policy.db"))
+	db.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(99, 'future')`)
+	db.Close()
+	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); !errors.Is(err, ErrNewerSchema) {
+		t.Fatalf("newer schema: %v", err)
+	}
+}
+
+func TestMemoryMode(t *testing.T) {
+	s, err := Open(context.Background(), Config{Mode: Memory, Vault: vault.NewFixture()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := int64(1); i <= 3; i++ {
+		if err := s.AppendViewRevision(rev(i, "m")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revs, err := s.LoadViewRevisions()
+	if err != nil || len(revs) != 3 {
+		t.Fatalf("%d %v", len(revs), err)
+	}
+}
