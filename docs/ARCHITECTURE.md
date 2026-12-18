@@ -33,7 +33,7 @@ separate [local registration](adr/0007-inbound-mcp-interface.md#local-registrati
 and remote OAuth listeners. Neither accepts the other's credentials or exposes
 control operations. The broker checks every release
 of data, including replies over an existing connection. Only broker adapters
-resolve credentials and initiate external operations.
+resolve connector credentials and initiate external operations.
 
 Keep an always-available, labelled `SIMULATED` profile with no external effects.
 Separate live and fixture identities, roots, keys, grants, queues, caches and events;
@@ -189,6 +189,15 @@ disconnect or failed outcome write leaves execution uncertain, preserve
 No automatic retry, release of reserved uses or claim of exactly-once delivery.
 
 ## Credential and data custody
+
+This section covers broker custody: connector and source credentials and broker
+signing, encryption and data keys. An external MCP client's own authentication
+credentials and keys, and the OAuth tokens it presents, stay with that client;
+the broker verifies them and keeps at most a verifier or binding. See
+[credential custody](adr/0007-inbound-mcp-interface.md#credential-custody).
+Never give a client broker connector credentials or forward a bearer between
+client and connector, and refuse runtime keys for broker access held outside
+broker custody.
 
 | Deployment | Credential/key custody | Browser/session |
 |---|---|---|

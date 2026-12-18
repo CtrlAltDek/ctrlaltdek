@@ -63,6 +63,25 @@ broker. Resolve [processor registration](../ARCHITECTURE.md#registration-not-pro
 on every call. Neither a local credential nor OAuth connection consent grants
 presentation, data transfer or operational authority.
 
+## Credential custody
+
+Two kinds of credential meet at this interface. Custody invariants in this ADR,
+the [architecture](../ARCHITECTURE.md#credential-and-data-custody) and the
+[threat model](../THREAT-MODEL.md#capability-gates) mean broker custody unless
+they say otherwise.
+
+| Custody | Examples | Rule |
+|---|---|---|
+| Broker | Connector and source credentials; broker signing and encryption keys, including data keys; runtime keys that open a route to the broker, such as a tunnel key, rather than authenticate a registered client | Stay in broker custody. Never given to an MCP client, host, adapter, worker or view, and never forwarded as a bearer. Refuse a route that needs such a key outside broker custody, such as the [evaluated tunnel](#reachability) |
+| Client | An external MCP client's own authentication credentials and keys, such as ChatGPT's OpenAI-managed mTLS and OAuth client keys, a local client's [enrolled credential](#local-registration-without-an-identity-service), shown once and then held only by that client, and the OAuth tokens it presents | Held by the client by design and verified by the broker on each call. The broker keeps at most a verifier, public key, trust anchor, binding or revocation state, never the secret, and never logs, stores or forwards a presented token. Verification identifies a registration; it grants no connector access or authority beyond the [intersected permissions](../ARCHITECTURE.md#agent-and-processor-boundary) |
+
+A client holding its own credential is expected, not a custody breach. For
+each client the question is whether the broker can verify that client's
+identity and its custody of the credential: documented, bound to one
+registration and generation, kept out of code, packages, prompts, logs and
+shared configuration, and rotatable and revocable. If it cannot, deny that
+client or route; never move broker credentials or keys to compensate.
+
 ## Response boundary
 
 Route **every externally visible response** through one final release gate,
@@ -143,7 +162,7 @@ disabled; neither a bespoke AS nor a mandatory hosted login is the fallback.
 
 - **Local:** [per-client loopback registration](#local-registration-without-an-identity-service) for capable clients. Locality neither authenticates the caller nor prevents onward transfer.
 - **Customer-managed remote:** retain a free self-hosted route via a reviewed HTTPS edge to the remote OAuth MCP listener only. Authenticate the broker link, bind origin and audience, limit ingress, protect tokens and logs, and verify revocation and teardown. No raw port forwarding or fallback around network denials.
-- **Supported private tunnels:** require verified OAuth discovery and forwarding, scoped routing, custody and enterprise network controls. The evaluated [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) is an Enterprise route, not Plus, requires a runtime key outside broker custody and is **blocked**. Beyond the [phase 1 test](#personal-hosted-test-phase-1), which reached no broker, no live ChatGPT route, plan eligibility or cost is assumed.
+- **Supported private tunnels:** require verified OAuth discovery and forwarding, scoped routing, custody and enterprise network controls. The evaluated [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) is an Enterprise route, not Plus, requires a runtime key for broker access outside [broker custody](#credential-custody) and is **blocked**. Beyond the [phase 1 test](#personal-hosted-test-phase-1), which reached no broker, no live ChatGPT route, plan eligibility or cost is assumed.
 - **Personal hosted, proposed:** only the gated [phase 2 routes](#optional-phase-2-personal-hosted-connectivity); never a fallback for another route.
 - **Optional future service:** a stable public integration endpoint could simplify onboarding and enable [directory review](https://developers.openai.com/plugins/deploy/submission) across changing customer endpoints. Authenticate routes to paired brokers, isolate customers and processor registrations, minimise intermediary access and retention, disclose TLS termination and support managed egress. Requires separate design and review; no SaaS build or dependency now.
 
@@ -163,7 +182,7 @@ round trip unchanged and stays untouched.
 | | Sites egress | Direct plugin MCP |
 |---|---|---|
 | Path | A separate thin Sites adapter sends one narrowly authorised HTTPS request to an isolated, fixture-only broker at a customer-managed data endpoint, never the offline fixture profile or control listener | ChatGPT connects as client to an official remote plugin MCP server on an independently hosted, isolated, fixture-only broker |
-| Authentication | A Sites HTTPS request would show only that transport is available; it carries no broker-verifiable identity, OAuth token, DPoP key, client-certificate custody or user identity | The [plugin authentication guide](https://developers.openai.com/plugins/build/auth) describes OpenAI-managed mTLS for ChatGPT as client, and separate OAuth 2.1 user authentication and authorisation for user-specific data |
+| Authentication | A Sites HTTPS request shows only that transport is available; Sites itself supplies no broker-verifiable identity, OAuth token, DPoP key, client certificate or user identity. Acting as an OAuth client, the adapter would hold its own client credential, sender-constraint key and user tokens in the Sites runtime; whether the broker can verify that custody and identity is unknown | The [plugin authentication guide](https://developers.openai.com/plugins/build/auth) describes OpenAI-managed mTLS for ChatGPT as client, and separate OAuth 2.1 user authentication and authorisation for user-specific data. ChatGPT holds those client keys and tokens; the broker would verify, not hold, them |
 | Network | Supported handler egress and endpoint reachability unverified | Stable public HTTPS endpoint. [OpenAI egress addresses](https://developers.openai.com/plugins/build/ip-addresses.md) identify OpenAI's network, not a user or workspace, and are not authentication |
 | Eligibility | Personal publication observed for a static handler only | Plugin packaging and [submission review](https://developers.openai.com/plugins/deploy/submission); personal Plus creation, installation and access unverified |
 | Retention | Unknown for the Sites runtime, adapter and logs | Unknown for the plugin route |
@@ -171,15 +190,18 @@ round trip unchanged and stays untouched.
 Either route succeeds only if, for that route:
 
 1. The path is documented and supported, with no workaround, private API or relay.
-2. The broker authenticates a registered client with keys or certificates in sound custody, never a secret embedded in a shared hosted runtime, and the user with short-lived, audience-bound, sender-constrained OAuth access. Sender constraint such as DPoP binds a token to a key; it neither signs the whole request nor, alone, authenticates a user or provider.
+2. The broker verifies both the client and the user. The client presents its own credential or key, such as OpenAI-managed mTLS or an OAuth client key, whose identity and custody the broker can verify as defined under [credential custody](#credential-custody). The user authenticates with short-lived, audience-bound, sender-constrained OAuth access. Sender constraint such as DPoP binds a token to a key; it neither signs the whole request nor, alone, authenticates a user or provider. No broker credential or key is placed in the adapter or host.
 3. Distinct processor and transfer grants enforce replay, expiry and revocation, and a separate one-shot consent covers the single request.
 4. The [response boundary](#response-boundary) covers the whole response, including errors.
 5. A fresh, independent broker-generated challenge or nonce, bound to the run and request, returns through an actual authenticated round trip, and a verifiable receipt matches both the host tool result and trusted broker evidence.
 
-Without sound identity and custody a route fails; on current evidence Sites
-egress cannot meet item 2. A static response generated within the Sites
-runtime is not broker connectivity. Personal visibility, a client label,
-egress addresses or unsigned headers never verify a principal or workspace;
-unknown stays unknown. Compare documented authentication, network and
+A route fails if the broker cannot verify the user, the client or the client's
+custody of its own credential. An adapter holding its own client credential in
+the Sites runtime is not excluded by that alone; on current evidence its
+custody and identity are unverifiable, so Sites egress does not yet meet
+item 2. A static response generated within the Sites runtime is not broker
+connectivity. Personal visibility, a client label, egress addresses or
+unsigned headers never verify a principal or workspace; unknown stays
+unknown. Compare documented authentication, network and
 retention terms per route before any transfer, and apply the
 [capability gate](../THREAT-MODEL.md#capability-gates).
