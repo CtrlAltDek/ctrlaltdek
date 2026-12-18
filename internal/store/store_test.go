@@ -40,6 +40,11 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if s != nil {
+			s.Close()
+		}
+	})
 	if err := s.AppendViewRevision(rev(1, "View "+sentinel)); err != nil {
 		t.Fatal(err)
 	}
@@ -53,12 +58,28 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 		t.Fatal(err)
 	}
 	scan := func(stage string) {
-		entries, _ := os.ReadDir(dir)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(entries) == 0 {
 			t.Fatal("no files written")
 		}
 		for _, e := range entries {
-			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			path := filepath.Join(dir, e.Name())
+			if e.Name() == "broker.lock" {
+				// Windows enforces the byte-range lock even for reads. Prove
+				// the lock file contains no data without reading a locked byte.
+				info, err := e.Info()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Size() != 0 {
+					t.Fatalf("%s: non-empty broker.lock", stage)
+				}
+				continue
+			}
+			b, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,23 +87,19 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 				t.Fatalf("%s: plaintext sentinel found in %s", stage, e.Name())
 			}
 			if strings.HasSuffix(e.Name(), ".db") {
-				info, _ := os.Stat(filepath.Join(dir, e.Name()))
-				if info.Mode().Perm() != 0o600 {
-					t.Errorf("%s mode %v", e.Name(), info.Mode().Perm())
-				}
+				checkPrivate(t, path, 0o600)
 			}
 		}
 	}
 	scan("open (WAL)")
-	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o700 {
-		t.Errorf("dir mode %v", info.Mode().Perm())
-	}
+	checkPrivate(t, dir, 0o700)
 	if _, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v}); err == nil {
 		t.Fatal("second broker opened a locked runtime directory")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	s = nil
 	scan("closed")
 	for _, db := range []string{"runtime.db", "policy.db"} {
 		if info, err := os.Stat(filepath.Join(dir, db+"-wal")); err == nil && info.Size() > 0 {
