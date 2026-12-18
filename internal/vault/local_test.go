@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/privfs"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 )
 
@@ -79,6 +80,7 @@ func TestLocalInitializeUnlockAndRestartPersistence(t *testing.T) {
 	if err := reopened.Unlock(ctx, []byte(localPassphrase)); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = reopened.Lock() })
 	got, err = reopened.GetScoped(ctx, ref)
 	if err != nil || string(got) != localSecretCanary {
 		t.Fatalf("restart read: %q, %v", got, err)
@@ -101,6 +103,7 @@ func TestLocalFileIsPrivateAndContainsNoSecretMaterial(t *testing.T) {
 	if err := l.Unlock(ctx, []byte(localPassphrase)); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = l.Lock() })
 	ref := Ref{Purpose: PurposeConnector, Identity: "synthetic-provider/account-2", ID: "token"}
 	if err := l.SetScoped(ctx, ref, []byte(localSecretCanary)); err != nil {
 		t.Fatal(err)
@@ -110,8 +113,11 @@ func TestLocalFileIsPrivateAndContainsNoSecretMaterial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("vault mode %o", info.Mode().Perm())
+	}
+	if err := privfs.EnsurePrivateFile(file); err != nil {
+		t.Fatalf("vault ACL/permissions: %v", err)
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {

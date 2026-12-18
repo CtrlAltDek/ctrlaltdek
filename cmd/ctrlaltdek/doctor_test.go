@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
@@ -18,6 +19,13 @@ func TestDoctorReportsLockedLocalVaultAndMissingProfileWithoutCreatingState(t *t
 	var out bytes.Buffer
 	if err := doctor([]string{"--vault", "local", "--mode", "live", "--runtime-dir", base, "--json"}, &out); err != nil {
 		t.Fatal(err)
+	}
+	var human bytes.Buffer
+	if err := doctor([]string{"--vault", "local", "--mode", "live", "--runtime-dir", base}, &human); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(human.String(), "OS credential store : ") {
+		t.Fatal("doctor omitted the OS credential-store status")
 	}
 	var missing struct {
 		Selected string       `json:"selectedCredentialBackend"`

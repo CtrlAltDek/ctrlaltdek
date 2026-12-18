@@ -557,6 +557,7 @@ func doctor(args []string, w io.Writer) error {
 	}
 	v := version.Get()
 	fmt.Fprintf(w, "CtrlAltDek %s · %s · %s\n\n", v.Version, v.Platform, v.GoVersion)
+	fmt.Fprintf(w, "OS credential store : %s — %s %s\n", osVault.Backend, osVault.State, osVault.Detail)
 	fmt.Fprintf(w, "Selected vault       : %s — %s %s\n", selected.Backend, selected.State, selected.Detail)
 	fmt.Fprintf(w, "Persistent storage   : %s\n", statusIf(selected.State == vault.StateAvailable, "ready", "not ready"))
 	fmt.Fprintf(w, "Restart unlock       : %s\n", statusIf(selected.UnlockRequired, "operator required", "not required"))
