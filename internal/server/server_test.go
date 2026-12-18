@@ -1,0 +1,257 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
+)
+
+type harness struct {
+	t      *testing.T
+	srv    *Server
+	ts     *httptest.Server
+	app    *app.App
+	client *http.Client
+	csrf   string
+	origin string
+}
+
+var testStatic = fstest.MapFS{
+	"index.html":    {Data: []byte("<!doctype html><script type=module src=/assets/app.js></script>")},
+	"assets/app.js": {Data: []byte("export {}")},
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	a, err := app.New(context.Background(), app.Config{Fixture: true, Store: store.Memory, Seed: 3, Speed: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	s := New(a, testStatic, Options{AllowedHosts: []string{host}})
+	ts.Config.Handler = s
+	ts.Start()
+	t.Cleanup(ts.Close)
+	jar, _ := cookiejar.New(nil)
+	return &harness{t: t, srv: s, ts: ts, app: a, client: &http.Client{Jar: jar}, origin: "http://" + host}
+}
+
+func (h *harness) do(method, path string, body any, mod func(*http.Request)) *http.Response {
+	h.t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, h.ts.URL+path, rd)
+	if method != "GET" {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", h.origin)
+		req.Header.Set("X-CAD-CSRF", h.csrf)
+	}
+	if mod != nil {
+		mod(req)
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return resp
+}
+
+func (h *harness) pair() {
+	h.t.Helper()
+	tok := h.srv.IssuePairingToken()
+	resp := h.do("POST", "/v1/session/pair", map[string]string{"token": tok}, nil)
+	if resp.StatusCode != 200 {
+		h.t.Fatalf("pair status %d", resp.StatusCode)
+	}
+	var out map[string]string
+	json.NewDecoder(resp.Body).Decode(&out)
+	h.csrf = out["csrf"]
+	c := resp.Cookies()[0]
+	if !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Name != sessionCookie {
+		h.t.Fatalf("cookie attributes %+v", c)
+	}
+	if resp := h.do("POST", "/v1/session/pair", map[string]string{"token": tok}, nil); resp.StatusCode != 401 {
+		h.t.Fatalf("pairing token reused: %d", resp.StatusCode)
+	}
+}
+
+func decodeBody(t *testing.T, resp *http.Response, v any) {
+	t.Helper()
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTransportProtections(t *testing.T) {
+	h := newHarness(t)
+	if r := h.do("GET", "/healthz", nil, func(r *http.Request) { r.Host = "evil.example:80" }); r.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("rebinding host accepted: %d", r.StatusCode)
+	}
+	r := h.do("GET", "/", nil, nil)
+	if r.StatusCode != 200 || r.Header.Get("Content-Security-Policy") != CSP || r.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("index headers %d %v", r.StatusCode, r.Header)
+	}
+	if r := h.do("GET", "/v1/read/snapshot", nil, nil); r.StatusCode != 401 {
+		t.Fatalf("unauthenticated snapshot: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/session/pair", map[string]string{"token": "guess"}, nil); r.StatusCode != 401 {
+		t.Fatalf("bad token: %d", r.StatusCode)
+	}
+	h.pair()
+	if r := h.do("GET", "/v1/read/snapshot", nil, nil); r.StatusCode != 200 || r.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("snapshot %d", r.StatusCode)
+	}
+	if r := h.do("GET", "/v1/read/snapshot", nil, func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }); r.StatusCode != 403 {
+		t.Fatalf("cross-site fetch: %d", r.StatusCode)
+	}
+	title := "x"
+	patch := map[string]any{"workspaceId": "personal", "viewId": "release-watch", "baseRevision": 1, "ops": []any{map[string]any{"op": "setTitle", "title": title}}}
+	cases := map[string]func(*http.Request){
+		"no origin":   func(r *http.Request) { r.Header.Del("Origin") },
+		"evil origin": func(r *http.Request) { r.Header.Set("Origin", "http://evil.example") },
+		"no csrf":     func(r *http.Request) { r.Header.Del("X-CAD-CSRF") },
+		"wrong csrf":  func(r *http.Request) { r.Header.Set("X-CAD-CSRF", strings.Repeat("0", 64)) },
+		"form post":   func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+		"null origin": func(r *http.Request) { r.Header.Set("Origin", "null") },
+	}
+	for name, mod := range cases {
+		if r := h.do("POST", "/v1/view/patch", patch, mod); r.StatusCode < 400 {
+			t.Errorf("%s accepted: %d", name, r.StatusCode)
+		}
+	}
+	v, _ := h.app.Views.Get("personal", "release-watch")
+	if v.Revision != 1 {
+		t.Fatal("rejected request changed state")
+	}
+	if r := h.do("POST", "/v1/view/patch", patch, nil); r.StatusCode != 200 {
+		t.Fatalf("valid patch: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/view/patch", patch, nil); r.StatusCode != 409 {
+		t.Fatalf("stale patch: %d", r.StatusCode)
+	}
+	bad := map[string]any{"workspaceId": "personal", "viewId": "release-watch", "baseRevision": 2, "ops": []any{map[string]any{"op": "setTitle", "title": "x", "onclick": "alert(1)"}}}
+	if r := h.do("POST", "/v1/view/patch", bad, nil); r.StatusCode != 422 {
+		t.Fatalf("unknown field: %d", r.StatusCode)
+	}
+	for _, p := range []string{"/assets/../go.mod", "/assets/%2e%2e/go.mod", "/assets/app.exe"} {
+		if r := h.do("GET", p, nil, nil); r.StatusCode == 200 {
+			t.Errorf("served %s", p)
+		}
+	}
+}
+
+func TestConsentOverHTTP(t *testing.T) {
+	h := newHarness(t)
+	h.pair()
+	var act map[string]any
+	r := h.do("POST", "/v1/publish/discord/message", map[string]any{"connectionId": "discord-fixture", "channelId": "fx-releases", "text": "Release 1.0 (fixture)"}, nil)
+	if r.StatusCode != 202 {
+		t.Fatalf("propose %d", r.StatusCode)
+	}
+	decodeBody(t, r, &act)
+	if act["state"] != "pending" {
+		t.Fatalf("state %v", act["state"])
+	}
+	id := act["id"].(string)
+	digest := act["effective"].(map[string]any)["digest"].(string)
+	if r := h.do("POST", "/v1/admin/actions/"+id+"/decide", map[string]any{"choice": "once", "effectiveDigest": "nope"}, nil); r.StatusCode != 409 {
+		t.Fatalf("wrong digest: %d", r.StatusCode)
+	}
+	r = h.do("POST", "/v1/admin/actions/"+id+"/decide", map[string]any{"choice": "once", "effectiveDigest": digest}, nil)
+	decodeBody(t, r, &act)
+	if act["state"] != "succeeded" || act["outcome"].(map[string]any)["simulated"] != true {
+		t.Fatalf("decision result %v", act)
+	}
+	if r := h.do("POST", "/v1/admin/actions/"+id+"/decide", map[string]any{"choice": "once", "effectiveDigest": digest}, nil); r.StatusCode != 409 {
+		t.Fatalf("replay: %d", r.StatusCode)
+	}
+}
+
+func TestSSEStreamAndResume(t *testing.T) {
+	h := newHarness(t)
+	h.pair()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", h.ts.URL+"/v1/read/events", nil)
+	resp, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("content type %s", resp.Header.Get("Content-Type"))
+	}
+	title := "Live title"
+	go h.do("POST", "/v1/view/patch", map[string]any{"workspaceId": "personal", "viewId": "release-watch", "baseRevision": 1, "ops": []any{map[string]any{"op": "setTitle", "title": title}}}, nil)
+	sc := bufio.NewScanner(resp.Body)
+	var gotID string
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "id: ") {
+			gotID = strings.TrimPrefix(line, "id: ")
+		}
+		if strings.HasPrefix(line, "event: view") {
+			break
+		}
+	}
+	if gotID == "" {
+		t.Fatal("no view event")
+	}
+	// Resume from an evicted cursor demands resync.
+	req2, _ := http.NewRequestWithContext(ctx, "GET", h.ts.URL+"/v1/read/events", nil)
+	req2.Header.Set("Last-Event-ID", "999999")
+	resp2, err := h.client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	sc2 := bufio.NewScanner(resp2.Body)
+	found := false
+	for i := 0; i < 5 && sc2.Scan(); i++ {
+		if sc2.Text() == "event: resync" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no resync for unknown cursor")
+	}
+}
+
+func TestManifestMatchesRegisteredRoutes(t *testing.T) {
+	h := newHarness(t)
+	routes := h.srv.Routes()
+	families := map[string]bool{}
+	for _, r := range routes {
+		families[r.Family] = true
+		if strings.Contains(r.Path, "proxy") || strings.Contains(r.Path, "relay") || strings.Contains(r.Path, "rpc") || strings.Contains(r.Path, "exec") {
+			t.Errorf("generic route %s", r.Path)
+		}
+		if r.Mutating && r.Auth != "session+csrf+origin" && r.Path != "/v1/session/pair" {
+			t.Errorf("mutating route %s auth %s", r.Path, r.Auth)
+		}
+	}
+	for _, f := range []string{"read", "view", "inference", "review", "publish", "admin", "fixture"} {
+		if !families[f] {
+			t.Errorf("missing family %s", f)
+		}
+	}
+}

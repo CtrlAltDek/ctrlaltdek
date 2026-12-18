@@ -27,15 +27,15 @@ func TestUnmarshalStrictAccepts(t *testing.T) {
 
 func TestUnmarshalStrictRejects(t *testing.T) {
 	cases := map[string]string{
-		"unknown field":       `{"title":"x","script":"alert(1)"}`,
-		"case variant":        `{"Title":"x"}`,
-		"mixed case variant":  `{"tItle":"x"}`,
-		"duplicate key":       `{"title":"x","title":"y"}`,
-		"duplicate fold key":  `{"title":"x","TITLE":"y"}`,
-		"nested unknown":      `{"items":[{"name":"a","onclick":"x"}]}`,
-		"trailing data":       `{"title":"x"} {"title":"y"}`,
-		"wrong type":          `{"title":5}`,
-		"malformed":           `{"title":`,
+		"unknown field":        `{"title":"x","script":"alert(1)"}`,
+		"case variant":         `{"Title":"x"}`,
+		"mixed case variant":   `{"tItle":"x"}`,
+		"duplicate key":        `{"title":"x","title":"y"}`,
+		"duplicate fold key":   `{"title":"x","TITLE":"y"}`,
+		"nested unknown":       `{"items":[{"name":"a","onclick":"x"}]}`,
+		"trailing data":        `{"title":"x"} {"title":"y"}`,
+		"wrong type":           `{"title":5}`,
+		"malformed":            `{"title":`,
 		"untyped where struct": `{"items":"abc"}`,
 	}
 	for name, in := range cases {

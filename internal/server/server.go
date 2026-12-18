@@ -1,0 +1,705 @@
+// Package server exposes the trusted control API and the statically embedded browser client.
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/version"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
+)
+
+// CSP for every response. No inline script or style, no third-party origins.
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+// Options configure the server.
+type Options struct {
+	// AllowedHosts lists exact Host header values (host:port) accepted.
+	AllowedHosts []string
+	Logger       *slog.Logger
+}
+
+// Route describes one registered endpoint for the activity/egress manifest.
+type Route struct {
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	Family      string `json:"family"`
+	Auth        string `json:"auth"`
+	Mutating    bool   `json:"mutating"`
+	Description string `json:"description"`
+	FixtureOnly bool   `json:"fixtureOnly,omitempty"`
+}
+
+// Server is the HTTP front end.
+type Server struct {
+	app     *app.App
+	auth    *auth
+	hosts   map[string]bool
+	origins map[string]bool
+	mux     *http.ServeMux
+	static  fs.FS
+	log     *slog.Logger
+	routes  []Route
+}
+
+// New builds a server.
+func New(a *app.App, static fs.FS, opts Options) *Server {
+	s := &Server{app: a, auth: newAuth(), hosts: map[string]bool{}, origins: map[string]bool{}, mux: http.NewServeMux(), static: static, log: opts.Logger}
+	if s.log == nil {
+		s.log = slog.Default()
+	}
+	for _, h := range opts.AllowedHosts {
+		h = strings.ToLower(h)
+		s.hosts[h] = true
+		s.origins["http://"+h] = true
+		s.origins["https://"+h] = true
+	}
+	s.register()
+	return s
+}
+
+// IssuePairingToken returns a new single-use pairing token.
+func (s *Server) IssuePairingToken() string { return s.auth.IssuePairingToken() }
+
+// Routes returns the manifest of registered routes.
+func (s *Server) Routes() []Route { return append([]Route(nil), s.routes...) }
+
+type handlerFunc func(w http.ResponseWriter, r *http.Request) error
+
+type routeOpt struct {
+	public  bool
+	fixture bool
+}
+
+func (s *Server) handle(method, path, family, desc string, opt routeOpt, h handlerFunc) {
+	if opt.fixture && !s.app.Cfg.Fixture {
+		return
+	}
+	auth := "session"
+	if opt.public {
+		auth = "none"
+	}
+	mutating := method != http.MethodGet
+	if mutating {
+		auth = "session+csrf+origin"
+		if opt.public {
+			auth = "origin"
+		}
+	}
+	s.routes = append(s.routes, Route{Method: method, Path: path, Family: family, Auth: auth, Mutating: mutating, Description: desc, FixtureOnly: opt.fixture})
+	s.mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) {
+		if !opt.public {
+			_, sess := s.auth.lookup(r)
+			if sess == nil {
+				writeErr(w, http.StatusUnauthorized, "pairing required")
+				return
+			}
+			if mutating {
+				if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CAD-CSRF")), []byte(sess.csrf)) != 1 {
+					writeErr(w, http.StatusForbidden, "missing or invalid CSRF token")
+					return
+				}
+			}
+		}
+		if mutating {
+			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				writeErr(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, int64(schema.DefaultLimits.MaxBytes))
+		}
+		if err := h(w, r); err != nil {
+			s.writeError(w, r, err)
+		}
+	})
+}
+
+// ServeHTTP applies transport-level protections before routing.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	h := w.Header()
+	h.Set("Content-Security-Policy", CSP)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), payment=()")
+	rec := &statusRecorder{ResponseWriter: w, status: 200}
+	defer func() {
+		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(start).Milliseconds())
+	}()
+
+	// DNS-rebinding defence: only exact configured Host values.
+	if !s.hosts[strings.ToLower(r.Host)] {
+		writeErr(rec, http.StatusMisdirectedRequest, "unrecognised host")
+		return
+	}
+	api := strings.HasPrefix(r.URL.Path, "/v1/")
+	if api {
+		h.Set("Cache-Control", "no-store")
+		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+			writeErr(rec, http.StatusForbidden, "cross-site request refused")
+			return
+		}
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		origin := r.Header.Get("Origin")
+		if origin == "" || !s.origins[strings.ToLower(origin)] {
+			writeErr(rec, http.StatusForbidden, "origin not allowed")
+			return
+		}
+	}
+	s.mux.ServeHTTP(rec, r)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// --- helpers ---------------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var se *schema.Error
+	var ce *view.ConflictError
+	switch {
+	case errors.As(err, &se):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": se.Msg, "path": se.Path})
+	case errors.As(err, &ce):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": ce.Error(), "currentRevision": ce.Current})
+	case errors.Is(err, view.ErrNotFound), errors.Is(err, broker.ErrNotFound):
+		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, view.ErrExists), errors.Is(err, view.ErrDeleted), errors.Is(err, view.ErrLimit),
+		errors.Is(err, broker.ErrNotPending), errors.Is(err, broker.ErrDigestChanged), errors.Is(err, broker.ErrChoice), errors.Is(err, broker.ErrNotRetryable):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, agent.ErrDisabled):
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		s.log.Error("request failed", "path", r.URL.Path, "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+	}
+}
+
+func decode(r *http.Request, v any) error {
+	return schema.DecodeStrict(r.Body, schema.DefaultLimits, v)
+}
+
+// --- routes ------------------------------------------------------------------------
+
+func (s *Server) register() {
+	pub := routeOpt{public: true}
+	sess := routeOpt{}
+	fx := routeOpt{fixture: true}
+
+	s.handle("GET", "/healthz", "health", "Liveness probe", pub, func(w http.ResponseWriter, r *http.Request) error {
+		writeJSON(w, 200, map[string]any{"ok": true, "version": version.Get().Version, "fixture": s.app.Cfg.Fixture})
+		return nil
+	})
+	s.handle("GET", "/{$}", "ui", "Browser client", pub, s.serveIndex)
+	s.handle("GET", "/assets/", "ui", "Static client assets", pub, s.serveAsset)
+
+	s.handle("POST", "/v1/session/pair", "session", "Exchange a single-use pairing token for a session", pub, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		id, csrf, ok := s.auth.Pair(body.Token)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "invalid or expired pairing token")
+			return nil
+		}
+		setSessionCookie(w, r, id, int(sessionIdle/time.Second))
+		writeJSON(w, 200, map[string]string{"csrf": csrf})
+		return nil
+	})
+	s.handle("GET", "/v1/session", "session", "Current session and CSRF token", sess, func(w http.ResponseWriter, r *http.Request) error {
+		_, ss := s.auth.lookup(r)
+		writeJSON(w, 200, map[string]any{"paired": true, "csrf": ss.csrf, "created": ss.created})
+		return nil
+	})
+	s.handle("POST", "/v1/session/logout", "session", "End the session", sess, func(w http.ResponseWriter, r *http.Request) error {
+		id, _ := s.auth.lookup(r)
+		s.auth.logout(id)
+		setSessionCookie(w, r, "", -1)
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return nil
+	})
+	s.handle("GET", "/v1/manifest", "read", "Activity route and egress manifest", sess, func(w http.ResponseWriter, r *http.Request) error {
+		writeJSON(w, 200, s.Manifest())
+		return nil
+	})
+
+	// Read family.
+	s.handle("GET", "/v1/read/snapshot", "read", "Workspace snapshot (views, sources, items, actions, grants)", sess, s.snapshot)
+	s.handle("GET", "/v1/read/events", "read", "Server-sent incremental events with resume", sess, s.events)
+	s.handle("GET", "/v1/read/views/{ws}/{id}/history", "read", "View revision history", sess, func(w http.ResponseWriter, r *http.Request) error {
+		h, err := s.app.Views.History(r.PathValue("ws"), r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, h)
+		return nil
+	})
+	s.handle("GET", "/v1/read/audit", "read", "Redacted action history", sess, func(w http.ResponseWriter, r *http.Request) error {
+		n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if n <= 0 || n > 500 {
+			n = 100
+		}
+		writeJSON(w, 200, map[string]any{"records": s.app.Audit.List(n), "chainVerified": s.app.Audit.Verify() == nil})
+		return nil
+	})
+
+	// View family (agent-editable declarative documents only).
+	s.handle("POST", "/v1/view/create", "view", "Create a view from a declarative document", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			WorkspaceID string     `json:"workspaceId"`
+			View        view.Input `json:"view"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		v, err := s.app.Views.Create(body.WorkspaceID, "operator", &body.View)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 201, v)
+		return nil
+	})
+	s.handle("POST", "/v1/view/patch", "view", "Apply a typed patch at an expected base revision", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var req view.PatchRequest
+		if err := decode(r, &req); err != nil {
+			return err
+		}
+		v, err := s.app.Views.Patch("operator", &req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, v)
+		return nil
+	})
+	s.handle("POST", "/v1/view/restore", "view", "Restore an earlier revision as a new revision", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			WorkspaceID  string `json:"workspaceId"`
+			ViewID       string `json:"viewId"`
+			Revision     int64  `json:"revision"`
+			BaseRevision int64  `json:"baseRevision"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		v, err := s.app.Views.Restore(body.WorkspaceID, "operator", body.ViewID, body.Revision, body.BaseRevision)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, v)
+		return nil
+	})
+	s.handle("POST", "/v1/view/delete", "view", "Delete (tombstone) a view", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			WorkspaceID  string `json:"workspaceId"`
+			ViewID       string `json:"viewId"`
+			BaseRevision int64  `json:"baseRevision"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		if err := s.app.Views.Delete(body.WorkspaceID, "operator", body.ViewID, body.BaseRevision); err != nil {
+			return err
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return nil
+	})
+	s.handle("POST", "/v1/view/duplicate", "view", "Duplicate a view", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			WorkspaceID string `json:"workspaceId"`
+			ViewID      string `json:"viewId"`
+			NewID       string `json:"newId"`
+			Title       string `json:"title"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		v, err := s.app.Views.Duplicate(body.WorkspaceID, "operator", body.ViewID, body.NewID, body.Title)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 201, v)
+		return nil
+	})
+
+	// Inference family (model transfer).
+	s.handle("POST", "/v1/inference/agent", "inference", "Submit an operator prompt to the configured agent", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			WorkspaceID string `json:"workspaceId"`
+			ViewID      string `json:"viewId"`
+			Prompt      string `json:"prompt"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		res, err := s.app.Agent.Run(r.Context(), body.WorkspaceID, body.ViewID, body.Prompt)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, res)
+		return nil
+	})
+
+	// Review and publish families: proposals only; never execution.
+	s.handle("POST", "/v1/review/github/approve", "review", "Propose a PR approval bound to a reviewed head (requires consent)", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var in broker.ApproveIntent
+		if err := decode(r, &in); err != nil {
+			return err
+		}
+		a, err := s.app.Broker.ProposeApprove(r.Context(), "operator", &in)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 202, a)
+		return nil
+	})
+	s.handle("POST", "/v1/publish/discord/message", "publish", "Propose a channel post with exact text (requires consent)", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var in broker.PublishIntent
+		if err := decode(r, &in); err != nil {
+			return err
+		}
+		a, err := s.app.Broker.ProposePublish(r.Context(), "operator", &in)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 202, a)
+		return nil
+	})
+
+	// Admin family: trusted consent and policy decisions.
+	s.handle("POST", "/v1/admin/actions/{id}/decide", "admin", "Operator consent decision for a pending action", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var req broker.DecideRequest
+		if err := decode(r, &req); err != nil {
+			return err
+		}
+		a, err := s.app.Broker.Decide(r.Context(), r.PathValue("id"), "operator", req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, a)
+		return nil
+	})
+	s.handle("POST", "/v1/admin/actions/{id}/recheck", "admin", "Recheck and execute a blocked action under its existing grant", sess, func(w http.ResponseWriter, r *http.Request) error {
+		if err := decode(r, &struct{}{}); err != nil {
+			return err
+		}
+		a, err := s.app.Broker.Retry(r.Context(), r.PathValue("id"), "operator")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, a)
+		return nil
+	})
+	s.handle("POST", "/v1/admin/actions/{id}/cancel", "admin", "Cancel a pending or blocked action", sess, func(w http.ResponseWriter, r *http.Request) error {
+		if err := decode(r, &struct{}{}); err != nil {
+			return err
+		}
+		a, err := s.app.Broker.Cancel(r.PathValue("id"), "operator")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, a)
+		return nil
+	})
+	s.handle("POST", "/v1/admin/grants/{id}/revoke", "admin", "Revoke a consent grant", sess, func(w http.ResponseWriter, r *http.Request) error {
+		if err := decode(r, &struct{}{}); err != nil {
+			return err
+		}
+		g, err := s.app.Broker.Revoke(r.PathValue("id"), "operator")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, g)
+		return nil
+	})
+	s.handle("POST", "/v1/admin/connections/{id}/mode", "admin", "Change a connection's read/write capability", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		c, err := s.app.Broker.SetConnectionMode(r.PathValue("id"), body.Mode, "operator")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, c)
+		return nil
+	})
+	s.handle("POST", "/v1/admin/pairing", "admin", "Issue a single-use pairing token for another browser", sess, func(w http.ResponseWriter, r *http.Request) error {
+		if err := decode(r, &struct{}{}); err != nil {
+			return err
+		}
+		writeJSON(w, 200, map[string]any{"token": s.auth.IssuePairingToken(), "expiresInSeconds": int(pairingTTL / time.Second)})
+		return nil
+	})
+
+	// Fixture controls (registered only in fixture mode).
+	s.handle("POST", "/v1/fixture/control", "fixture", "Change the simulated world (fixture mode only)", fx, s.fixtureControl)
+}
+
+func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) error {
+	b, err := fs.ReadFile(s.static, "index.html")
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, err = w.Write(b)
+	return err
+}
+
+var contentTypes = map[string]string{".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".webmanifest": "application/manifest+json"}
+
+func (s *Server) serveAsset(w http.ResponseWriter, r *http.Request) error {
+	name := strings.TrimPrefix(r.URL.Path, "/")
+	if strings.Contains(name, "..") || !fs.ValidPath(name) {
+		writeErr(w, 404, "not found")
+		return nil
+	}
+	ext := name[strings.LastIndex(name, "."):]
+	ct, ok := contentTypes[ext]
+	if !ok {
+		writeErr(w, 404, "not found")
+		return nil
+	}
+	b, err := fs.ReadFile(s.static, name)
+	if err != nil {
+		writeErr(w, 404, "not found")
+		return nil
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-cache")
+	_, err = w.Write(b)
+	return err
+}
+
+// Manifest describes the routes and egress for enterprise network policy.
+func (s *Server) Manifest() map[string]any {
+	routes := s.Routes()
+	sort.SliceStable(routes, func(i, j int) bool { return routes[i].Family < routes[j].Family })
+	conns := s.app.Broker.Connections()
+	egress := []map[string]any{}
+	for _, c := range conns {
+		egress = append(egress, map[string]any{"connectionId": c.ID, "provider": c.Provider, "mode": c.Mode, "hosts": c.Egress, "simulated": c.Simulated})
+	}
+	ops := []broker.OpSpec{}
+	for _, o := range broker.Catalog {
+		ops = append(ops, o)
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].ID < ops[j].ID })
+	return map[string]any{
+		"manifestVersion": 1, "product": "CtrlAltDek", "version": version.Get(),
+		"routes": routes, "operations": ops, "egress": egress,
+		"notes": []string{
+			"No generic RPC, tunnel or URL relay route exists.",
+			"Fixture mode performs no outbound network requests.",
+			"Outbound provider calls are made only by the broker after consent and recheck; browsers never receive connector or model credentials.",
+		},
+	}
+}
+
+func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) error {
+	ws := r.URL.Query().Get("workspace")
+	if ws == "" {
+		ws = "personal"
+	}
+	ctx := r.Context()
+	cursor := s.app.Hub.Cursor()
+	views, summaries, err := s.app.Views.List(ws)
+	if err != nil {
+		return err
+	}
+	descs, states, items := s.app.Sched.Snapshot()
+	writeJSON(w, 200, map[string]any{
+		"cursor": cursor, "mode": s.app.ModeInfo(ctx), "workspaces": s.app.Views.Workspaces(), "workspaceId": ws,
+		"views": views, "viewSummaries": summaries, "sources": descs, "states": states, "items": items,
+		"actions": s.app.Broker.Actions(), "grants": s.app.Broker.Grants(), "connections": s.app.Broker.Connections(),
+		"hooks": s.app.Hooks.List(), "org": s.app.Broker.Org(), "agent": s.app.Agent.Info(ctx), "agentExamples": agent.Examples,
+		"harnesses": agent.DetectHarnesses(), "counters": map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()},
+		"audit": s.app.Audit.List(50), "fixture": s.fixtureState(),
+	})
+	return nil
+}
+
+func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		return errors.New("streaming unsupported")
+	}
+	var last int64
+	if v := r.Header.Get("Last-Event-ID"); v != "" {
+		last, _ = strconv.ParseInt(v, 10, 64)
+	} else if v := r.URL.Query().Get("cursor"); v != "" {
+		last, _ = strconv.ParseInt(v, 10, 64)
+	}
+	sub, backlog, resync := s.app.Hub.Subscribe(last)
+	defer s.app.Hub.Unsubscribe(sub)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+	fmt.Fprint(w, "retry: 3000\n\n")
+	if resync {
+		fmt.Fprintf(w, "event: resync\ndata: {}\n\n")
+	}
+	for _, ev := range backlog {
+		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+	}
+	fl.Flush()
+	keep := time.NewTicker(15 * time.Second)
+	defer keep.Stop()
+	counters := time.NewTicker(5 * time.Second)
+	defer counters.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return nil
+		case ev, ok := <-sub.C:
+			if !ok {
+				if sub.Overflowed {
+					fmt.Fprintf(w, "event: resync\ndata: {}\n\n")
+					fl.Flush()
+				}
+				return nil
+			}
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+			fl.Flush()
+		case <-counters.C:
+			b, _ := json.Marshal(map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()})
+			fmt.Fprintf(w, "event: counters\ndata: %s\n\n", b)
+			fl.Flush()
+		case <-keep.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			fl.Flush()
+		}
+	}
+}
+
+func (s *Server) fixtureState() map[string]any {
+	st := map[string]any{"vault": s.app.FixtureVault.Status(context.Background()).State, "effects": s.app.World.Effects()}
+	hm := map[string]string{}
+	for _, h := range s.app.Hooks.List() {
+		if h.Simulated && h.Mode != "" {
+			hm[h.ID] = h.Mode
+		}
+	}
+	st["hookModes"] = hm
+	return st
+}
+
+// FixtureControl is the closed set of fixture-mode world changes.
+type FixtureControl struct {
+	Control  string `json:"control"`
+	Repo     string `json:"repo,omitempty"`
+	Number   int    `json:"number,omitempty"`
+	Channel  string `json:"channelId,omitempty"`
+	Audience int    `json:"audience,omitempty"`
+	SourceID string `json:"sourceId,omitempty"`
+	Stalled  bool   `json:"stalled,omitempty"`
+	Outcome  string `json:"outcome,omitempty"`
+	HookID   string `json:"hookId,omitempty"`
+	Mode     string `json:"mode,omitempty"`
+	State    string `json:"state,omitempty"`
+}
+
+func (s *Server) fixtureControl(w http.ResponseWriter, r *http.Request) error {
+	var c FixtureControl
+	if err := decode(r, &c); err != nil {
+		return err
+	}
+	ctx := r.Context()
+	var detail string
+	switch c.Control {
+	case "push-pr":
+		head, err := s.app.World.PushToPR(c.Repo, c.Number)
+		if err != nil {
+			return schema.Errf("number", "%s", err.Error())
+		}
+		detail = "Simulated push: new head " + head[:7]
+		s.app.Sched.RefreshNow(ctx, "forge-prs")
+		s.app.Sched.RefreshNow(ctx, "forge-checks")
+	case "audience":
+		if c.Audience < 1 || c.Audience > 10_000_000 {
+			return schema.Errf("audience", "out of range")
+		}
+		if err := s.app.World.SetAudience(c.Channel, c.Audience, "guild members"); err != nil {
+			return schema.Errf("channelId", "%s", err.Error())
+		}
+		detail = fmt.Sprintf("Simulated audience change: %s now %d members", c.Channel, c.Audience)
+	case "inject-post":
+		p := s.app.World.InjectMaliciousPost()
+		s.app.Sched.RefreshNow(ctx, "social-mastodon")
+		detail = "Injected adversarial post " + p.ID
+	case "stall":
+		if _, ok := s.app.Sched.Descriptor(c.SourceID); !ok {
+			return schema.Errf("sourceId", "unknown source")
+		}
+		s.app.World.SetStalled(c.SourceID, c.Stalled)
+		s.app.Sched.RefreshNow(ctx, c.SourceID)
+		detail = fmt.Sprintf("Source %s stalled=%v", c.SourceID, c.Stalled)
+	case "outcome":
+		if err := s.app.World.SetNextOutcome(c.Outcome); err != nil {
+			return schema.Errf("outcome", "%s", err.Error())
+		}
+		detail = "Next simulated provider outcome: " + c.Outcome
+	case "hook-mode":
+		if err := s.app.Hooks.SetMode(c.HookID, c.Mode); err != nil {
+			return schema.Errf("hookId", "%s", err.Error())
+		}
+		s.app.Hub.Publish("hooks", s.app.Hooks.List())
+		detail = fmt.Sprintf("Hook %s mode %s", c.HookID, c.Mode)
+	case "vault":
+		if err := s.app.FixtureVault.SetState(c.State); err != nil {
+			return schema.Errf("state", "%s", err.Error())
+		}
+		detail = "Simulated credential vault " + c.State
+	default:
+		return schema.Errf("control", "unknown control")
+	}
+	s.app.Hub.Publish("fixture", s.fixtureState())
+	writeJSON(w, 200, map[string]string{"detail": detail})
+	return nil
+}

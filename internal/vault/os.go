@@ -114,7 +114,7 @@ func (o *OS) Delete(ctx context.Context, account string) error {
 }
 
 func sanitizeErr(err error) string {
-	s := err.Error()
+	s := strings.Join(strings.Fields(err.Error()), " ")
 	if len(s) > 200 {
 		s = s[:200]
 	}
