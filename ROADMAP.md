@@ -5,14 +5,15 @@ Status: in progress, December 2026. Phases describe outcomes; no launch date or 
 ## M0 — foundations
 
 - [ ] Establish the independent repository, CI, dependency management, security reporting and cross-platform build matrix.
-  *Progress:* local repository with pinned Go modules, toolchain, container images and CI actions; `.github/workflows/ci.yml` defines the Linux/macOS/Windows matrix, race, lint, vulnerability, secret, reproducibility, keyring and e2e jobs. Not yet run: no hosted remote exists, and private vulnerability reporting needs one.
+  *Progress:* [Hosted fixture CI](https://github.com/CtrlAltDek/ctrlaltdek/pull/1/checks) runs on pull requests and pushes to `main`. See [SECURITY.md](SECURITY.md) for confidential reporting; do not assume private vulnerability reporting is enabled.
 - [ ] Validate the runtime choice on Windows, macOS, Ubuntu and Debian; record architecture decisions and adapter capability tests.
-  *Progress:* Debian 12 (host, aarch64) and the Debian/Ubuntu keyring containers are verified; Windows and macOS cross-build and vet only. ADRs [0002](docs/adr/0002-stack-validation.md)–[0005](docs/adr/0005-live-read-connectors.md) recorded.
-- [x] Implement strict view, source, event, action and policy schemas. Establish controlled storage and a deterministic fake provider.
+  *Progress:* Debian 12 (host, aarch64) and Debian/Ubuntu keyring container evidence are recorded in [ADR 0002](docs/adr/0002-stack-validation.md). Hosted Go tests are distinct from native Windows and macOS keychain checks.
+- [ ] Implement strict view, source, event, action and policy schemas. Establish controlled storage and a deterministic fake provider.
+  *Progress:* strict view and intent inputs, registered sources, encrypted records and fake provider; the event hub accepts arbitrary internal payloads and organisation policy is compiled fixture data.
 - [x] Complete a threat model and a minimal trusted control surface before allowing real secrets or writes.
 
 **Exit:** runnable test/demo shell with no external effects, reviewed boundaries and reproducible tests.
-*Status:* met locally (fixture mode, Go + web unit + browser e2e suites). Cross-platform CI evidence is pending a remote.
+*Status:* local fixture flow demonstrated (Go + web unit + browser e2e suites). Hosted checks are not an independent boundary review.
 
 ## M1 — free self-hosted MVP
 
@@ -24,7 +25,8 @@ Status: in progress, December 2026. Phases describe outcomes; no launch date or 
 - [ ] Copilot adapter using a verified documented CLI/SDK transport, real provider capability checks, local fake-agent fallback for testing and agent-independent contracts.
   *Progress:* agent-independent contract, strict output decoding, transfer policy and fake agent are done; Copilot transport and credential behaviour researched ([ADR 0003](docs/adr/0003-agent-transport.md)). The adapter stays disabled pending approval of credential custody and isolation.
 - [x] A visible action inbox with distinct source read and destination write grants. Propose a GitHub review or a message to an operator-selected Discord channel; require a reviewed and revalidated execution plan. Demonstrate read-only, write-only and disabled connectors. (Against the simulated provider.)
-- [x] Durable, bounded consents (once, exact repeat and scoped rules), revocation, rule inspection, trusted approval UI and redacted action history.
+- [ ] Durable, bounded consents (once, exact repeat and scoped rules), revocation, rule inspection, trusted approval UI and redacted action history.
+  *Progress:* fixture consent, revocation and in-process concurrency tests exist. Durable execution claims, atomic persistence and fail-closed handling of persistence errors remain outstanding.
 - [ ] Keychain-backed secret references on supported systems and encrypted sensitive persistent state; browser sessions never hold connector/model tokens.
   *Progress:* encrypted state with the root key in the OS vault is done and verified with GNOME Keyring in containers. Missing: macOS/Windows verification, and connector secret references (fixture connectors use the simulated vault).
 - [ ] Hook discovery/status and an enforceable required-check interface; show effective operation and explicit failures. A simulated hook must remain clearly labelled.

@@ -37,7 +37,7 @@ Footprint of the same build:
 
 ### Reading the results
 
-- Refreshes are incremental. A changed item produces a delta under 1 KiB; the client never refetches whole columns. Agent and model calls are never on the refresh path (`collect.TestFixtureRefreshesNeverNeedAgent`).
+- Refreshes are incremental. The measured p95 delta was under 1 KiB, not the maximum. The client reloads a snapshot on resync. Ordinary fixture refreshes do not invoke an agent (`collect.TestFixtureRefreshesNeverNeedAgent`).
 - The 13 deltas per second come from the deliberately fast fixture collectors (1 s unit, 58 sources). Real sources poll far less often (HTTP sources: at least 60 s).
 - Idle cost is dominated by those fixture collectors. In a live deployment idle CPU is expected to be lower, but that has not been measured yet.
 

@@ -4,10 +4,10 @@ Status: accepted, December 2026.
 
 ## Decision
 
-- **Layout:** two SQLite databases in a per-user application-data directory (0700; files 0600), never inside a Git worktree (checked at startup):
+- **Layout:** two SQLite databases in a per-user application-data directory (Unix 0700; files 0600; Windows inherits ACLs), outside a Git worktree (path checked at startup):
   - `runtime.db`: view revisions, observation snapshots and the audit log
   - `policy.db`: grants, actions and other trusted policy state
-- **Encryption:** every sensitive value is sealed with AES-256-GCM. The format is `0x01 | keyID(8) | nonce(12) | ciphertext+tag`. Associated data binds installation, partition, table, record identity and schema version, so records cannot be swapped, replayed into another slot or moved between workspaces without detection.
+- **Encryption:** sensitive records are sealed with AES-256-GCM. The format is `0x01 | keyID(8) | nonce(12) | ciphertext+tag`. Associated data binds installation, partition, table, record slot and schema version. This detects swaps between slots, not rollback of the same slot. Workspaces are not separate cryptographic identities.
 - **Keys:** each partition (`views`, `observations`, `audit`, `policy`) has its own random data key, wrapped by a per-installation root key. The root key lives only in the vault (`root/<installID>` under service `ctrlaltdek`). Lookup keys are HMAC "blind" indexes, so identifiers are not stored in plaintext.
 - **SQLite settings:** WAL with `secure_delete=ON`, `temp_store=MEMORY`, `synchronous=FULL`, and a checkpoint/truncate on close. A process lock (`flock`/`LockFileEx`) prevents two brokers sharing a store.
 - **Fail closed:**
@@ -31,7 +31,7 @@ SQLCipher (whole-file encryption) needs CGO and a crypto toolchain per platform,
   - confirms the sentinel is absent from every runtime file
   - confirms the view decrypts after restart
   - deletes the root key and confirms the broker refuses to start
-- macOS and Windows verification is pending CI.
+- Hosted macOS and Windows disk tests use simulated vaults. Native keychain integration still needs separate verification.
 
 ## Residual risks
 

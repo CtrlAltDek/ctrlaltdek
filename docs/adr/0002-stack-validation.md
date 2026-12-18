@@ -14,7 +14,7 @@ Keep ADR 0001's direction:
 |---|---|---|
 | Broker | Go 1.27.5 single static binary (`CGO_ENABLED=0`, 12.7 MB) | Cross-builds for linux, darwin and windows on amd64 and arm64 (12.3–13.5 MB); tests pass on Debian 12 aarch64 (Raspberry Pi 4); starts in 60 ms with ~19 MiB RSS |
 | Storage | `modernc.org/sqlite` (pure Go, no CGO) with application-level AES-256-GCM record encryption (ADR 0004) | No SQLCipher/CGO toolchain needed; WAL and journal contents verified free of plaintext sentinels |
-| Key custody | OS credential store via `github.com/zalando/go-keyring` (macOS Keychain via `/usr/bin/security`, Windows Credential Manager, Linux Secret Service over D-Bus) | Verified on aarch64 against a real GNOME Keyring Secret Service in Debian 12 and Ubuntu 24.04 containers (`scripts/container.sh keyring`): OS-vault tests, encrypted disk round trip, no plaintext or leftover WAL on disk, fail-closed without the root key. macOS/Windows pending CI. |
+| Key custody | OS credential store via `github.com/zalando/go-keyring` (macOS Keychain via `/usr/bin/security`, Windows Credential Manager, Linux Secret Service over D-Bus) | Verified on aarch64 against a real GNOME Keyring Secret Service in Debian 12 and Ubuntu 24.04 containers (`scripts/container.sh keyring`): OS-vault tests, encrypted disk round trip, no plaintext sentinel or non-empty WAL after shutdown, fail-closed without the root key. Native macOS/Windows vault checks remain outstanding. |
 | Client | Static HTML/CSS/ES modules embedded with `go:embed`; no framework, no build step, no third-party runtime requests | Strict CSP (`script-src 'self'`, no inline script/style) enforced by tests and by Playwright CSP-violation checks |
 | Live updates | Server-sent events with monotonic IDs, resume (`Last-Event-ID`/`?cursor=`) and explicit `resync` on overflow | Go tests and Playwright SSE tests |
 | Fonts | Official OFL builds of Space Grotesk 2.0.0 (variable) and IBM Plex Mono 2.5.0 (Regular, Medium) self-hosted | SHA-256 pinned in `web/embed_test.go` |
@@ -32,5 +32,5 @@ WASM, native shells and PWA packaging remain deferred (M2). Nothing in M1 needs 
 
 ## Verification still required
 
-- macOS and Windows: keychain round trip, disk store, file permissions/ACLs, and the e2e suite (CI matrix defined in `.github/workflows/ci.yml`, which runs on pull requests and pushes to `main`; no hosted run has completed yet).
+- macOS and Windows: verify the disk store with a real native vault, deployment permissions and browser behaviour. Hosted Go tests use a fixture vault for disk tests; only the Linux containers opt into `CAD_TEST_OS_VAULT=1` and browser e2e runs on Linux.
 - Signed packaging and reproducible-build comparison across hosts (M2).

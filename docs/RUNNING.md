@@ -4,7 +4,7 @@ CtrlAltDek is pre-release. The default mode is **fixture mode**: simulated sourc
 
 ## Requirements
 
-- Go 1.27.5 or later (the `toolchain` line in `go.mod` selects it automatically)
+- Go 1.27.5 for parity with CI (`go.mod` minimum 1.27.3). Set `GOTOOLCHAIN=local` to use only the installed toolchain.
 - Node.js 20+ for the web unit tests
 - Docker for the container workflows (keyring checks, browser e2e, LAN-reachable dev instance)
 - Git (optional) for the local Git read source
@@ -92,7 +92,7 @@ This is **plain HTTP**. Pairing tokens and session cookies cross the network une
 
 ## Live read-only sources (opt-in)
 
-Without flags CtrlAltDek makes no outbound requests (`ctrlaltdek routes` shows the egress manifest). To add live read-only sources:
+Without flags CtrlAltDek makes no outbound requests. `ctrlaltdek routes` shows the default fixture manifest; use the paired broker's `GET /v1/manifest` for its actual configuration. The flags below add live sources to the fixture runtime, not a separate security domain. Use only explicitly approved non-sensitive inputs:
 
 ```sh
 ./bin/ctrlaltdek serve --http-sources examples/http-sources.example.json --git-repo ~/src/myproject
