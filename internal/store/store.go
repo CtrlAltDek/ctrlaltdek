@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/crypt"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/privfs"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 
@@ -103,10 +104,10 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		if err := CheckOutsideWorktree(dir); err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := privfs.MkdirPrivate(dir); err != nil {
 			return nil, err
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := ensureFilesPrivate(dir); err != nil {
 			return nil, err
 		}
 		unlock, err := lockDir(dir)
@@ -152,11 +153,25 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	if cfg.Mode == Disk {
-		for _, f := range []string{"runtime.db", "policy.db", "runtime.db-wal", "runtime.db-shm", "policy.db-wal", "policy.db-shm"} {
-			_ = os.Chmod(filepath.Join(s.Dir, f), 0o600)
+		if err := ensureFilesPrivate(s.Dir); err != nil {
+			s.Close()
+			return nil, err
 		}
 	}
 	return s, nil
+}
+
+// storeFiles are every file the store creates or SQLite may create beside it.
+var storeFiles = []string{"install.json", "broker.lock", "runtime.db", "runtime.db-wal", "runtime.db-shm", "runtime.db-journal", "policy.db", "policy.db-wal", "policy.db-shm", "policy.db-journal"}
+
+// ensureFilesPrivate verifies existing store files before use (see privfs).
+func ensureFilesPrivate(dir string) error {
+	for _, f := range storeFiles {
+		if err := privfs.EnsurePrivate(filepath.Join(dir, f)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sqliteDSN(path string) string {
@@ -232,7 +247,7 @@ func loadOrCreateMeta(dir string) (installMeta, bool, error) {
 	}
 	m := installMeta{InstallID: crypt.RandomToken(12), CreatedAt: time.Now().UTC(), FormatVersion: 1}
 	b, _ = json.MarshalIndent(m, "", "  ")
-	if err := os.WriteFile(p, b, 0o600); err != nil {
+	if err := privfs.WriteNew(p, b); err != nil {
 		return m, false, err
 	}
 	return m, true, nil
