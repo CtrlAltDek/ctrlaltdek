@@ -551,9 +551,11 @@ func (b *Broker) executeClaimed(ctx context.Context, a *Action, grantID string) 
 	b.mu.Lock()
 	g, ok := b.grants[grantID]
 	var gok bool
+	var uses int
 	var why string
 	if ok {
 		gok, why = g.Matches(&a.Effective, a.ID, b.now())
+		uses = g.Uses
 	}
 	b.mu.Unlock()
 	if !ok {
@@ -562,7 +564,7 @@ func (b *Broker) executeClaimed(ctx context.Context, a *Action, grantID string) 
 	if !gok {
 		return fail(StateBlocked, "consent", "Consent no longer valid: "+why+".")
 	}
-	checks = append(checks, Check{Name: "consent", Status: "pass", Detail: fmt.Sprintf("%s grant %s (%d/%d used).", g.Kind, g.ID, g.Uses, g.MaxUses)})
+	checks = append(checks, Check{Name: "consent", Status: "pass", Detail: fmt.Sprintf("%s grant %s (%d/%d used).", g.Kind, g.ID, uses, g.MaxUses)})
 
 	// 3. Target revalidation.
 	h, conn, err := b.handlerFor(a.Effective.Operation, a.Effective.ConnectionID)
