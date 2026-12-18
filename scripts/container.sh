@@ -32,8 +32,8 @@ PW_IMAGE=mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e85
 d() { "${DOCKER[@]}" "$@"; }
 
 host_flags() {
-  local port=$1 out=(--allow-host "127.0.0.1:$port" --allow-host "localhost:$port")
-  local h
+  local port=$1
+  local out=(--allow-host "127.0.0.1:$port" --allow-host "localhost:$port") h
   IFS=',' read -r -a extra <<<"$ALLOW"
   for h in "${extra[@]}"; do [ -n "$h" ] && out+=(--allow-host "$h"); done
   printf '%s\n' "${out[@]}"
@@ -52,13 +52,15 @@ up() {
   build app
   d rm -f ctrlaltdek-dev >/dev/null 2>&1 || true
   d volume create ctrlaltdek-dev-shared >/dev/null
-  mapfile -t hf < <(host_flags "$PORT")
+  local hf
+  hf=$(host_flags "$PORT") || return 1
+  mapfile -t hf <<<"$hf"
   d run -d --name ctrlaltdek-dev --restart unless-stopped \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
     -v ctrlaltdek-dev-shared:/shared \
     -p "$BIND:$PORT:7317" \
     "ctrlaltdek-app:$TAG" serve --listen 0.0.0.0:7317 --allow-nonloopback "${hf[@]}" \
-    --allow-host "127.0.0.1:7317" --pairing-token-file /shared/token >/dev/null
+    --pairing-token-file /shared/token >/dev/null
   for _ in $(seq 50); do
     if d exec ctrlaltdek-dev test -s /shared/token 2>/dev/null; then break; fi
     sleep 0.2
@@ -92,7 +94,9 @@ e2e() {
   d network inspect ctrlaltdek-e2e >/dev/null 2>&1 || d network create --internal ctrlaltdek-e2e >/dev/null
   d network inspect ctrlaltdek-pub >/dev/null 2>&1 || d network create ctrlaltdek-pub >/dev/null
   d volume create ctrlaltdek-e2e-shared >/dev/null
-  mapfile -t hf < <(host_flags "$E2E_PORT")
+  local hf
+  hf=$(host_flags "$E2E_PORT") || return 1
+  mapfile -t hf <<<"$hf"
   d create --name ctrlaltdek-e2e-app --network ctrlaltdek-pub \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
     -v ctrlaltdek-e2e-shared:/shared -p "$BIND:$E2E_PORT:7317" \
