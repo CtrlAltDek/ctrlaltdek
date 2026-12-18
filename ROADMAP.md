@@ -8,9 +8,9 @@ live connections, credentials, spending or account changes.
 
 ## Starting point
 
-- **Implemented at `75abfbc`:** [offline fixtures](docs/RUNNING.md), browser columns, declarative revisions and restore, simulated agent, hooks and action inbox, encrypted disk option with private-root checks. Keep the labelled, zero-external-effect fixture experience permanently. [Opt-in HTTP/feed and local Git reads](docs/adr/0005-live-read-connectors.md) do not establish authenticated GitHub access.
-- **Experimental:** the [inbound prototype](docs/adr/0007-inbound-mcp-interface.md) exercised fixture tools only. [Outbound testing](docs/adr/0003-agent-transport.md) blocked subscription inference for the evaluated Copilot pair under required isolation. Neither experiment demonstrates a supported live agent.
-- **Not yet established:** baseline merge readiness, production broker enforcement, authenticated GitHub, processor grants, live personal edits, remote connectivity or provider writes. See [implementation evidence](docs/THREAT-MODEL.md#implementation-status-m0m1-december-2026), not the diagrams, for current behaviour.
+- **Implemented at `75abfbc`, merged as `ad6562c` with an identical tree:** [offline fixtures](docs/RUNNING.md), browser columns, declarative revisions and restore, simulated agent, hooks and action inbox, encrypted disk option with private-root checks. Keep the labelled, zero-external-effect fixture experience permanently. [Opt-in HTTP/feed and local Git reads](docs/adr/0005-live-read-connectors.md) do not establish authenticated GitHub access.
+- **Experimental:** the [inbound prototype](docs/adr/0007-inbound-mcp-interface.md) exercised fixture tools only. [Outbound testing](docs/adr/0003-agent-transport.md) blocked subscription inference for the evaluated Copilot pair under required isolation. An operator-reported [personal hosted test](docs/adr/0007-inbound-mcp-interface.md#personal-hosted-test-phase-1) invoked a synthetic ChatGPT tool without a broker. None demonstrates a supported live agent or broker connectivity.
+- **Not yet established:** production broker enforcement, authenticated GitHub, processor grants, live personal edits, remote or hosted connectivity to a broker, or provider writes. See [implementation evidence](docs/THREAT-MODEL.md#implementation-status-m0m1-december-2026), not the diagrams, for current behaviour.
 
 ## Delivery and dependencies
 
@@ -21,7 +21,7 @@ Use one integration branch per change; do not merge spike trees wholesale.
 
 | Gate and owner | Requires | Exit evidence |
 |---|---|---|
-| G0 · baseline maintainers | Existing [fixture PR](https://github.com/CtrlAltDek/ctrlaltdek/pull/1) | Verify the storage correction and CI on the reviewed head, retain dependency and secret scans, reproducibility, browser and platform tests, then obtain review and merge. No skipped security test counted as a pass. |
+| G0 · baseline maintainers | [Fixture PR](https://github.com/CtrlAltDek/ctrlaltdek/pull/1) | **Met.** Merged as `ad6562c` with the same tree as PR head `75abfbc`, including the [Windows private-root correction](docs/THREAT-MODEL.md#windows-storage-evidence). All six hosted jobs passed on the [head](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50350597899) and, at first attempt, [after merge](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50352025864): macOS, Ubuntu, Windows, lint, reproducibility and keyring/browser. The corrected storage suite passed under both Windows parents. CI is neither an independent security review nor native vault sign-off. |
 | F · broker and platform | G0 | Separate profiles and protected state; bind identities, decisions and effective requests; enforce complete transfers, durable claims, audit and revocation. Verify the applicable native vault, session, network and required-hook controls. |
 | R · GitHub connector | F | Authenticate a selected account and repository IDs with read-only grants. Collect PRs, checks and workflow state with provenance, bounded pagination, rate-aware refresh and honest stale/partial status. Security findings, private data and other forge versions need their own scopes and evidence. |
 | M · inbound gateway | F | Deliver provider-neutral MCP, independent authentication, processor registration and response enforcement. For use in U, prove the exact local client or other approved host profile against the broker. No outbound worker, BYOK or ChatGPT prerequisite. |
@@ -42,6 +42,7 @@ flowchart TD
     O --> J
     J --> U["U Live personalised Dek"]
     M --> T["T Remote ChatGPT"]
+    M --> S["S Personal hosted phase 2"]
     F --> W["W External actions"]
     F --> E["E Enterprise profiles"]
 ```
@@ -49,6 +50,8 @@ flowchart TD
 [Diagram source](docs/diagrams/delivery.mmd). F applies to each profile; M
 includes the neutral gateway and the selected client checks. For a remote
 ChatGPT demonstration, verify the gateway first and add T to that route only.
+S is an optional personal hosted experiment, separate from T; nothing depends
+on it.
 Offline design and synthetic work can proceed in parallel without relaxing
 release dependencies.
 
@@ -68,7 +71,8 @@ and an attributed announcement draft, never automatic publication.
 
 | Owner | Dependency and scope |
 |---|---|
-| T · remote integration | Neutral M controls plus independently reviewed reachability, actual host eligibility and OAuth interoperability. Preserve free customer-managed remote access. The assessed tunnel is blocked. |
+| T · remote integration | Neutral M controls plus independently reviewed reachability, actual host eligibility and OAuth interoperability. Custom MCP connectors are documented for Business and Enterprise/Edu only. Preserve free customer-managed remote access. The assessed Enterprise tunnel is blocked and is not a Plus route. |
+| S · personal hosted, optional phase 2 | Neutral M controls plus the S [capability gate](docs/THREAT-MODEL.md#capability-gates) for one of two [candidate routes](docs/adr/0007-inbound-mcp-interface.md#optional-phase-2-personal-hosted-connectivity): Sites egress or direct plugin MCP. Separate from T; neither route is proven for personal Plus, and either fails without sound identity and custody. One request to an isolated fixture-only broker; the phase 1 plugin stays untouched. Nothing depends on S. |
 | A · outbound adapter | F plus the [outbound gates](docs/adr/0003-agent-transport.md#proposed-outbound-boundary). Broker-mediated BYOK is a feasibility candidate, not a required purchase or fallback. Other documented agents can qualify separately. |
 | W · action connectors | F plus destination-specific authority, target verification and independent review. Gate comments, reviews, approvals and Discord publishing separately. No worker requirement for paths that never launch one. |
 | E · deployment owners | F plus the applicable managed network, federation, vault, hook or packaging evidence. A required control blocks that deployment until proven; optional extensions do not block others. |
@@ -98,9 +102,8 @@ Only non-secret choices belong here. Provision secrets solely through an
 approved trusted flow. Pending decisions stop the affected boundary, not
 unrelated offline engineering.
 
-1. **G0 — merge:** the fixture PR includes the [Windows private-root correction](docs/THREAT-MODEL.md#windows-storage-evidence). [All six hosted jobs passed at `75abfbc`](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50350597899). Confirm [current checks](https://github.com/CtrlAltDek/ctrlaltdek/pull/1/checks) and maintainer review before merge; CI is not native vault sign-off.
-2. **F — authority and custody:** name the supported profile, policy owner and reviewer; approve principal mapping, data migration/recovery, vault testing, origins, egress, required checks, classification and disclosure budgets, consent lifetime, audit retention and unknown-outcome reconciliation.
-3. **R — collection:** choose host, disposable account, repository IDs, authentication method, read scopes, polling limits and test window. Approve the exact reads separately; no ambient developer credentials.
-4. **M — client authentication:** for a same-machine client, decide whether to allow [local registration](docs/adr/0007-inbound-mcp-interface.md#local-registration-without-an-identity-service) after verifying endpoint and keychain support and reviewing bearer replay risk. No identity service is required for that profile. Remote HTTP requires an approved OAuth issuer and client mode.
-5. **V/U — personal workflow:** review the proposed ADR and grants for the chosen M or A path. Select a distinguishable registration, handling policy, fields, purpose, expiry, view quotas and audience. Authorise a synthetic integration first, then the exact live transfer and demonstration independently. Private data is a separate decision.
-6. **Conditional routes:** for T require network and workspace approval, exposure and teardown plan; for A approve provisioned artifacts, isolation, model, endpoint and spending ceiling. For W approve each operation, actor, target, payload, audience and cleanup separately. For E obtain the applicable control owners' sign-off. No implied consent across routes.
+1. **F — authority and custody:** name the supported profile, policy owner and reviewer; approve principal mapping, data migration/recovery, vault testing, origins, egress, required checks, classification and disclosure budgets, consent lifetime, audit retention and unknown-outcome reconciliation.
+2. **R — collection:** choose host, disposable account, repository IDs, authentication method, read scopes, polling limits and test window. Approve the exact reads separately; no ambient developer credentials.
+3. **M — client authentication:** for a same-machine client, decide whether to allow [local registration](docs/adr/0007-inbound-mcp-interface.md#local-registration-without-an-identity-service) after verifying endpoint and keychain support and reviewing bearer replay risk. No identity service is required for that profile. Remote HTTP requires an approved OAuth issuer and client mode.
+4. **V/U — personal workflow:** review the proposed ADR and grants for the chosen M or A path. Select a distinguishable registration, handling policy, fields, purpose, expiry, view quotas and audience. Authorise a synthetic integration first, then the exact live transfer and demonstration independently. Private data is a separate decision.
+5. **Conditional routes:** for T require network and workspace approval, exposure and teardown plan; for A approve provisioned artifacts, isolation, model, endpoint and spending ceiling. For S choose one route, then separately approve the isolated fixture broker, any exposure, registration, issuer and the single request. For W approve each operation, actor, target, payload, audience and cleanup separately. For E obtain the applicable control owners' sign-off. No implied consent across routes.

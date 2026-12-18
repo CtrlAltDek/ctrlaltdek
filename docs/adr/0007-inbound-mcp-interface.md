@@ -14,10 +14,26 @@ real authentication, durable grants, complete response enforcement or a
 ChatGPT connection. Preserve the [mutation regressions](../THREAT-MODEL.md#broker-regressions)
 when integrating; do not ship the prototype as the boundary.
 
-A server-side `/mcp` handler hosted entirely in ChatGPT Sites was reported
-working, not independently verified.
-That path involved no customer broker. Even a successful Sites-only synthetic
-test would not establish external reachability, OAuth or access to CtrlAltDek.
+### Personal hosted test: phase 1
+
+**Empirical, operator-reported, not independently replicated.** On a ChatGPT
+Plus account, the operator created and published a personal-only plugin whose
+server-side `/mcp` handler ran in ChatGPT Sites. ChatGPT discovered one
+read-only, empty-input synthetic ping tool and actually invoked it in two
+conversations, one of them pre-existing. Both returned identical structured
+output with `broker_connected=false`. The test used no separate inference API
+credential or subscription upgrade. The operator considers phase 1 complete.
+
+Personal ChatGPT integration is therefore no longer purely hypothetical. The
+result is distinct from conventional custom MCP developer mode, which is
+[documented for Business and Enterprise/Edu only](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt),
+and is not evidence that Plus can register arbitrary remote MCP servers
+directly. No broker, remote endpoint or CtrlAltDek data was involved, so it
+establishes no broker connectivity, egress, OAuth, identity or retention, nor
+cost beyond this test. The remaining feasibility question is secure
+connectivity between the Sites-hosted plugin runtime and a self-hosted
+CtrlAltDek broker; a direct plugin MCP connection is a technically distinct
+candidate.
 
 ## Proposed interface
 
@@ -127,5 +143,43 @@ disabled; neither a bespoke AS nor a mandatory hosted login is the fallback.
 
 - **Local:** [per-client loopback registration](#local-registration-without-an-identity-service) for capable clients. Locality neither authenticates the caller nor prevents onward transfer.
 - **Customer-managed remote:** retain a free self-hosted route via a reviewed HTTPS edge to the remote OAuth MCP listener only. Authenticate the broker link, bind origin and audience, limit ingress, protect tokens and logs, and verify revocation and teardown. No raw port forwarding or fallback around network denials.
-- **Supported private tunnels:** require verified OAuth discovery and forwarding, scoped routing, custody and enterprise network controls. The evaluated [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) requires a runtime key outside broker custody and is **blocked**. No live ChatGPT route, plan eligibility or cost is assumed.
+- **Supported private tunnels:** require verified OAuth discovery and forwarding, scoped routing, custody and enterprise network controls. The evaluated [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) is an Enterprise route, not Plus, requires a runtime key outside broker custody and is **blocked**. Beyond the [phase 1 test](#personal-hosted-test-phase-1), which reached no broker, no live ChatGPT route, plan eligibility or cost is assumed.
+- **Personal hosted, proposed:** only the gated [phase 2 routes](#optional-phase-2-personal-hosted-connectivity); never a fallback for another route.
 - **Optional future service:** a stable public integration endpoint could simplify onboarding and enable [directory review](https://developers.openai.com/plugins/deploy/submission) across changing customer endpoints. Authenticate routes to paired brokers, isolate customers and processor registrations, minimise intermediary access and retention, disclose TLS termination and support managed egress. Requires separate design and review; no SaaS build or dependency now.
+
+## Optional phase 2: personal hosted connectivity
+
+**Proposal only.** Research, architecture refinement and offline fixture
+engineering are authorised; no live request, exposure, registration or
+deployment is. Neither route is proven for personal Plus. Phase 2 stays off
+the [delivery critical path](../../ROADMAP.md#delivery-and-dependencies)
+and separate from remote custom MCP registration; neither core nor a live Dek
+through another route depends on it. Keep the neutral gateway: any ChatGPT
+integration is a host adapter, not a core dependency. No relay fallback,
+required SaaS, mandatory hosted infrastructure or paid connectivity
+dependency. The phase 1 plugin returns a static response, cannot make the
+round trip unchanged and stays untouched.
+
+| | Sites egress | Direct plugin MCP |
+|---|---|---|
+| Path | A separate thin Sites adapter sends one narrowly authorised HTTPS request to an isolated, fixture-only broker at a customer-managed data endpoint, never the offline fixture profile or control listener | ChatGPT connects as client to an official remote plugin MCP server on an independently hosted, isolated, fixture-only broker |
+| Authentication | A Sites HTTPS request would show only that transport is available; it carries no broker-verifiable identity, OAuth token, DPoP key, client-certificate custody or user identity | The [plugin authentication guide](https://developers.openai.com/plugins/build/auth) describes OpenAI-managed mTLS for ChatGPT as client, and separate OAuth 2.1 user authentication and authorisation for user-specific data |
+| Network | Supported handler egress and endpoint reachability unverified | Stable public HTTPS endpoint. [OpenAI egress addresses](https://developers.openai.com/plugins/build/ip-addresses.md) identify OpenAI's network, not a user or workspace, and are not authentication |
+| Eligibility | Personal publication observed for a static handler only | Plugin packaging and [submission review](https://developers.openai.com/plugins/deploy/submission); personal Plus creation, installation and access unverified |
+| Retention | Unknown for the Sites runtime, adapter and logs | Unknown for the plugin route |
+
+Either route succeeds only if, for that route:
+
+1. The path is documented and supported, with no workaround, private API or relay.
+2. The broker authenticates a registered client with keys or certificates in sound custody, never a secret embedded in a shared hosted runtime, and the user with short-lived, audience-bound, sender-constrained OAuth access. Sender constraint such as DPoP binds a token to a key; it neither signs the whole request nor, alone, authenticates a user or provider.
+3. Distinct processor and transfer grants enforce replay, expiry and revocation, and a separate one-shot consent covers the single request.
+4. The [response boundary](#response-boundary) covers the whole response, including errors.
+5. A fresh, independent broker-generated challenge or nonce, bound to the run and request, returns through an actual authenticated round trip, and a verifiable receipt matches both the host tool result and trusted broker evidence.
+
+Without sound identity and custody a route fails; on current evidence Sites
+egress cannot meet item 2. A static response generated within the Sites
+runtime is not broker connectivity. Personal visibility, a client label,
+egress addresses or unsigned headers never verify a principal or workspace;
+unknown stays unknown. Compare documented authentication, network and
+retention terms per route before any transfer, and apply the
+[capability gate](../THREAT-MODEL.md#capability-gates).

@@ -79,6 +79,26 @@ and [inheritance and no-rewrite tests](../internal/privfs/privfs_windows_test.go
 That is fixture evidence, not a rerun on the original machine, verification of
 Windows Credential Manager or approval for live disk use.
 
+[PR #1](https://github.com/CtrlAltDek/ctrlaltdek/pull/1) merged as `ad6562c`,
+whose tree is identical to `75abfbc`. All six hosted jobs passed on the PR head
+and again, at first attempt, in the
+[post-merge run](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/50352025864).
+The corrected suite passed under both Windows parents above. None of these
+results is an independent security review.
+
+## Personal hosted evidence
+
+**Operator-reported, not independently replicated, and not broker or remote
+endpoint evidence.** See [ADR 0007](adr/0007-inbound-mcp-interface.md#personal-hosted-test-phase-1).
+
+| Reported result | Does not establish |
+|---|---|
+| A personal-only plugin was created and published on ChatGPT Plus. Its server-side `/mcp` handler ran in ChatGPT Sites, with no separate inference API credential or subscription upgrade for this test. | Custom MCP developer mode on Plus, which is documented for Business and Enterprise/Edu only; direct registration of arbitrary remote MCP servers; other accounts or plans |
+| One read-only, empty-input synthetic ping was discovered and actually invoked in two conversations, one pre-existing, with identical structured output and `broker_connected=false`. | Broker connectivity, handler egress, OAuth, a verified principal or workspace, data handling, retention or cost |
+
+Phase 2 is a [proposal](adr/0007-inbound-mcp-interface.md#optional-phase-2-personal-hosted-connectivity)
+under the S gate below. Neither candidate route is proven for personal Plus.
+
 ## Capability gates
 
 Start with synthetic data, mock issuers and instrumented local sinks. Check
@@ -103,6 +123,7 @@ real target, credentials, exposure or cost.
 | V / presentation | Multiple direct temporary edits within one grant, attributable revisions, conflict handling, restore, delete and revocation | Reject quota excess, stale revision, source creation, persistence or sharing escalation, hidden operations and executable content. Remove viewer access and check titles, aggregates, history, caches and streams; no implicit external calls |
 | A / outbound | Verified artifacts, cold-start confinement, approved broker-only wire request, strict output validation and complete job cleanup | Missing or changed dependency, lazy download, direct network, inherited credentials, host files, tools, transport fallback, excessive output or late completion: no unauthorised send, mutation or orphan |
 | T / remote profile | Authenticated edge-to-broker routing, OAuth across the actual topology, least disclosure, isolation, redacted logs and teardown | Reject cross-customer routing, stripped auth, control-plane exposure, key outside custody or policy bypass; infrastructure identity alone never grants data |
+| S / personal hosted, optional | For the chosen route: documented support, authenticated client registration with sound key custody, short-lived, audience-bound, sender-constrained user OAuth, distinct processor and transfer grants, a separate one-shot consent and one request to an isolated fixture-only broker. A fresh, independent broker nonce bound to the run and request returns through the authenticated round trip, and the receipt matches the host tool result and trusted broker evidence | Static Sites-only output; missing identity or custody; an IP address, client label, personal visibility, unsigned header or DPoP alone treated as identity; replayed, expired or revoked token, grant or nonce; unchecked error bodies; fixture or control endpoint reuse; relay or route fallback; live data or a second request. Unknown stays unknown |
 | W / external effect | Independently reviewed decision, matched actor, exact target, current permission, payload, audience and provider evidence | Deny changed head, unverifiable required condition, new member or altered mentions. Ambiguous delivery requires reconciliation; cleanup is another operation |
 | E / managed deployment | Demonstrate required federation, vault, hook and network controls on that deployment | Fail closed when any mandatory control loses coverage; never switch to personal identity or unmanaged transport |
 
@@ -119,7 +140,7 @@ Review these risks again on changes to processor, tooling, route or custody.
 
 ## Implementation status (M0/M1, December 2026)
 
-Snapshot at `75abfbc`. Everything below runs in fixture mode unless marked **live**. "Simulated" means the fixture world, fixture vault and simulated hooks stand in for real providers; the broker, policy, consent, view, storage and transport code paths are the real ones. Test names identify coverage, not a passing result on every platform.
+Snapshot at `75abfbc`, merged as `ad6562c` with an identical tree. Everything below runs in fixture mode unless marked **live**. "Simulated" means the fixture world, fixture vault and simulated hooks stand in for real providers; the broker, policy, consent, view, storage and transport code paths are the real ones. Test names identify coverage, not a passing result on every platform.
 
 | Boundary / abuse case | Implemented control | Evidence (Go tests unless marked e2e) |
 |---|---|---|
@@ -146,7 +167,7 @@ Codes expire at 15 minutes and are consumed once. After 20 failed exchanges, pai
 
 ### Not yet enforced or not yet verified
 
-- **Agent integration.** Only the in-process fake agent runs. The tested subscription path is blocked ([ADR 0003](adr/0003-agent-transport.md)); the [inbound proposal](adr/0007-inbound-mcp-interface.md) is not a deployed gateway.
+- **Agent integration.** Only the in-process fake agent runs. The tested subscription path is blocked ([ADR 0003](adr/0003-agent-transport.md)); the [inbound proposal](adr/0007-inbound-mcp-interface.md) is not a deployed gateway. The [personal hosted test](#personal-hosted-evidence) reached no broker.
 - **Real hooks.** No real hook integration exists; all hooks are simulated. Hook discovery of repository hooks is not implemented.
 - **Real provider writes and live GitHub reads.** These are disabled, and their release gates above are not yet met with real credentials.
 - **Platforms.** Hosted race tests target Ubuntu and macOS, not the development Pi. The macOS Keychain and Windows Credential Manager paths require separate opt-in tests.

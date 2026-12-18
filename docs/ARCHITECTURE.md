@@ -117,7 +117,7 @@ Operator selects a connection profile (provider, base origin, account/tenant, cr
 
 ## Agent and processor boundary
 
-- [Inbound MCP](adr/0007-inbound-mcp-interface.md): a local or remote host calls a narrow gateway. No broker-launched model worker or BYOK dependency. Even a local host can send data elsewhere.
+- [Inbound MCP](adr/0007-inbound-mcp-interface.md): a local or remote host calls a narrow gateway. No broker-launched model worker or BYOK dependency. Even a local host can send data elsewhere. Host-specific integrations, such as a ChatGPT plugin, are adapters to this gateway, never core dependencies.
 - [Outbound](adr/0003-agent-transport.md): the broker initiates a bounded task. A worker, if used, is isolated from creation and cannot itself contact the model. No MCP gateway dependency.
 
 Both use the same broker contracts. Separate source read, local processing,
@@ -132,7 +132,7 @@ required input or any deny wins. A successful connection grants no data access.
 
 1. Derive origin, proposer and job/session from authenticated broker context, never request fields. Bind installation, mode, workspace, authorising principal, delegated subject, authenticated client registration and its generation. Keep the acting connector account separate.
 2. Assign a distinct processor registration to that context, provider **and** agent host, route, model or permitted processing chain, and versioned trust profile (retention, training, onward use, residency). Record account, organisation and workspace attributes with issuer/evidence and `verified`, `operator-asserted` or `unknown` status. OAuth subject does not prove an external host account. Deny if a required distinction cannot be verified.
-3. Personal ChatGPT, managed ChatGPT and another user's connection never inherit one another's trust through `openai:chatgpt`. Require distinguishable, separately enrolled bindings; if two contexts cannot be distinguished, do not grant the stronger access to either.
+3. Personal ChatGPT, managed ChatGPT and another user's connection never inherit one another's trust through `openai:chatgpt`. Require distinguishable, separately enrolled bindings; if two contexts cannot be distinguished, do not grant the stronger access to either. Personal-only visibility, client labels, provider egress addresses and unsigned headers do not verify a principal or workspace; unknown stays unknown.
 4. Issue a separately identified, inspectable processor grant in trusted control. Bind registration and generation, proposer, purpose, capabilities, source scope, classification ceiling, field projection, expiry, use and disclosure limits, catalogue, trust and security-policy versions. No default, even for public data. On revocation, re-registration, identity or material profile change invalidate old bindings, pending work and cached authorisations; require fresh consent, not an edit in place.
 
 ### Whole-message transfer
