@@ -29,6 +29,31 @@ private network namespace, a 32 MiB memory limit and an AF_UNIX-only socket
 policy. It removes its temporary files and does not execute the Copilot CLI.
 This experiment does not authorize or implement a production launcher.
 
+On Linux x64, the following unprivileged probe tests whether a Landlock
+file-execution allowlist alone prevents execution through anonymous memfds
+and an allowed dynamic loader. It creates only child processes and a
+temporary binary; it does not execute the Copilot runtime:
+
+```sh
+probe=$(mktemp "${TMPDIR:-/tmp}/cad-landlock.XXXXXXXX")
+trap 'rm -f -- "$probe"' EXIT
+cc -std=c11 -O2 -Wall -Wextra -Werror -o "$probe" landlock-exec-probe.c
+"$probe" /usr/bin/true /usr/bin/false /lib64/ld-linux-x86-64.so.2
+```
+
+The specified binaries must be dynamic ELF executables using that loader;
+other distributions may need different explicit paths. A nonzero exit means
+the desired boundary was not established. On Apex x64 kernel `7.0.0-1017-azure`
+with Landlock ABI 8, the allowlisted binary ran and direct execution of the
+unlisted binary failed, but memfds created both before and after restriction
+ran, and invoking the allowed loader on the unlisted binary ran it. The probe
+therefore exited 1. This is not a test of the actual adapter, its rootfs, or
+other combinations of kernel controls. Landlock alone cannot be adopted as the
+missing execution boundary on this evidence. The separately inspected pinned
+x64 CLI executable declares `/lib64/ld-linux-x86-64.so.2` as its ELF
+interpreter; the loader selected for a curated rootfs and the CLI itself still
+require independent testing.
+
 The root `internal/adapterprotocol` package defines the provider-neutral,
 versioned broker/adapter frame. It has strict bounded decoding, correlation,
 profile/processor/credential-generation binding, explicit model Auto policy,
@@ -118,6 +143,7 @@ not a source-to-binary provenance attestation.
 | Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
 | Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |
 | Apex transient service probe | On x86_64 Apex, an independently inspected privileged transient service had a separate network namespace, hidden home, a 32 MiB memory limit and no effective capabilities. The static probe reported absent selected host paths and environment canary, no extra descriptors below 1024, and blocked IPv4/IPv6 socket creation. A separate limited user scope was OOM-killed after exceeding its 32 MiB limit. | The probe is synthetic and some checks are self-reported; it does not establish complete filesystem, descriptor, process or syscall isolation, actual runtime containment, broker egress, or Gaia ARM64 behavior. Unprivileged user services silently ignored private-network and home-protection settings on this host. |
+| Landlock execution allowlist | **Failed as a standalone execution boundary** on Apex x64 kernel `7.0.0-1017-azure`, Landlock ABI 8: unlisted direct execution was denied, but memfd execution and invocation through the allowed dynamic loader succeeded. | Other combinations of kernel controls and the actual adapter have not been tested; denial of arbitrary execution remains a release gate. |
 | Local race instrumentation | Normal and non-race harness tests run successfully. | Gaia currently rejects Go race binaries with `ThreadSanitizer: unsupported VMA range`; no local race result is claimed. Fresh hosted Linux race CI is the alternate evidence route. |
 | Auto and usage attribution | Public SDK types expose some resolution and usage facts after dispatch; protocol treats them as advisory. | Actual Auto selection, provider identity, entitlement, billing, token refresh and live upstream behavior. |
 | Gaia resources | Linux ARM64 host identified; cgroup v2 lacks the memory controller. | Runtime startup, idle/peak memory, CPU, latency and cancellation benchmarks are blocked. No runtime was launched and no estimate is reported. |
