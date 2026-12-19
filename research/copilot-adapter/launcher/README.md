@@ -164,6 +164,26 @@ properties shown by `systemd-run` are not isolation evidence. If actual
 network denial, read-only filesystem, limits, or process cleanup cannot be
 observed, do not launch the adapter.
 
+An opt-in `TestSystemdTransientProbe` prepares a private synthetic root and
+starts a uniquely named, time-limited transient unit through already
+authenticated `sudo -n`. It exchanges synthetic bytes over a socket and checks
+selected PID, capability, namespace and cgroup properties independently.
+The test never invokes Copilot or consumes credentials. It refuses to start
+without the CPU, memory and PID controllers; it does not enable them.
+
+On an explicitly authorized test host, after authenticating sudo in the same
+terminal, run:
+
+```sh
+CGO_ENABLED=0 CAD_TEST_SYSTEMD=1 go test -count=1 -v ./launcher -run '^TestSystemdTransientProbe$'
+```
+
+The test attempts to stop its own unit if it fails; `RuntimeMaxSec=40s` is an
+additional limit, not a substitute for checking cleanup. A cleanup failure is
+reported for operator investigation. The probe has not yet run on Apex because
+its sudo authentication expired; Gaia rejects it before starting a unit
+because the memory controller is unavailable.
+
 ## Gaia memory-controller investigation
 
 The running ARM64 kernel `6.12.115+rpt-rpi-v8` reports `CONFIG_MEMCG=y`,
