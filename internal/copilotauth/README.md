@@ -1,0 +1,128 @@
+# Copilot OAuth lifecycle experiment
+
+This package is **unwired and not production-ready**. It contains a GitHub.com
+device-flow transport but provides no agent adapter, policy, consent, UI, app
+registration or entitlement verification. Tests use synthetic in-memory HTTP
+routes only and cannot establish upstream compatibility.
+
+## Documented upstream behavior
+
+- The [Copilot SDK authentication guide](https://github.com/microsoft/copilot-sdk/blob/main/docs/auth/authenticate.md)
+  and [OAuth setup guide](https://github.com/microsoft/copilot-sdk/blob/main/docs/setup/github-oauth.md)
+  document an application's OAuth/GitHub App user token passed explicitly to
+  the SDK, with logged-in-user fallback disabled. A subscription is required.
+  The SDK can pass a token into its runtime; the runtime then has that token.
+  Application-side storage, expiration and refresh remain the application's
+  responsibility. Its session token callback requires more than one hour of
+  remaining life after validation. The SDK guide does **not** establish a
+  minimum Copilot-specific OAuth resource scope.
+- GitHub's [OAuth documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)
+  documents authorization-code and device flows. Device flow requires enabling
+  it on the registered app; respect returned polling interval, `slow_down`,
+  expiry and denial. Web flow should use state and PKCE. The issued token must
+  be used to revalidate identity. `offline_access` requests expiring tokens;
+  access tokens last eight hours, and refresh tokens expire after six months
+  without use. Refresh rotates both tokens and invalidates the previous pair;
+  the scopes cannot be changed by refresh. GitHub.com registrations from
+  5 January 2027 require expiring user tokens. Existing grants can cause scope
+  inheritance; an omitted scope is not proof of an empty grant.
+- GitHub's [authorization API](https://docs.github.com/en/rest/apps/oauth-applications#delete-an-app-authorization)
+  documents grant deletion using app client credentials and an access token;
+  it deletes all that user's tokens for the app. User-side GitHub settings
+  offer another revocation route. Local deletion alone is not remote revocation.
+
+## Device transport and operator prerequisites
+
+The provider uses fixed GitHub.com device-code, token and `/user` endpoints
+and the GitHub API grant-deletion endpoint. `GitHubRoutes` requires a
+broker-supplied `http.RoundTripper` **separately for each operation**: device
+code, poll, identity, refresh and revoke. There is no built-in HTTP client,
+default transport, environment proxy lookup, DNS resolver, redirect following,
+or package-level retry. The broker routes must themselves be independently
+verified to enforce endpoint/operation policy, configured DNS, proxy and trust
+roots, deny fallback and redirects, honor cancellation, and avoid logging or
+echoing credentials. An arbitrary `RoundTripper` can violate these requirements;
+this package cannot inspect or enforce its internals. Token request bodies and
+the identity `Authorization` header contain credentials.
+
+The transport requests only `offline_access`; it validates an explicitly
+returned empty resource scope and rejects inherited or unknown scopes. It
+requires an expiring access/refresh pair and verifies the returned numeric user
+ID through `/user` on acquisition **and** refresh. The trusted configuration
+must bind that ID and client ID to the manager. Polling observes the returned
+interval and `slow_down`; unknown, malformed, oversized, redirected or
+ambiguous responses fail closed. Local limits may reject upstream values
+outside the bounded contract. Refresh uses the device-flow exception documented
+by GitHub: no client secret and no scope parameter. Stored records bind the
+device-flow provenance so another provider's credentials cannot silently be
+refreshed using this exception. Grant revocation instead
+requires the app's client ID and secret and accepts only HTTP 204 as success.
+
+Only after the independent gates are approved, the operator would need to:
+
+1. [Register an OAuth app](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
+   under an authorized personal account or organization, supplying the public
+   application name, homepage URL and callback URL GitHub requires. This
+   device-only implementation does not use a callback.
+2. Enable **Device Flow** in that registration and retain expiring user
+   tokens. `offline_access` requests expiration per authorization; older
+   servers that do not return a refresh token are rejected.
+3. Configure the app's client ID and the intended user's stable numeric GitHub
+   ID in trusted broker configuration. The user must authorize the app at the
+   fixed GitHub device URL. The broker must present the user code only through
+   an approved trusted operator channel. Prompt formatting redacts the code;
+   explicit JSON serialization includes it and must remain within that channel.
+4. Generate the app client secret for API grant deletion and provision it
+   separately into the selected broker vault at `AppSecretRef(clientID)`.
+   No provisioning UI is implemented here. Device polling and refresh do not
+   use that secret. A lost, invalid, or locked secret blocks remote revocation;
+   the operator may instead revoke through GitHub and explicitly acknowledge
+   that independent action.
+5. Obtain any required organization app approval and Copilot subscription
+   entitlement. Neither an empty resource scope nor successful OAuth proves
+   Copilot access; do not broaden scopes to compensate.
+
+No registration, client secret, credential, or live OAuth request was made for
+this implementation. No GitHub Enterprise Server endpoint is supported.
+
+## Current contract and gates
+
+The manager binds a record to profile, application and verified stable subject,
+uses `vault.Local`'s connector-purpose scoped entry or the simulated fixture
+vault, and refuses ambient credentials and other backends. `vault.Local` is
+itself experimental and not approved for production. The native OS vault is
+deliberately rejected: its timed-out calls can complete asynchronously, so a
+write cannot safely serve as the lifecycle's durable transition. Fix and verify
+that behavior before supporting native custody. Fixture vaults accept only
+in-package synthetic providers. Trusted wiring must ensure the binding's
+profile corresponds to the selected local vault; this package cannot inspect
+that vault's private profile binding.
+
+The trusted provider must verify subject and actual scopes on each returned
+token pair. The current experimental contract accepts only an explicitly
+verified **empty** resource scope, not an unknown or broad grant; it does not
+claim that this scope is sufficient for Copilot. It requires expiring access
+and refresh tokens. It persists an `uncertain` state before acquisition or
+refresh, and a `revoking` state before remote deletion. Failed, interrupted,
+or ambiguous operations stay blocked; an operator may explicitly acknowledge
+independent grant revocation before starting over. A successful local
+acknowledgment is not proof that GitHub revoked anything.
+
+Managers with the same binding share a process-local striped mutex.
+`vault.Local` also holds a file lock while unlocked, but no lifecycle-wide
+cross-process compare-and-swap exists; reopening, multiple vault objects or
+profiles pointing to the same identity require separate exclusivity review.
+Stripe collisions also serialize unrelated bindings. The callback and provider
+are trusted broker code, and must not retain, log or expose tokens. Token buffers are cleared
+where owned, but Go cannot guarantee complete erasure. The callback executes
+under the manager lock and must not re-enter it.
+
+Before any real integration, require an approved registration and client-secret
+custody; independent review and interoperability of the device implementation,
+identity and actual-scope validation, expiry/revocation propagation, recovery,
+cross-process exclusivity, native vault behavior, network policy/proxy/trust
+roots, current broker policy and consent checks, audit/redaction, and a
+verified isolated runtime and secure token handoff. Confirm the upstream
+minimum scope and subscription/organization entitlement without assuming
+success or escalating scopes. No credential, registration, or live test was
+used here.
