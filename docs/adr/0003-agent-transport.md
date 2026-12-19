@@ -191,13 +191,16 @@ an automatic fallback from Copilot Auto.
 The reproducible test-only module is
 [`research/copilot-adapter`](../../research/copilot-adapter/README.md). It
 constructs inert SDK configuration and exercises only local synthetic
-transports; it does not create an SDK client or execute the CLI.
+transports. It also contains a one-turn executor compatible with an existing
+SDK session, tested with a fake session. It does not create an SDK client,
+execute the CLI, or connect this executor to the application.
 
 | Property | Evidence/status | Limitation or required next proof |
 |---|---|---|
 | SDK/runtime pin and compatibility | **Verified metadata.** Go module checksum and upstream VCS origin match SDK tag; CLI tag and SDK-pinned CLI version match. ARM64 release asset digest matched a separately downloaded artifact; extracted binary hash and ELF architecture recorded. | CLI release is mutable and no independent signed attestation was established. Never execute or redistribute it until the release provenance/license review is accepted. |
 | ModeEmpty and no ambient login | **Source-reviewed; configuration harness/test only.** Explicit empty tool allowlist, `UseLoggedInUser=false`, empty child environment, private scratch and synthetic token callback are required. | Not equivalent to OS isolation; not yet exercised against CLI runtime. |
 | Worker/adapter typed interface | **Synthetic implementation** in the provider-neutral protocol package; strict version, correlation, profile/processor/credential-generation bindings, size, outcome, attribution and usage validation. | Not wired to `app.App`; the codec is not authorization or an authenticated IPC channel; live runner remains disabled. |
+| SDK turn | **Implemented, fake-session tested.** Uses the pinned SDK's `SendAndWait` and `Abort` interface, bounds output, rejects tools and discards late results; ambiguous dispatch remains unknown. | No runtime/session startup, broker authorization, credential delivery, process cleanup or actual SDK inference has been verified. Abort is not proof of process termination. |
 | Network boundary | **One independent namespace smoke probe** with `bubblewrap --unshare-net` observed a separate namespace, no non-loopback routes and no effective capabilities. | No syscall capture, adapter runtime or broker proxy was exercised. Direct IPv4/IPv6, loopback, DNS and proxy-bypass attempts across runtime lifecycle remain untested; encrypted TLS operation/data inspection is unresolved. |
 | Auth, refresh, model discovery, inference, telemetry | **Documented surfaces mapped** in the operation matrix below. Synthetic credentials only; no OAuth registration. | No successful runtime exchange/inference or telemetry trace. Runtime network flow and complete endpoint inventory remain unknown. |
 | Auto processor attribution | **API contract reviewed.** Auto resolution and usage fields are optional and arrive after dispatch. | Underlying provider cannot currently be proven or constrained before transfer. Auto must default-deny unless an explicit processor policy accepts unknown downstream routing. |

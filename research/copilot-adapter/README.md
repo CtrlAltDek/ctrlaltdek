@@ -3,8 +3,10 @@
 This is an offline research module, not a live provider integration. It pins
 the Copilot Go SDK at v2.0.16 and constructs `ModeEmpty`, token-provider,
 HTTP request-handler and WebSocket-handler configuration using synthetic
-values and an ephemeral loopback endpoint. It deliberately does not call
-`copilot.NewClient`, `Client.Start`, or spawn the CLI.
+values and an ephemeral loopback endpoint. It includes a one-turn executor
+compatible with an existing SDK session; tests use a fake session. It
+deliberately does not call `copilot.NewClient`, `Client.Start`, or spawn the
+CLI, and the executor is not wired to the product or a live transport.
 
 Run the bounded unit tests from this directory:
 
@@ -22,6 +24,19 @@ frame. Unknown or cancelled outcomes carry no partial result and must not be
 retried automatically. The codec is not an authorization mechanism: only a
 broker-validated transfer over a separately authenticated channel may create
 an authorized request. Such a channel is not implemented here.
+
+`ExecuteTurn` sends the supplied approved projection to a session, applies
+the request deadline, and returns a correlated bounded response. It refuses
+Auto without explicit unknown-processor authorization and rejects tool
+requests, invalid JSON and oversized responses. On ambiguous send failure or
+cancellation it attempts an abort and returns `unknown`; abort failure is
+reported separately without exposing provider errors. A caller must terminate
+the isolated process tree, discard late output and validate the response
+against the broker's application schema. The executor does not authenticate
+the request or enforce broker policy, isolate the SDK, or manage credentials.
+The caller must also establish that the session uses Auto; the executor cannot
+inspect a pre-existing session's model configuration. No structured-output
+schema is supplied, so acceptance of JSON by an actual model is unverified.
 
 The harness's `PolicyTransport` is intentionally synthetic: direct HTTP only
 to a loopback IP literal and explicit port, exact operation paths/methods,
@@ -47,6 +62,7 @@ license. Do not execute or redistribute it based on the digest alone.
 | CLI v1.0.129 ARM64 artifact | Release asset digest, extracted binary digest and ELF64/AArch64 metadata matched. | Signed/immutable provenance and license acceptance; binary was not executed. |
 | Empty mode and synthetic auth | Configuration explicitly selects `ModeEmpty`, empty non-nil tool allowlist, no inherited runtime environment, logged-in-user auth off, and a synthetic-only token callback. | No CLI session was created; SDK defaults do not enforce OS isolation. |
 | Provider-neutral protocol | Focused Go tests cover strict fields, malformed/oversized frames, Auto unknown-processor deny/allow, correlation, cross-profile and credential-generation substitution, unknown outcomes, optional attribution/usage and safe errors. | Protocol is not wired to `app.App` or a production broker/adapter IPC channel. |
+| SDK turn execution | `ExecuteTurn` compiles against the pinned SDK session; fake-session tests cover one-turn dispatch, Auto policy, response correlation, cancellation/abort and invalid output. | A real SDK session has not run. Session creation, authenticated IPC, isolation, credentials, operation-level egress and actual model response validation remain unimplemented. |
 | Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
 | Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |
 | Local race instrumentation | Normal and non-race harness tests run successfully. | Gaia currently rejects Go race binaries with `ThreadSanitizer: unsupported VMA range`; no local race result is claimed. Fresh hosted Linux race CI is the alternate evidence route. |

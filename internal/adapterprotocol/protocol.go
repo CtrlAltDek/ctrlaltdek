@@ -151,6 +151,17 @@ func DecodeResponse(data []byte, req Request) (Response, error) {
 }
 
 func ValidateRequest(req Request, now time.Time) error {
+	if err := validateRequestContract(req); err != nil {
+		return err
+	}
+	deadline := time.UnixMilli(req.DeadlineUnixMS)
+	if !deadline.After(now) || deadline.After(now.Add(MaxDeadline)) {
+		return schema.Errf("deadlineUnixMs", "deadline must be in the next five minutes")
+	}
+	return nil
+}
+
+func validateRequestContract(req Request) error {
 	if req.Version != Version {
 		return schema.Errf("version", "unsupported protocol version")
 	}
@@ -160,9 +171,8 @@ func ValidateRequest(req Request, now time.Time) error {
 	if !validID(req.ProfileID) || !validID(req.ProcessorID) || !validID(req.CredentialGeneration) {
 		return schema.Errf("request", "invalid profile, processor or credential-generation binding")
 	}
-	deadline := time.UnixMilli(req.DeadlineUnixMS)
-	if req.DeadlineUnixMS <= 0 || !deadline.After(now) || deadline.After(now.Add(MaxDeadline)) {
-		return schema.Errf("deadlineUnixMs", "deadline must be in the next five minutes")
+	if req.DeadlineUnixMS <= 0 {
+		return schema.Errf("deadlineUnixMs", "invalid deadline")
 	}
 	switch req.ModelPolicy {
 	case ModelAuto:
@@ -200,8 +210,8 @@ func ValidateRequest(req Request, now time.Time) error {
 }
 
 func ValidateResponse(req Request, resp Response) error {
-	if err := ValidateRequest(req, time.Now()); err != nil {
-		return schema.Errf("request", "invalid or expired request contract")
+	if err := validateRequestContract(req); err != nil {
+		return schema.Errf("request", "invalid request contract")
 	}
 	if resp.Version != Version {
 		return schema.Errf("version", "unsupported protocol version")
@@ -215,6 +225,9 @@ func ValidateResponse(req Request, resp Response) error {
 	}
 	switch resp.Outcome {
 	case OutcomeCompleted:
+		if !time.UnixMilli(req.DeadlineUnixMS).After(time.Now()) {
+			return schema.Errf("response", "completed result arrived after deadline")
+		}
 		if resp.ErrorCode != "" {
 			return schema.Errf("errorCode", "must be empty for a completed response")
 		}

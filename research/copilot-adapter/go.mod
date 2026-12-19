@@ -4,7 +4,12 @@ go 1.27.3
 
 toolchain go1.27.5
 
-require github.com/microsoft/copilot-sdk/go/v2 v2.0.16
+require (
+	github.com/ctrlaltdek/ctrlaltdek v0.0.0
+	github.com/microsoft/copilot-sdk/go/v2 v2.0.16
+)
+
+replace github.com/ctrlaltdek/ctrlaltdek => ../..
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

@@ -155,6 +155,23 @@ func TestDecodeResponseRejectsUnknownFieldsWithoutEchoingSecrets(t *testing.T) {
 	}
 }
 
+func TestExpiredRequestAllowsUnknownButNotLateResult(t *testing.T) {
+	req := testRequest(time.Now())
+	req.DeadlineUnixMS = time.Now().Add(-time.Second).UnixMilli()
+	unknown := testResponse(req, OutcomeUnknown)
+	wire, err := EncodeResponse(req, unknown)
+	if err != nil {
+		t.Fatalf("cannot report ambiguous timeout: %v", err)
+	}
+	if _, err := DecodeResponse(wire, req); err != nil {
+		t.Fatalf("cannot decode ambiguous timeout: %v", err)
+	}
+	completed := withResult(testResponse(req, OutcomeCompleted), `{}`)
+	if _, err := EncodeResponse(req, completed); err == nil {
+		t.Fatal("late successful result accepted")
+	}
+}
+
 func withResult(resp Response, result string) Response {
 	resp.ResultJSON = result
 	return resp
