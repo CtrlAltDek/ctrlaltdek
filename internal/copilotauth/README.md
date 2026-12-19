@@ -94,9 +94,25 @@ itself experimental and not approved for production. The native OS vault is
 deliberately rejected: its timed-out calls can complete asynchronously, so a
 write cannot safely serve as the lifecycle's durable transition. Fix and verify
 that behavior before supporting native custody. Fixture vaults accept only
-in-package synthetic providers. Trusted wiring must ensure the binding's
-profile corresponds to the selected local vault; this package cannot inspect
-that vault's private profile binding.
+in-package synthetic providers. A local manager rejects a profile ID that does
+not match the vault's immutable profile.
+
+Active credential records carry an opaque random generation persisted alongside
+the token pair. `Prepare` refreshes if necessary and returns the generation
+without exposing a token; `WithBoundAccess` releases only the exact current,
+unexpired generation and never refreshes. Thus refresh requires a new
+authorization. Version 1 records without a generation are rejected, not
+silently upgraded. The manager's process lock serializes its own access and
+revocation, but the broker must independently serialize current policy and
+consent checks with delivery. These APIs are not wired to live inference.
+
+The local vault locks after an ambiguous commit error, but its test suite shows
+that reopening can recover the newly written snapshot after that error. The
+credential manager currently has no durable external uncertainty marker to
+distinguish that case after restart. An old valid snapshot can also be restored
+without an independent rollback anchor. Generation persistence alone therefore
+does not establish the required crash, ambiguous-commit or rollback guarantees;
+do not enable real credentials on this basis.
 
 ### Linux native custody: blocked
 
@@ -170,17 +186,19 @@ possession is a capability, not identity or isolation proof. A successful
 write cannot be recalled, and cancellation or revocation racing an already
 commenced write cannot guarantee that no bytes reach the peer.
 
-The lifecycle also does not currently bind an authoritative credential
-generation: `WithAccess` can refresh a pair without exposing its generation.
-Consequently, copying the request's generation into a callback would not
-establish that the delivered token matches it. The SDK callback supplies host,
-reason and optional session ID, but no cancellation context; the adapter must
-bind it to the enclosing session lifetime.
+The experimental `ServeBoundHandoff` connects `WithBoundAccess` to the same
+bounded channel, and `RunBoundAutoSession` connects it to the SDK token callback.
+Only synthetic tests exercise this path; it is not wired into the live broker.
+The trusted authorizer must hold current policy and consent authority through
+the synchronous release call, serialize revocation with that call, and never
+retain or invoke the release callback asynchronously. The channel rejects
+subsequent sends but cannot enforce the authorizer's lock discipline.
+The SDK callback supplies host, reason and optional session ID, but no
+cancellation context; the adapter must bind it to the enclosing session lifetime.
 
-No live source is connected: the lifecycle has no authoritative generation,
-and the fixture callback is not the broker's policy, consent or revocation
-enforcement. Live integration would need durable generation changes on refresh,
-unique request IDs across channels and restart, independently restricted
+No live source is connected: the fixture callback is not the broker's policy,
+consent or revocation enforcement. Live integration would need generation
+uncertainty/recovery protection, unique request IDs across channels and restart, independently restricted
 endpoint ownership, serialization of delivery against revocation, secure
 custody, and further concurrency, crash and cross-process tests. The SDK
 runtime receives the token and may retain it; Go cannot ensure erasure. The

@@ -31,3 +31,94 @@ func TestSyntheticHandoffUsesTrustedBrokerGeneration(t *testing.T) {
 		t.Fatal("mismatched generation accepted")
 	}
 }
+
+func TestBoundHandoffRechecksAuthorityAndGeneration(t *testing.T) {
+	manager, _, _, now := setup(t)
+	*now = time.Now().UTC()
+	if err := manager.Acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	generation, _, err := manager.Prepare(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := adapterprotocol.Request{Version: adapterprotocol.Version, RequestID: "request-12345678",
+		ProfileID: manager.binding.Profile, ProcessorID: "processor-123", CredentialGeneration: generation,
+		DeadlineUnixMS: time.Now().Add(time.Minute).UnixMilli(), ModelPolicy: adapterprotocol.ModelFixed,
+		ModelID: "synthetic", UnknownProcessorPolicy: adapterprotocol.DenyUnknownProcessor,
+		PayloadJSON: `{}`, MaxOutputBytes: 16}
+	broker, peer := net.Pipe()
+	done := make(chan error, 1)
+	var attempts int
+	go func() {
+		done <- ServeBoundHandoff(t.Context(), broker, req, manager,
+			func(_ context.Context, a adapterprotocol.CredentialAttempt, release func() error) error {
+				attempts++
+				if a.CredentialGeneration != generation || a.RequestID != req.RequestID ||
+					a.ProfileID != req.ProfileID || a.ProcessorID != req.ProcessorID ||
+					a.ExpiresUnixMS <= time.Now().Add(time.Hour).UnixMilli() {
+					t.Error("authorization binding is incorrect")
+				}
+				if attempts == 2 {
+					return ErrUnavailable
+				}
+				return release()
+			})
+	}()
+	client, err := adapterprotocol.NewCredentialClient(t.Context(), peer, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if token, _, err := client.Get("github.com", "initial"); err != nil || token != "access-one" {
+		t.Fatal("authorized generation was not delivered")
+	}
+	if token, _, err := client.Get("github.com", "refresh"); err == nil || token != "" {
+		t.Fatal("revoked policy delivered a credential")
+	}
+	if <-done == nil || attempts != 2 {
+		t.Fatal("per-delivery denial was not observed")
+	}
+}
+
+func TestBoundHandoffRejectsStaleGeneration(t *testing.T) {
+	manager, _, _, now := setup(t)
+	*now = time.Now().UTC()
+	if err := manager.Acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	generation, _, err := manager.Prepare(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(7 * time.Hour)
+	next, _, err := manager.Prepare(t.Context())
+	if err != nil || next == generation {
+		t.Fatal("credential was not refreshed")
+	}
+	req := adapterprotocol.Request{Version: adapterprotocol.Version, RequestID: "request-12345678",
+		ProfileID: manager.binding.Profile, ProcessorID: "processor-123", CredentialGeneration: generation,
+		DeadlineUnixMS: time.Now().Add(time.Minute).UnixMilli(), ModelPolicy: adapterprotocol.ModelFixed,
+		ModelID: "synthetic", UnknownProcessorPolicy: adapterprotocol.DenyUnknownProcessor,
+		PayloadJSON: `{}`, MaxOutputBytes: 16}
+	broker, peer := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeBoundHandoff(t.Context(), broker, req, manager,
+			func(context.Context, adapterprotocol.CredentialAttempt, func() error) error {
+				t.Error("stale generation reached authorization")
+				return nil
+			})
+	}()
+	client, err := adapterprotocol.NewCredentialClient(t.Context(), peer, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if token, _, err := client.Get("github.com", "initial"); err == nil || token != "" {
+		t.Fatal("stale generation was delivered")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("stale generation was accepted")
+	}
+}
