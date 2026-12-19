@@ -1,6 +1,7 @@
 package adapterprotocol
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -266,6 +267,7 @@ func TestSyntheticCredentialClientRejectsSubstitutedResponse(t *testing.T) {
 			done <- err
 			return
 		}
+
 		var request credentialRequest
 		if err := json.Unmarshal(raw, &request); err != nil {
 			done <- err
@@ -286,5 +288,42 @@ func TestSyntheticCredentialClientRejectsSubstitutedResponse(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCredentialChannelRejectsInvalidDelivery(t *testing.T) {
+	cases := map[string]struct {
+		token  []byte
+		expiry time.Time
+	}{
+		"empty":     {nil, time.Now().Add(2 * time.Hour)},
+		"control":   {[]byte("synthetic\nvalue"), time.Now().Add(2 * time.Hour)},
+		"oversized": {bytes.Repeat([]byte("x"), maxCredentialBytes+1), time.Now().Add(2 * time.Hour)},
+		"expired":   {[]byte("synthetic-value"), time.Now().Add(time.Minute)},
+		"too-long":  {[]byte("synthetic-value"), time.Now().Add(25 * time.Hour)},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			broker, peer := net.Pipe()
+			req := testRequest(time.Now())
+			done := make(chan error, 1)
+			go func() {
+				done <- ServeCredentials(t.Context(), broker, req, req.CredentialGeneration,
+					func(_ context.Context, _ CredentialAttempt, send func([]byte, time.Time) error) error {
+						return send(tc.token, tc.expiry)
+					})
+			}()
+			client, err := NewCredentialClient(t.Context(), peer, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if token, _, err := client.Get("github.com", "initial"); err == nil || token != "" {
+				t.Fatal("invalid credential was released")
+			}
+			if err := <-done; err == nil {
+				t.Fatal("invalid delivery was reported as successful")
+			}
+		})
 	}
 }

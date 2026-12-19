@@ -14,11 +14,12 @@ import (
 
 const (
 	SyntheticCredential = "synthetic-invalid-not-a-credential"
-	maxCredentialFrame  = 4096
+	maxCredentialFrame  = 16 << 10
+	maxCredentialBytes  = 8192
 	maxCredentialCalls  = 8
 )
 
-var errCredential = errors.New("synthetic credential handoff denied")
+var errCredential = errors.New("credential handoff denied")
 var credentialLimits = schema.Limits{MaxBytes: maxCredentialFrame, MaxDepth: 4, MaxTokens: 48}
 
 // CredentialAttempt is the broker's independently checked delivery binding.
@@ -54,17 +55,33 @@ func validCredentialRequest(w credentialRequest, req Request, sequence uint64) b
 	return w.CredentialAttempt == expected
 }
 
-// ServeSyntheticCredentials owns one private capability channel. The request
-// and generation must come independently from trusted broker configuration;
-// authorize must honor its context and recheck current authority for every
-// individual delivery.
-// Only the fixed synthetic value can be delivered by this implementation.
 func ServeSyntheticCredentials(ctx context.Context, conn net.Conn, req Request, generation string, authorize func(context.Context, CredentialAttempt) error) error {
+	if authorize == nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return errCredential
+	}
+	return ServeCredentials(ctx, conn, req, generation, func(ctx context.Context, attempt CredentialAttempt, send func([]byte, time.Time) error) error {
+		expiry := time.Now().Add(2 * time.Hour)
+		attempt.ExpiresUnixMS = expiry.UnixMilli()
+		if authorize(ctx, attempt) != nil {
+			return errCredential
+		}
+		return send([]byte(SyntheticCredential), expiry)
+	})
+}
+
+// ServeCredentials owns a private capability channel. deliver must be trusted
+// broker code and keep current authorization valid through its synchronous
+// send call; possession of the channel alone is not authorization. The
+// request and generation must originate independently from broker state.
+func ServeCredentials(ctx context.Context, conn net.Conn, req Request, generation string, deliver func(context.Context, CredentialAttempt, func([]byte, time.Time) error) error) error {
 	if conn == nil {
 		return errCredential
 	}
 	defer conn.Close()
-	if ctx == nil || authorize == nil || generation != req.CredentialGeneration ||
+	if ctx == nil || deliver == nil || generation != req.CredentialGeneration ||
 		ValidateRequest(req, time.Now()) != nil || ctx.Err() != nil {
 		return errCredential
 	}
@@ -93,39 +110,91 @@ func ServeSyntheticCredentials(ctx context.Context, conn net.Conn, req Request, 
 			!time.Now().Before(time.UnixMilli(req.DeadlineUnixMS)) {
 			return errCredential
 		}
-		delivery := request.CredentialAttempt
-		delivery.ExpiresUnixMS = time.Now().Add(2 * time.Hour).UnixMilli()
-		if authorize(ctx, delivery) != nil || ctx.Err() != nil ||
-			!time.Now().Before(time.UnixMilli(req.DeadlineUnixMS)) {
-			return errCredential
+		var mu sync.Mutex
+		open, attempted, sent := true, false, false
+		var sendErr error
+		send := func(token []byte, expiry time.Time) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !open || attempted {
+				sendErr = errCredential
+				return errCredential
+			}
+			attempted = true
+			if !validCredentialToken(token) || ctx.Err() != nil ||
+				!time.Now().Before(time.UnixMilli(req.DeadlineUnixMS)) ||
+				!validCredentialExpiry(expiry) {
+				sendErr = errCredential
+				return errCredential
+			}
+			responseRequest := request
+			responseRequest.ExpiresUnixMS = expiry.UnixMilli()
+			response, err := json.Marshal(credentialResponse{Request: responseRequest, Token: string(token)})
+			if err == nil {
+				err = writeFrame(conn, response)
+			}
+			clear(response)
+			if err != nil || ctx.Err() != nil {
+				sendErr = errCredential
+				return errCredential
+			}
+			sent = true
+			return nil
 		}
-		request.ExpiresUnixMS = delivery.ExpiresUnixMS
-		raw, err = json.Marshal(credentialResponse{Request: request, Token: SyntheticCredential})
-		if err != nil {
-			return errCredential
-		}
-		err = writeFrame(conn, raw)
-		clear(raw)
-		if err != nil || ctx.Err() != nil {
+		err = deliver(ctx, request.CredentialAttempt, send)
+		mu.Lock()
+		open = false
+		wasSent := sent
+		writeErr := sendErr
+		mu.Unlock()
+		if err != nil || writeErr != nil || !wasSent || ctx.Err() != nil {
 			return errCredential
 		}
 	}
 	return nil
 }
 
-// SyntheticCredentialClient binds callbacks to a single request and channel.
-// Closing the context or client terminates pending I/O and prevents reuse.
-type SyntheticCredentialClient struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	conn   net.Conn
-	req    Request
-	mu     sync.Mutex
-	seq    uint64
-	once   sync.Once
+func validCredentialToken(token []byte) bool {
+	if len(token) == 0 || len(token) > maxCredentialBytes {
+		return false
+	}
+	for _, c := range token {
+		if c < 33 || c > 126 || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
-func NewSyntheticCredentialClient(ctx context.Context, conn net.Conn, req Request) (*SyntheticCredentialClient, error) {
+func validCredentialExpiry(expiry time.Time) bool {
+	now := time.Now()
+	return expiry.After(now.Add(time.Hour)) && !expiry.After(now.Add(24*time.Hour))
+}
+
+// CredentialClient binds callbacks to a single request and channel.
+// Closing the context or client terminates pending I/O and prevents reuse.
+type CredentialClient struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
+	conn          net.Conn
+	req           Request
+	mu            sync.Mutex
+	seq           uint64
+	once          sync.Once
+	syntheticOnly bool
+}
+
+func NewSyntheticCredentialClient(ctx context.Context, conn net.Conn, req Request) (*CredentialClient, error) {
+	return newCredentialClient(ctx, conn, req, true)
+}
+
+// NewCredentialClient accepts a broker-delivered token over a private channel.
+// The caller remains responsible for confining and authenticating the peer.
+func NewCredentialClient(ctx context.Context, conn net.Conn, req Request) (*CredentialClient, error) {
+	return newCredentialClient(ctx, conn, req, false)
+}
+
+func newCredentialClient(ctx context.Context, conn net.Conn, req Request, syntheticOnly bool) (*CredentialClient, error) {
 	if conn == nil {
 		return nil, errCredential
 	}
@@ -135,18 +204,18 @@ func NewSyntheticCredentialClient(ctx context.Context, conn net.Conn, req Reques
 		return nil, errCredential
 	}
 	ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(req.DeadlineUnixMS))
-	c := &SyntheticCredentialClient{ctx: ctx, cancel: cancel, conn: conn, req: req}
+	c := &CredentialClient{ctx: ctx, cancel: cancel, conn: conn, req: req, syntheticOnly: syntheticOnly}
 	context.AfterFunc(ctx, func() { _ = conn.Close() })
 	return c, nil
 }
 
-func (c *SyntheticCredentialClient) Close() error {
+func (c *CredentialClient) Close() error {
 	c.once.Do(func() { c.cancel(); _ = c.conn.Close() })
 	return nil
 }
 
-// Get returns only the fixed synthetic token and its absolute expiry.
-func (c *SyntheticCredentialClient) Get(host, reason string) (string, time.Time, error) {
+// Get returns a validated token and its absolute expiry.
+func (c *CredentialClient) Get(host, reason string) (string, time.Time, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ctx.Err() != nil || !time.Now().Before(time.UnixMilli(c.req.DeadlineUnixMS)) || c.seq >= maxCredentialCalls {
@@ -176,9 +245,10 @@ func (c *SyntheticCredentialClient) Get(host, reason string) (string, time.Time,
 	clear(raw)
 	expiry := time.UnixMilli(response.Request.ExpiresUnixMS)
 	response.Request.ExpiresUnixMS = 0
-	if err != nil || response.Request != request || response.Token != SyntheticCredential ||
+	if err != nil || response.Request != request || !validCredentialToken([]byte(response.Token)) ||
+		(c.syntheticOnly && response.Token != SyntheticCredential) ||
 		c.ctx.Err() != nil || !time.Now().Before(time.UnixMilli(c.req.DeadlineUnixMS)) ||
-		!expiry.After(time.Now().Add(time.Hour)) || expiry.After(time.Now().Add(2*time.Hour)) {
+		!validCredentialExpiry(expiry) {
 		_ = c.Close()
 		return "", time.Time{}, errCredential
 	}

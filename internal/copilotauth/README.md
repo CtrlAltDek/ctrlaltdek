@@ -186,9 +186,14 @@ possession is a capability, not identity or isolation proof. A successful
 write cannot be recalled, and cancellation or revocation racing an already
 commenced write cannot guarantee that no bytes reach the peer.
 
-The lifecycle now exposes `Prepare` and `WithBoundAccess` for a durable
-generation, but the synthetic callback channel is not connected to them. The
-SDK callback supplies host, reason and optional session ID, but no
+The experimental `ServeBoundHandoff` connects `WithBoundAccess` to the same
+bounded channel, and `RunBoundAutoSession` connects it to the SDK token callback.
+Only synthetic tests exercise this path; it is not wired into the live broker.
+The trusted authorizer must hold current policy and consent authority through
+the synchronous release call, serialize revocation with that call, and never
+retain or invoke the release callback asynchronously. The channel rejects
+subsequent sends but cannot enforce the authorizer's lock discipline.
+The SDK callback supplies host, reason and optional session ID, but no
 cancellation context; the adapter must bind it to the enclosing session lifetime.
 
 No live source is connected: the fixture callback is not the broker's policy,

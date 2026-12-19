@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	copilot "github.com/microsoft/copilot-sdk/go/v2"
@@ -151,5 +152,39 @@ func TestRunAutoSessionDoesNotSendAfterCreationCancellation(t *testing.T) {
 	resp, err := runAutoSession(ctx, client, SyntheticTokenProvider, turnRequest())
 	if err != nil || resp.ErrorCode != "cancelled" || session.sendCalls != 0 || client.stops != 1 {
 		t.Fatal("cancelled session dispatched a turn or was not stopped")
+	}
+}
+
+func TestBoundSessionUsesAuthorizedChannel(t *testing.T) {
+	req := turnRequest()
+	broker, peer := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- adapterprotocol.ServeCredentials(t.Context(), broker, req, req.CredentialGeneration,
+			func(_ context.Context, a adapterprotocol.CredentialAttempt, send func([]byte, time.Time) error) error {
+				if a.Reason != "initial" || a.CredentialGeneration != req.CredentialGeneration {
+					return errors.New("unexpected binding")
+				}
+				return send([]byte("test-access-value"), time.Now().Add(2*time.Hour))
+			})
+	}()
+	session := &fakeTurnSession{send: func(context.Context, copilot.MessageOptions) (*copilot.SessionEvent, error) {
+		return &copilot.SessionEvent{Data: &copilot.AssistantMessageData{Content: `{"ok":true}`}}, nil
+	}}
+	client := &fakeSessionClient{createFunc: func(_ context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
+		got, err := options.GitHub.TokenProvider(copilot.GitHubTokenProviderArgs{
+			Host: "github.com", Reason: copilot.GitHubTokenRequestReasonInitial,
+		})
+		if err != nil || got == nil || got.Token == nil || got.Token.AccessToken != "test-access-value" {
+			t.Fatal("broker callback did not deliver the authorized test credential")
+		}
+		return session, nil
+	}}
+	resp, err := runCredentialAutoSession(t.Context(), client, peer, req, false)
+	if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted || client.stops != 1 {
+		t.Fatal("bound session failed")
+	}
+	if err := <-done; err != nil {
+		t.Fatal("credential handoff did not complete")
 	}
 }

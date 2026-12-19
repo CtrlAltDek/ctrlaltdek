@@ -36,6 +36,22 @@ func RunSyntheticAutoSession(ctx context.Context, client *copilot.Client, creden
 }
 
 func runSyntheticAutoSession(ctx context.Context, client sessionClient, credential net.Conn, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+	return runCredentialAutoSession(ctx, client, credential, req, true)
+}
+
+// RunBoundAutoSession uses a broker-authorized credential channel. The caller
+// must establish confinement and broker authorization before starting the SDK.
+func RunBoundAutoSession(ctx context.Context, client *copilot.Client, credential net.Conn, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+	if client == nil {
+		if credential != nil {
+			_ = credential.Close()
+		}
+		return adapterprotocol.Response{}, errors.New("provider client unavailable")
+	}
+	return runCredentialAutoSession(ctx, sdkSessionClient{client}, credential, req, false)
+}
+
+func runCredentialAutoSession(ctx context.Context, client sessionClient, credential net.Conn, req adapterprotocol.Request, syntheticOnly bool) (adapterprotocol.Response, error) {
 	if ctx == nil || adapterprotocol.ValidateRequest(req, time.Now()) != nil {
 		if credential != nil {
 			_ = credential.Close()
@@ -45,7 +61,13 @@ func runSyntheticAutoSession(ctx context.Context, client sessionClient, credenti
 	}
 	sessionCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(req.DeadlineUnixMS))
 	defer cancel()
-	channel, err := adapterprotocol.NewSyntheticCredentialClient(sessionCtx, credential, req)
+	var channel *adapterprotocol.CredentialClient
+	var err error
+	if syntheticOnly {
+		channel, err = adapterprotocol.NewSyntheticCredentialClient(sessionCtx, credential, req)
+	} else {
+		channel, err = adapterprotocol.NewCredentialClient(sessionCtx, credential, req)
+	}
 	if err != nil {
 		client.forceStop()
 		return adapterprotocol.Response{}, errors.New("credential channel unavailable")
@@ -55,7 +77,7 @@ func runSyntheticAutoSession(ctx context.Context, client sessionClient, credenti
 		token, expiry, err := channel.Get(args.Host, string(args.Reason))
 		remaining := int64(time.Until(expiry) / time.Second)
 		if err != nil || sessionCtx.Err() != nil || remaining <= 3600 {
-			return nil, errors.New("synthetic credential unavailable")
+			return nil, errors.New("credential unavailable")
 		}
 		return copilot.GitHubTokenResult(&copilot.GitHubToken{AccessToken: token, ExpiresIn: remaining}), nil
 	}
