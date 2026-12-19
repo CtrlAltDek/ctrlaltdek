@@ -327,3 +327,83 @@ func TestCredentialChannelRejectsInvalidDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestSyntheticClientRejectsGeneralChannelCredential(t *testing.T) {
+	broker, peer := net.Pipe()
+	req := testRequest(time.Now())
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeCredentials(t.Context(), broker, req, req.CredentialGeneration,
+			func(_ context.Context, _ CredentialAttempt, send func([]byte, time.Time) error) error {
+				return send([]byte("different-test-value"), time.Now().Add(2*time.Hour))
+			})
+	}()
+	client, err := NewSyntheticCredentialClient(t.Context(), peer, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if token, _, err := client.Get("github.com", "initial"); err == nil || token != "" {
+		t.Fatal("synthetic client accepted a different credential")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCredentialChannelRejectsLateAndRepeatedSends(t *testing.T) {
+	t.Run("late", func(t *testing.T) {
+		broker, peer := net.Pipe()
+		req := testRequest(time.Now())
+		done := make(chan error, 1)
+		saved := make(chan func([]byte, time.Time) error, 1)
+		go func() {
+			done <- ServeCredentials(t.Context(), broker, req, req.CredentialGeneration,
+				func(_ context.Context, _ CredentialAttempt, send func([]byte, time.Time) error) error {
+					saved <- send
+					return nil
+				})
+		}()
+		client, err := NewCredentialClient(t.Context(), peer, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if token, _, err := client.Get("github.com", "initial"); err == nil || token != "" {
+			t.Fatal("delivery without a synchronous send succeeded")
+		}
+		if err := <-done; err == nil {
+			t.Fatal("missing synchronous send was accepted")
+		}
+		send := <-saved
+		if err := send([]byte("test-value"), time.Now().Add(2*time.Hour)); err == nil {
+			t.Fatal("late send was accepted")
+		}
+	})
+	t.Run("repeated", func(t *testing.T) {
+		broker, peer := net.Pipe()
+		req := testRequest(time.Now())
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeCredentials(t.Context(), broker, req, req.CredentialGeneration,
+				func(_ context.Context, _ CredentialAttempt, send func([]byte, time.Time) error) error {
+					if err := send([]byte("test-value"), time.Now().Add(2*time.Hour)); err != nil {
+						return err
+					}
+					_ = send([]byte("second-value"), time.Now().Add(2*time.Hour))
+					return nil
+				})
+		}()
+		client, err := NewCredentialClient(t.Context(), peer, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if token, _, err := client.Get("github.com", "initial"); err != nil || token != "test-value" {
+			t.Fatal("first send failed")
+		}
+		if err := <-done; err == nil {
+			t.Fatal("repeated send was accepted")
+		}
+	})
+}

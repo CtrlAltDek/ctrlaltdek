@@ -246,7 +246,7 @@ func (c *CredentialClient) Get(host, reason string) (string, time.Time, error) {
 	expiry := time.UnixMilli(response.Request.ExpiresUnixMS)
 	response.Request.ExpiresUnixMS = 0
 	if err != nil || response.Request != request || !validCredentialToken([]byte(response.Token)) ||
-		(c.syntheticOnly && response.Token != SyntheticCredential) ||
+		(c.syntheticOnly && (response.Token != SyntheticCredential || expiry.After(time.Now().Add(2*time.Hour)))) ||
 		c.ctx.Err() != nil || !time.Now().Before(time.UnixMilli(c.req.DeadlineUnixMS)) ||
 		!validCredentialExpiry(expiry) {
 		_ = c.Close()
