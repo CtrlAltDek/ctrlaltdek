@@ -1,0 +1,11 @@
+flowchart LR
+    S["Registered sources"] --> B["Broker: policy, consent, classification"]
+    B -->|"approved projection"| W["Agent worker: zero egress, no credentials"]
+    W <-->|"versioned typed inference protocol"| A["Provider adapter: Copilot SDK + CLI"]
+    B -->|"just-in-time token callback"| A
+    A -->|"kernel-confined only"| E["Broker-controlled egress enforcement"]
+    E -->|"operation-scoped route"| G["GitHub Copilot services"]
+    G -. "Auto may select downstream processor" .-> M["Underlying provider (may be unknown)"]
+    A -->|"bounded, untrusted output"| W
+    W --> B
+    B --> R["Strict result validation, audit, view/proposal services"]

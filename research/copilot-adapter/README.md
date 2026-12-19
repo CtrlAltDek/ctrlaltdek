@@ -1,0 +1,60 @@
+# Isolated provider-adapter synthetic harness
+
+This is an offline research module, not a live provider integration. It pins
+the Copilot Go SDK at v2.0.16 and constructs `ModeEmpty`, token-provider,
+HTTP request-handler and WebSocket-handler configuration using synthetic
+values and an ephemeral loopback endpoint. It deliberately does not call
+`copilot.NewClient`, `Client.Start`, or spawn the CLI.
+
+Run the bounded unit tests from this directory:
+
+```sh
+go test ./...
+go test -race ./...
+```
+
+The root `internal/adapterprotocol` package defines the provider-neutral,
+versioned broker/adapter frame. It has strict bounded decoding, correlation,
+profile/processor/credential-generation binding, explicit model Auto policy,
+bounded JSON payloads, and closed error/outcome and usage/attribution fields.
+No token, URL, tool definition, grant or filesystem path is present in that
+frame. Unknown or cancelled outcomes carry no partial result and must not be
+retried automatically. The codec is not an authorization mechanism: only a
+broker-validated transfer over a separately authenticated channel may create
+an authorized request. Such a channel is not implemented here.
+
+The harness's `PolicyTransport` is intentionally synthetic: direct HTTP only
+to a loopback IP literal and explicit port, exact operation paths/methods,
+operation grants, no redirects, no proxy/environment fallback, and strict
+request/response body limits. It rejects credential-bearing headers. The
+SDK's inference callback does not mediate authentication, refresh, model
+discovery or telemetry; this test transport is not proof of complete runtime
+egress or data-transfer control. Enterprise proxy behavior is not implemented.
+
+The CLI v1.0.129 Linux ARM64 release asset digest checked during research was
+`cf54443fc1a324fa72eb1a5a94f22f622252b54bf43af7c9d8e892f155ea6701`; the
+extracted executable digest was
+`c32e59c1b1b881c8110b4fd6a80d3cb0069374a5f21741fb6e0fe75fa8016d71`.
+The binary is not included here. Its upstream release is mutable, has no
+independently verified signed provenance in this research, and has a separate
+license. Do not execute or redistribute it based on the digest alone.
+
+## Evidence matrix
+
+| Property | Result | What remains unproven |
+|---|---|---|
+| SDK v2.0.16 pin | Go module and `go.sum` pinned; module checksum matches the recorded upstream tag evidence. | Independent source audit and compatibility with future SDK/CLI updates. |
+| CLI v1.0.129 ARM64 artifact | Release asset digest, extracted binary digest and ELF64/AArch64 metadata matched. | Signed/immutable provenance and license acceptance; binary was not executed. |
+| Empty mode and synthetic auth | Configuration explicitly selects `ModeEmpty`, empty non-nil tool allowlist, no inherited runtime environment, logged-in-user auth off, and a synthetic-only token callback. | No CLI session was created; SDK defaults do not enforce OS isolation. |
+| Provider-neutral protocol | Focused Go tests cover strict fields, malformed/oversized frames, Auto unknown-processor deny/allow, correlation, cross-profile and credential-generation substitution, unknown outcomes, optional attribution/usage and safe errors. | Protocol is not wired to `app.App` or a production broker/adapter IPC channel. |
+| Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
+| Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |
+| Local race instrumentation | Normal and non-race harness tests run successfully. | Gaia currently rejects Go race binaries with `ThreadSanitizer: unsupported VMA range`; no local race result is claimed. Fresh hosted Linux race CI is the alternate evidence route. |
+| Auto and usage attribution | Public SDK types expose some resolution and usage facts after dispatch; protocol treats them as advisory. | Actual Auto selection, provider identity, entitlement, billing, token refresh and live upstream behavior. |
+| Gaia resources | Linux ARM64 host identified; cgroup v2 lacks the memory controller. | Runtime startup, idle/peak memory, CPU, latency and cancellation benchmarks are blocked. No runtime was launched and no estimate is reported. |
+
+No OAuth app, real credential, source data, live inference, external vault,
+deployment, listener, host security configuration or network policy was used
+or changed. The live runner remains disabled. See
+[ADR 0003](../../docs/adr/0003-agent-transport.md) and the associated
+[threat model](../../docs/THREAT-MODEL.md) for all remaining acceptance gates.

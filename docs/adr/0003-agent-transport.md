@@ -1,8 +1,9 @@
 # ADR 0003 — Agent transport and the Copilot adapter
 
 Status: **accepted for the simulated adapter only** (December 2026).
-**Proposed revision** for outbound integration, 18 December 2026. Live transport
-remains disabled. This does not approve credentials, installs, billing or tests.
+**Proposed isolated provider-adapter research**, 19 December 2026. Live transport
+remains disabled. This does not approve real credentials, an OAuth application,
+billing, deployment changes or live tests.
 
 ## Context
 
@@ -40,6 +41,227 @@ was verified. This does **not** exclude other documented subscription-backed
 transports or future versions. Reopen this route only with evidence for the
 entire supported flow, including discovery, authentication, renewal, mandatory
 policy and telemetry, under unchanged isolation. No private API emulation.
+
+## Versioned upstream evidence and revised scope
+
+The v2.0.15 / CLI 1.0.128 finding above is preserved as-is and remains valid for
+its tested conditions. It is not a general impossibility result. The following
+newer public interfaces justify a new, offline-only experiment; none proves the
+complete authentication or network path is mediable.
+
+| Artifact | Pinned identity and provenance | Compatibility / limitation |
+|---|---|---|
+| Microsoft Copilot Go SDK | `github.com/microsoft/copilot-sdk/go/v2@v2.0.16`, tag commit `14faabdd6c979854d1302eb4468a48efbfb810c4`; Go module checksum `h1:T8RSbUSuagzEzJZJ36+WQ5w04itMaMjsgkmwis4b4lk=` and go.mod checksum `h1:ViVeY48/wXNIbs0Uukj9lSbZQ/9/nobLX0yA3SEA2+o=` | SDK declares Go 1.26+; repository toolchain 1.27.5 is compatible. This is a Go API dependency, not an isolation boundary. |
+| Copilot CLI runtime | Release/tag `v1.0.129`, commit `cc9d08e44b36bf16a0a9b157e817d488cd10262d`; Linux ARM64 asset `copilot-linux-arm64.tar.gz`, 182,604,262 bytes, SHA-256 `cf54443fc1a324fa72eb1a5a94f22f622252b54bf43af7c9d8e892f155ea6701`; extracted executable SHA-256 `c32e59c1b1b881c8110b4fd6a80d3cb0069374a5f21741fb6e0fe75fa8016d71`, ELF64/AArch64 | SDK tag `v2.0.16` pins `copilotCliVersion` to `1.0.129`; the matching Linux ARM64 release exists. The release API reports `immutable:false`; the asset digest is publisher metadata, not an independently signed provenance statement. The CLI has a separate license; do not embed it in the core. |
+
+The SDK offers `ModeEmpty`, session-scoped `GitHubTokenProvider`, experimental
+`NetworkConfig` callbacks with `NetworkScopeRuntime`, and a
+`CopilotRequestHandler` for inference HTTP/SSE/WebSocket. Auto is selected with
+the explicit model policy `"auto"`. `ModeEmpty` is only a configuration
+default: every session must explicitly set `AvailableTools` (an empty,
+non-nil list means none), and the mode can be configured back into features.
+It also requires explicit per-tenant state storage. The Go SDK's
+`SpawnedStdioConnection.Env` can replace inherited runtime environment, but the
+SDK adds its own fields; a trusted launcher must still sanitize the process
+environment and filesystem. None of these options supplies OS confinement.
+
+Important limitations found in the pinned source:
+
+- The token callback is experimental and returns a raw access token to the
+  runtime. It is session-scoped and distinguishes initial/refresh requests,
+  but GitHub refresh-token custody and renewal remain the application's job.
+  The token callback's expiry field requires more than one hour to remain after
+  runtime validation; the SDK notes production tokens are typically eight
+  hours. `ModeEmpty` does not make the runtime credential-free.
+- `NetworkConfig.ResolveProxy` is proxy selection, not per-request inspection.
+  Returning `""` delegates resolution; errors fail the callback path, but
+  loopback and explicitly configured proxy requests bypass it. HTTPS/WSS
+  callback URLs omit path/query, and unsupported proxy types may be skipped.
+  `CopilotRequestHandler` covers model inference only; its default forwards.
+  Authentication, refresh, model catalog, runtime telemetry and other SDK/CLI
+  activity are outside that inference callback.
+- SDK release notes and Go types document output/session state, telemetry,
+  plugins, extensions and skills. Empty mode defaults several of these off,
+  but caller overrides and runtime behavior mean they must be explicitly
+  disabled, isolated from host files, and independently tested.
+- `session.auto_mode_resolved` reports `chosenModel` and candidate/routing
+  details after routing. `session.model_change` may contain `providerId`;
+  usage events may contain the model, provider attribution, token counts,
+  credits, cost or quota data. These fields are optional and post-dispatch.
+  They do not establish the underlying processor before data leaves the broker.
+
+### OAuth subscription lifecycle
+
+GitHub's documented SDK flow accepts OAuth App user tokens (`gho_`) and GitHub
+App user tokens (`ghu_`); fine-grained PATs are listed as supported, while
+classic `ghp_` PATs are not. The documented SDK setup does not state a minimum
+Copilot-specific OAuth scope. Therefore no resource scope is assumed sufficient
+or required; scope inheritance and account entitlement need explicit
+verification. Never request `repo` or other broad scopes as a substitute for
+Copilot entitlement.
+
+The application must store, refresh and expire tokens. GitHub documents
+`offline_access` for expiring access tokens and refresh tokens: access tokens
+expire after eight hours; refresh tokens expire after six months without use.
+From 5 January 2027, newly registered GitHub.com OAuth and GitHub Apps only
+support expiring user tokens. The token exchange code is valid for ten minutes;
+device flow is supported for headless applications but still requires an
+operator-created app registration and authorization. Revocation is available
+through GitHub's authorization settings and OAuth authorization APIs, which
+require app credentials. No app is created and no real token is requested here.
+
+Future custody must keep the app client secret and refresh token in the broker's
+vault. The short-lived access token is resolved only after broker policy and
+delivered just-in-time to the isolated adapter; it cannot be kept exclusively
+inside the broker because the SDK callback intentionally releases it to the
+runtime. Bound it to one session, redact it from all event/log paths, clear
+owned buffers where possible, and treat memory erasure as unproven in Go and
+the runtime. A compromised adapter can use or disclose the token until
+revocation/expiry, subject to GitHub's actual token permissions.
+
+## Proposed provider-neutral boundary
+
+Do not turn the existing zero-egress agent worker into the provider runtime.
+The broker authorizes and projects the complete transfer; a zero-egress worker
+may orchestrate only bounded typed requests. A separate provider adapter hosts
+the SDK and CLI runtime. It receives only the approved inference request and
+session token callback, has no source database, vault API, policy/consent API,
+tools or arbitrary host filesystem, and returns a bounded untrusted result.
+Only the broker can resolve credentials, apply policy, validate the result,
+write views/proposals and audit the outcome. The wire contract must identify
+model choice as policy (`auto` or fixed), not mistake Auto for a fixed model
+name; unknown underlying processors are denied unless an explicit grant
+permits them.
+
+```mermaid
+flowchart LR
+    subgraph B["Trusted broker boundary"]
+        P["Policy, consent, classification"]
+        V["Vault and token lifecycle"]
+        W["Agent worker: zero egress, no credentials"]
+        R["Result validation and audit"]
+    end
+    subgraph A["Credential-bearing provider-adapter boundary"]
+        S["Provider-neutral typed IPC"]
+        C["Copilot SDK + CLI runtime"]
+        F["Private ephemeral state"]
+    end
+    E["Broker-controlled egress enforcement"]
+    G["GitHub Copilot services"]
+    M["Auto-selected downstream processor (may be unknown)"]
+    P -->|"authorized projection"| W
+    W <-->|"bounded request / response"| S
+    S <--> C
+    V -->|"session token callback; raw token crosses boundary"| C
+    C --> F
+    C -->|"all sockets must be kernel-confined to this path"| E
+    E -->|"operation and destination policy"| G
+    G -. "possible downstream processing" .-> M
+    C -->|"untrusted result + optional usage/attribution"| R
+    R --> P
+```
+
+The drawing describes a target, not a running implementation. The adapter's
+network namespace/container and broker-owned egress policy must be active
+before its first instruction. A proxy allowlist alone is not enough: TLS
+CONNECT can establish destination reachability but cannot identify encrypted
+HTTP operations or inspect transferred data. Inference callbacks can inspect
+their own request bodies; they do not prove that authentication, catalog,
+telemetry or other traffic follows the same data policy. If required operation
+or data-transfer controls cannot be enforced without TLS inspection, deny the
+route or obtain explicit policy approval for that limitation—do not claim
+complete mediation.
+
+Separate source diagrams are maintained in
+[architecture](../diagrams/copilot-adapter-architecture.mmd) and
+[trust boundaries](../diagrams/copilot-adapter-trust-boundaries.mmd).
+
+The protocol is provider-neutral: closed, versioned request/response messages;
+request correlation and deadline; an explicit `auto`/fixed model policy;
+no credentials, URLs, grants, tool definitions or filesystem paths; bounded
+untrusted JSON output; optional, clearly marked post-transfer resolution and
+usage facts; and an `unknown` outcome for cancellation or ambiguous completion.
+Provider-specific SDK/auth/network configuration stays in the adapter module.
+BYOK remains a separate, explicitly selected integration with its own
+credential custody, billing, provider grants and endpoint policy. It is never
+an automatic fallback from Copilot Auto.
+
+## Synthetic evidence and blockers
+
+The reproducible test-only module is
+[`research/copilot-adapter`](../../research/copilot-adapter/README.md). It
+constructs inert SDK configuration and exercises only local synthetic
+transports; it does not create an SDK client or execute the CLI.
+
+| Property | Evidence/status | Limitation or required next proof |
+|---|---|---|
+| SDK/runtime pin and compatibility | **Verified metadata.** Go module checksum and upstream VCS origin match SDK tag; CLI tag and SDK-pinned CLI version match. ARM64 release asset digest matched a separately downloaded artifact; extracted binary hash and ELF architecture recorded. | CLI release is mutable and no independent signed attestation was established. Never execute or redistribute it until the release provenance/license review is accepted. |
+| ModeEmpty and no ambient login | **Source-reviewed; configuration harness/test only.** Explicit empty tool allowlist, `UseLoggedInUser=false`, empty child environment, private scratch and synthetic token callback are required. | Not equivalent to OS isolation; not yet exercised against CLI runtime. |
+| Worker/adapter typed interface | **Synthetic implementation** in the provider-neutral protocol package; strict version, correlation, profile/processor/credential-generation bindings, size, outcome, attribution and usage validation. | Not wired to `app.App`; the codec is not authorization or an authenticated IPC channel; live runner remains disabled. |
+| Network boundary | **One independent namespace smoke probe** with `bubblewrap --unshare-net` observed a separate namespace, no non-loopback routes and no effective capabilities. | No syscall capture, adapter runtime or broker proxy was exercised. Direct IPv4/IPv6, loopback, DNS and proxy-bypass attempts across runtime lifecycle remain untested; encrypted TLS operation/data inspection is unresolved. |
+| Auth, refresh, model discovery, inference, telemetry | **Documented surfaces mapped** in the operation matrix below. Synthetic credentials only; no OAuth registration. | No successful runtime exchange/inference or telemetry trace. Runtime network flow and complete endpoint inventory remain unknown. |
+| Auto processor attribution | **API contract reviewed.** Auto resolution and usage fields are optional and arrive after dispatch. | Underlying provider cannot currently be proven or constrained before transfer. Auto must default-deny unless an explicit processor policy accepts unknown downstream routing. |
+| Tool, extension, filesystem, persistence, secret leakage | **Synthetic configuration and protocol negative tests** cover explicit empty tools, no inherited child environment, callback-only synthetic credentials, strict protocol fields, correlation, body bounds, and safe errors. | No runtime adversarial test; configuration is not proof the CLI obeys every setting. |
+| Gaia ARM64 startup/idle/peak memory/CPU/latency/cancellation | Host is Linux ARM64; cgroup v2 controllers available are `cpuset cpu io pids`, with no `memory` controller. | **Blocked.** Do not launch the CLI runtime or estimate its resource profile without a dedicated enforced memory limit. Do not modify host kernel/cgroup configuration. |
+
+### Operation and data-transfer policy matrix
+
+| Operation | SDK surface | Minimum policy; present evidence |
+|---|---|---|
+| Initial authentication / token validation | Session token callback plus runtime-owned HTTP | Separate `auth` operation, exact verified endpoint/method, synthetic-token tests, no direct fallback. Complete endpoint list and encrypted request semantics remain unknown. |
+| Token refresh | Token callback reason `refresh`; app owns refresh token | Broker-only refresh token; distinct `auth.refresh` grant and destination; rotation/revocation propagation. No live refresh tested. |
+| Model discovery / entitlement | Runtime catalogue or list-model APIs | Separate `catalog.read` operation and disclosure budget. A model list does not prove entitlement or processor identity. |
+| Inference | `CopilotRequestHandler` HTTP/SSE/WebSocket | Separate `inference` grant; inspect full request/response at the callback, bound bytes/time, reject redirects and unsupported WebSocket paths. Not all runtime traffic reaches this hook. |
+| Telemetry / diagnostics | Session telemetry, GitHub telemetry forwarding, OpenTelemetry and runtime-owned telemetry | Default all host forwarding and configured OTel off; record remaining runtime traffic. `ModeEmpty` telemetry default is not evidence that every telemetry path is disabled. |
+| Other runtime traffic | CLI/runtime configuration, discovery, plugins, extensions, MCP, skills, hooks, file/session state | Deny/disable explicitly and verify through independent syscall and filesystem observation. Unknown operation or destination is denied. |
+
+## Proposed experiment sequence
+
+1. Keep the v2.0.15/1.0.128 no-go record and live runner disabled. Provision
+   the pinned SDK module and CLI artifact separately from tests; verify checksums,
+   license, architecture and exact paths before use. The CLI artifact is never
+   downloaded by the runtime, bundled into CtrlAltDek, or installed system-wide.
+2. Run only offline protocol/configuration tests first. The harness uses
+   synthetic invalid tokens, local controlled endpoints, no source data,
+   `ModeEmpty`, no tools/MCP/extensions/skills, an empty child environment,
+   private ephemeral state and a custom deny-by-default inference handler.
+3. Before any runtime instruction, launch the adapter in a dedicated,
+   non-root process boundary with no host data, no sockets except the broker
+   interface, no network except an independently enforced egress proxy, and
+   finite memory/CPU/process limits. Capture DNS/socket syscalls outside the
+   adapter. Exercise direct, proxy, loopback, IPv6 and alternate-destination
+   attempts. No env proxy, PAC/WPAD or direct fallback.
+4. Test initial auth, refresh, catalog, inference HTTP/WebSocket, telemetry,
+   cancellation, crash, malformed/oversized response and credential canaries
+   using controlled endpoints only. Check persisted state and complete logs.
+   Never emulate private Copilot APIs; a stub failure is not proof of a real
+   subscription path.
+5. On Gaia, run benchmarks only after an operator-provisioned cgroup memory
+   control and independent isolation review exist. Record startup, idle/peak
+   RSS, CPU, first response, retrieval and cancellation. The current host
+   lacks memory-controller delegation; the implementation must refuse to
+   start in that state rather than weaken bounds.
+6. Only a separate operator approval can authorize OAuth app creation, live
+   user authentication, a real inference request, source transfer or spending.
+   Before that gate, the live Copilot runner stays disabled.
+
+### Proposed live subscription integration plan and release gates
+
+| Gate | Required evidence before proceeding | Deny/stop condition |
+|---|---|---|
+| L0 — offline contract | Provider-neutral protocol, strict broker result validation, synthetic token and endpoint tests, and unchanged fixture regression suite. | Any credential field in worker messages, malformed/oversized response accepted, cross-profile binding accepted, or live runner wired into the app. |
+| L1 — artifact and host boundary | Independently reviewed immutable/signed CLI provenance and license; exact SDK/CLI compatibility; disposable non-root boundary with finite memory, CPU and process limits; network policy installed before first runtime instruction. | Current mutable release metadata alone; missing memory controller; inherited proxy/config/credentials; a socket route except broker egress. |
+| L2 — independent containment | External socket/DNS tracing for startup, auth, refresh, model catalog, inference, telemetry, cancellation, failure and shutdown; tests for IPv4/IPv6, loopback, explicit proxy, alternate routes, host files/sockets, child processes, extensions and persistence. | Any unmediated socket, uncontrolled DNS, host credential/file access, tool execution, unexplained network event or lack of an independent trace. |
+| L3 — operation and data policy | Exact endpoint/method inventory and operation-specific auth/catalog/inference/telemetry grants; request/response inspection or documented TLS limitation; enterprise proxy path with no direct/PAC/WPAD fallback; token rotation/revocation and redaction evidence. | Unknown operation/destination, encrypted transfer that cannot satisfy policy, or required proxy unavailable. |
+| L4 — processor and model policy | Evidence for Copilot entitlement and subscription billing; establish what Auto resolves and whether the downstream processor is known before transfer. Explicit grant for unknown Auto routing if it cannot be constrained; post-dispatch attribution retained as advisory. | Authorization inferred from post-dispatch usage, Auto implicitly enabled, or unapproved/unknown downstream processor. |
+| L5 — Gaia resource gate | ARM64 startup, idle/peak memory, CPU, first-response/retrieval latency and cancellation benchmarks under the enforced limits, plus concurrency/race and crash/rotation tests. | No finite memory control or resource use exceeds the operator-approved limit. |
+| L6 — separately authorized live trial | After L0–L5 pass, obtain separate approval for OAuth app creation, exact scopes, real user authentication, one synthetic inference request, billing and any source transfer. Review fresh CI and independent security evidence; enable only the approved profile. | No approval, any previous gate open, real source data in a synthetic trial, unknown billing, or any containment/policy regression. |
+
+This sequence is a proposal, not authorization or a claim that the live
+integration is available. The current research is at L0's offline contract and
+configuration-testing stage only. The missing cgroup memory controller blocks
+L1 and L5 on Gaia. The full runtime has not been started; all live gates remain
+open and the production runner remains disabled.
 
 ## Proposed outbound boundary
 
