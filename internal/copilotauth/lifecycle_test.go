@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 )
 
@@ -281,5 +282,117 @@ func TestConcurrentRefreshIsSerialized(t *testing.T) {
 	wg.Wait()
 	if p.refreshed != 1 {
 		t.Fatalf("refresh count=%d", p.refreshed)
+	}
+}
+
+func TestBoundGenerationPersistsAndChangesOnRefresh(t *testing.T) {
+	dir := t.TempDir()
+	id := profile.Identity{Installation: "install-test-1234", Profile: "profile-test-1234",
+		Mode: profile.Live, Operator: profile.LocalOperator, Persistent: true}
+	pass := []byte("synthetic-vault-passphrase")
+	local, err := vault.NewLocal(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Initialize(ctx, pass); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Unlock(ctx, pass); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = local.Lock() })
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	provider := &fakeProvider{now: &now}
+	binding := Binding{Profile: string(id.Profile), ClientID: "app-1", Subject: "user-1"}
+	m, err := New(local, provider, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.now = func() time.Time { return now }
+	if err := m.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := m.Prepare(ctx)
+	if err != nil || !validGeneration(first) {
+		t.Fatal("missing durable generation")
+	}
+	if err := local.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := vault.NewLocal(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Unlock(ctx, pass); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Lock() })
+	m, err = New(reopened, provider, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.now = func() time.Time { return now }
+	afterRestart, _, err := m.Prepare(ctx)
+	if err != nil || afterRestart != first {
+		t.Fatal("generation did not survive vault restart")
+	}
+	now = now.Add(7 * time.Hour)
+	if err := m.WithBoundAccess(ctx, first, func(Secret, time.Time) error {
+		t.Error("near-expiry credential delivered")
+		return nil
+	}); !errors.Is(err, ErrUnavailable) || provider.refreshed != 0 {
+		t.Fatal("bound access refreshed or released an expiring credential")
+	}
+	second, _, err := m.Prepare(ctx)
+	if err != nil || second == first || !validGeneration(second) || provider.refreshed != 1 {
+		t.Fatal("refresh did not commit a new generation")
+	}
+	if err := m.WithBoundAccess(ctx, first, func(Secret, time.Time) error {
+		t.Error("stale generation delivered")
+		return nil
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("stale generation accepted")
+	}
+	if err := m.WithBoundAccess(ctx, second, func(secret Secret, _ time.Time) error {
+		if string(secret) != "access-two" {
+			t.Error("wrong credential generation delivered")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Revoke(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.WithBoundAccess(ctx, second, func(Secret, time.Time) error {
+		t.Error("revoked credential delivered")
+		return nil
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("revoked generation accepted")
+	}
+}
+
+func TestLocalCredentialProfileMismatchAndLegacyGenerationFailClosed(t *testing.T) {
+	id := profile.Identity{Installation: "install-test-1234", Profile: "profile-test-1234",
+		Mode: profile.Live, Operator: profile.LocalOperator, Persistent: true}
+	local, err := vault.NewLocal(t.TempDir(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	provider := &fakeProvider{now: &now}
+	if _, err := New(local, provider, Binding{Profile: "other-profile", ClientID: "app-1", Subject: "user-1"}); !errors.Is(err, ErrInvalid) {
+		t.Fatal("credential manager accepted a different vault profile")
+	}
+	m, _, fixture, _ := setup(t)
+	raw, err := json.Marshal(record{Version: 1, Binding: m.binding, State: "active", Access: []byte("synthetic-access")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.Set(ctx, m.account, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Prepare(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("unbound legacy credential was accepted")
 	}
 }

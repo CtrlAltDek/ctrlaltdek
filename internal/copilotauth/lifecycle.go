@@ -4,6 +4,7 @@ package copilotauth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -75,6 +76,7 @@ type record struct {
 	Binding        Binding   `json:"binding"`
 	Kind           string    `json:"kind"`
 	State          string    `json:"state"`
+	Generation     string    `json:"generation,omitempty"`
 	Access         []byte    `json:"access,omitempty"`
 	Refresh        []byte    `json:"refresh,omitempty"`
 	Expires        time.Time `json:"expires,omitempty"`
@@ -128,7 +130,7 @@ func New(v vault.Vault, p Provider, b Binding) (*Manager, error) {
 	}
 	switch x := v.(type) {
 	case *vault.Local:
-		if x == nil {
+		if x == nil || string(x.ProfileID()) != b.Profile {
 			return nil, ErrInvalid
 		}
 	case *vault.Fixture:
@@ -196,8 +198,10 @@ func (m *Manager) get(ctx context.Context) (record, error) {
 	}
 	defer clear(data)
 	var r record
-	if len(data) > 65536 || json.Unmarshal(data, &r) != nil || r.Version != 1 || r.Binding != m.binding || r.Kind != m.kind ||
-		(r.State != "active" && r.State != "uncertain" && r.State != "revoking" && r.State != "revoked") {
+	if len(data) > 65536 || json.Unmarshal(data, &r) != nil || r.Version != 2 || r.Binding != m.binding || r.Kind != m.kind ||
+		(r.State != "active" && r.State != "uncertain" && r.State != "revoking" && r.State != "revoked") ||
+		(r.State == "active" && !validGeneration(r.Generation)) {
+		clearRecord(&r)
 		return record{}, ErrUnavailable
 	}
 	return r, nil
@@ -207,7 +211,7 @@ func (m *Manager) put(ctx context.Context, r record) error {
 	if ctx.Err() != nil {
 		return ErrUnavailable
 	}
-	r.Version, r.Binding, r.Kind = 1, m.binding, m.kind
+	r.Version, r.Binding, r.Kind = 2, m.binding, m.kind
 	data, err := json.Marshal(r)
 	if err != nil {
 		return ErrUnavailable
@@ -235,12 +239,32 @@ func (m *Manager) valid(t Tokens) bool {
 func zero(t *Tokens)        { clear(t.Access); clear(t.Refresh) }
 func clearRecord(r *record) { clear(r.Access); clear(r.Refresh) }
 
-func (m *Manager) saveTokens(ctx context.Context, t Tokens) error {
-	if !m.valid(t) {
-		return ErrInvalid
+func validGeneration(generation string) bool {
+	if len(generation) != 32 {
+		return false
 	}
-	return m.put(ctx, record{State: "active", Access: t.Access, Refresh: t.Refresh,
-		Expires: t.Expires, RefreshExpires: t.RefreshExpires})
+	for _, c := range generation {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) saveTokens(ctx context.Context, t Tokens) (string, error) {
+	if !m.valid(t) {
+		return "", ErrInvalid
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", ErrUnavailable
+	}
+	generation := hex.EncodeToString(nonce[:])
+	if err := m.put(ctx, record{State: "active", Generation: generation, Access: t.Access, Refresh: t.Refresh,
+		Expires: t.Expires, RefreshExpires: t.RefreshExpires}); err != nil {
+		return "", err
+	}
+	return generation, nil
 }
 
 // Acquire starts fresh explicit authorization only when no active or
@@ -265,16 +289,36 @@ func (m *Manager) Acquire(ctx context.Context) error {
 	if err != nil {
 		return ErrProvider
 	}
-	return m.saveTokens(ctx, t)
+	_, err = m.saveTokens(ctx, t)
+	return err
 }
 
 // WithAccess resolves a token only for trusted, already-authorized broker code.
 // The callback must not retain or log the secret; no policy checks occur here.
 // Less than or equal to one hour remaining triggers single-use refresh.
 func (m *Manager) WithAccess(ctx context.Context, use func(Secret, time.Time) error) error {
-	if use == nil {
+	if ctx == nil || use == nil {
 		return ErrInvalid
 	}
+	return m.withCurrent(ctx, func(r record) error { return use(Secret(r.Access), r.Expires) })
+}
+
+// Prepare returns the current durable generation after any necessary refresh.
+// The broker must bind subsequent authorization to the returned generation.
+func (m *Manager) Prepare(ctx context.Context) (string, time.Time, error) {
+	if ctx == nil {
+		return "", time.Time{}, ErrInvalid
+	}
+	var generation string
+	var expires time.Time
+	err := m.withCurrent(ctx, func(r record) error {
+		generation, expires = r.Generation, r.Expires
+		return nil
+	})
+	return generation, expires, err
+}
+
+func (m *Manager) withCurrent(ctx context.Context, use func(record) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
@@ -282,7 +326,7 @@ func (m *Manager) WithAccess(ctx context.Context, use func(Secret, time.Time) er
 	if err != nil {
 		return ErrUnavailable
 	}
-	if r.State != "active" || len(r.Access) == 0 || len(r.Refresh) == 0 {
+	if r.State != "active" || len(r.Access) == 0 || len(r.Refresh) == 0 || !r.RefreshExpires.After(m.now()) {
 		return ErrUnavailable
 	}
 	if !r.Expires.After(m.now().Add(time.Hour)) {
@@ -299,13 +343,36 @@ func (m *Manager) WithAccess(ctx context.Context, use func(Secret, time.Time) er
 		if err != nil {
 			return ErrProvider
 		}
-		if err := m.saveTokens(ctx, t); err != nil {
+		generation, err := m.saveTokens(ctx, t)
+		if err != nil {
 			return err
 		}
 		clearRecord(&r)
-		r.Access, r.Expires = t.Access, t.Expires
+		r.Access, r.Expires, r.Generation = t.Access, t.Expires, generation
 	}
 	if ctx.Err() != nil || !r.Expires.After(m.now().Add(time.Hour)) {
+		return ErrUnavailable
+	}
+	if err := use(r); err != nil {
+		return ErrProvider
+	}
+	return nil
+}
+
+// WithBoundAccess resolves only the already-authorized generation. It never
+// refreshes: a changed or near-expiry credential requires new authorization.
+// The broker must serialize this callback with current policy and revocation.
+func (m *Manager) WithBoundAccess(ctx context.Context, generation string, use func(Secret, time.Time) error) error {
+	if ctx == nil || !validGeneration(generation) || use == nil {
+		return ErrInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.get(ctx)
+	defer clearRecord(&r)
+	if err != nil || r.State != "active" || r.Generation != generation ||
+		len(r.Access) == 0 || len(r.Refresh) == 0 || ctx.Err() != nil ||
+		!r.Expires.After(m.now().Add(time.Hour)) || !r.RefreshExpires.After(m.now()) {
 		return ErrUnavailable
 	}
 	if err := use(Secret(r.Access), r.Expires); err != nil {
