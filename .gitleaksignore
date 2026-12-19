@@ -1,0 +1,2 @@
+# Synthetic generation identifier in a broker handoff test, not a credential.
+ba576984184638bdbc15c964c48663ad07e612d8:internal/copilotauth/handoff_test.go:generic-api-key:14

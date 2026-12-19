@@ -11,7 +11,7 @@ import (
 
 func TestSyntheticHandoffUsesTrustedBrokerGeneration(t *testing.T) {
 	req := adapterprotocol.Request{Version: adapterprotocol.Version, RequestID: "request-12345678",
-		ProfileID: "profile-123", ProcessorID: "processor-123", CredentialGeneration: "generation-123",
+		ProfileID: "profile-123", ProcessorID: "processor-123", CredentialGeneration: "gen-0001",
 		DeadlineUnixMS: time.Now().Add(time.Minute).UnixMilli(), ModelPolicy: adapterprotocol.ModelFixed,
 		ModelID: "synthetic", UnknownProcessorPolicy: adapterprotocol.DenyUnknownProcessor,
 		PayloadJSON: `{}`, MaxOutputBytes: 16}
