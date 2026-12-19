@@ -106,7 +106,7 @@ func (s *Server) handle(method, path, family, desc string, opt routeOpt, h handl
 	s.routes = append(s.routes, Route{Method: method, Path: path, Family: family, Auth: auth, Mutating: mutating, Description: desc, FixtureOnly: opt.fixture})
 	s.mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) {
 		if !opt.public {
-			_, sess := s.auth.lookup(r)
+			id, sess := s.auth.lookup(r)
 			if sess == nil {
 				writeErr(w, http.StatusUnauthorized, "pairing required")
 				return
@@ -117,6 +117,7 @@ func (s *Server) handle(method, path, family, desc string, opt routeOpt, h handl
 					return
 				}
 			}
+			r = r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, requestSession{id: id, csrf: sess.csrf, created: sess.created}))
 		}
 		if mutating {
 			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
@@ -277,13 +278,19 @@ func (s *Server) register() {
 		return nil
 	})
 	s.handle("GET", "/v1/session", "session", "Current session and CSRF token", sess, func(w http.ResponseWriter, r *http.Request) error {
-		_, ss := s.auth.lookup(r)
+		ss, ok := r.Context().Value(sessionContextKey{}).(requestSession)
+		if !ok {
+			return errors.New("authenticated session missing")
+		}
 		writeJSON(w, 200, map[string]any{"paired": true, "csrf": ss.csrf, "created": ss.created})
 		return nil
 	})
 	s.handle("POST", "/v1/session/logout", "session", "End the session", sess, func(w http.ResponseWriter, r *http.Request) error {
-		id, _ := s.auth.lookup(r)
-		s.auth.logout(id)
+		ss, ok := r.Context().Value(sessionContextKey{}).(requestSession)
+		if !ok {
+			return errors.New("authenticated session missing")
+		}
+		s.auth.logout(ss.id)
 		setSessionCookie(w, r, "", -1)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 		return nil
