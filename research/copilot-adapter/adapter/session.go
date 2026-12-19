@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
@@ -20,6 +21,45 @@ func RunAutoSession(ctx context.Context, client *copilot.Client, tokenProvider c
 		return adapterprotocol.Response{}, errors.New("provider client unavailable")
 	}
 	return runAutoSession(ctx, sdkSessionClient{client}, tokenProvider, req)
+}
+
+// RunSyntheticAutoSession obtains only the fixed synthetic token over a
+// separate capability channel. It does not wire live custody or isolation.
+func RunSyntheticAutoSession(ctx context.Context, client *copilot.Client, credential net.Conn, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+	if client == nil {
+		if credential != nil {
+			_ = credential.Close()
+		}
+		return adapterprotocol.Response{}, errors.New("provider client unavailable")
+	}
+	return runSyntheticAutoSession(ctx, sdkSessionClient{client}, credential, req)
+}
+
+func runSyntheticAutoSession(ctx context.Context, client sessionClient, credential net.Conn, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+	if ctx == nil || adapterprotocol.ValidateRequest(req, time.Now()) != nil {
+		if credential != nil {
+			_ = credential.Close()
+		}
+		client.forceStop()
+		return adapterprotocol.Response{}, errors.New("provider request rejected")
+	}
+	sessionCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(req.DeadlineUnixMS))
+	defer cancel()
+	channel, err := adapterprotocol.NewSyntheticCredentialClient(sessionCtx, credential, req)
+	if err != nil {
+		client.forceStop()
+		return adapterprotocol.Response{}, errors.New("credential channel unavailable")
+	}
+	defer channel.Close()
+	provider := func(args copilot.GitHubTokenProviderArgs) (*copilot.GitHubTokenProviderResult, error) {
+		token, expiry, err := channel.Get(args.Host, string(args.Reason))
+		remaining := int64(time.Until(expiry) / time.Second)
+		if err != nil || sessionCtx.Err() != nil || remaining <= 3600 {
+			return nil, errors.New("synthetic credential unavailable")
+		}
+		return copilot.GitHubTokenResult(&copilot.GitHubToken{AccessToken: token, ExpiresIn: remaining}), nil
+	}
+	return runAutoSession(sessionCtx, client, provider, req)
 }
 
 type sessionClient interface {

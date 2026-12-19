@@ -87,7 +87,14 @@ func TestLauncherFilterChild(t *testing.T) {
 	if kind, err := unix.GetsockoptInt(3, unix.SOL_SOCKET, unix.SO_TYPE); err != nil || kind != unix.SOCK_STREAM {
 		t.Fatalf("broker IPC descriptor is not a stream socket: %v", err)
 	}
-	for fd := 4; fd < 128; fd++ {
+	if kind, err := unix.GetsockoptInt(4, unix.SOL_SOCKET, unix.SO_TYPE); err != nil || kind != unix.SOCK_STREAM {
+		t.Fatalf("credential descriptor is not a stream socket: %v", err)
+	}
+	var control, credential unix.Stat_t
+	if unix.Fstat(3, &control) != nil || unix.Fstat(4, &credential) != nil || control.Ino == credential.Ino {
+		t.Fatal("control and credential descriptors are not distinct")
+	}
+	for fd := 5; fd < 128; fd++ {
 		target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
 		if err == nil && (strings.Contains(target, "TestLauncherCommandFilter") ||
 			strings.Contains(target, "ctrlaltdek-network-filter") || strings.HasSuffix(target, "/bwrap")) {
@@ -97,6 +104,9 @@ func TestLauncherFilterChild(t *testing.T) {
 	assertSocketFilter(t)
 	if n, err := unix.Write(3, []byte("probe")); err != nil || n != len("probe") {
 		t.Fatalf("private IPC write failed: %v", err)
+	}
+	if n, err := unix.Write(4, []byte("credential")); err != nil || n != len("credential") {
+		t.Fatalf("credential IPC write failed: %v", err)
 	}
 }
 
@@ -153,7 +163,13 @@ func TestLauncherCommandFilter(t *testing.T) {
 	}
 	defer parent.Close()
 	defer child.Close()
-	cfg := Config{BubblewrapPath: bwrap, RuntimeBinary: "bin/probe", ControlSocket: child}
+	credentialParent, credentialChild, err := adapterprotocol.NewPrivateSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer credentialParent.Close()
+	defer credentialChild.Close()
+	cfg := Config{BubblewrapPath: bwrap, RuntimeBinary: "bin/probe", ControlSocket: child, CredentialSocket: credentialChild}
 	cmd := newCommand(cfg, -1, bwrapFile, rootFile, filter, "-test.run=^TestLauncherFilterChild$")
 	// Gaia has no memory controller. Test only the exact bubblewrap command,
 	// not cgroup placement or Start's rootfs validation.
@@ -163,11 +179,28 @@ func TestLauncherCommandFilter(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("launcher command probe failed: %v: %s", err, output.String())
 	}
+	if err := errors.Join(child.Close(), credentialChild.Close()); err != nil {
+		t.Fatal(err)
+	}
 	if err := parent.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	var response [5]byte
 	if _, err := io.ReadFull(parent, response[:]); err != nil || string(response[:]) != "probe" {
 		t.Fatalf("private IPC did not survive launcher: %q, %v", response, err)
+	}
+	if err := credentialParent.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var tokenResponse [10]byte
+	if _, err := io.ReadFull(credentialParent, tokenResponse[:]); err != nil || string(tokenResponse[:]) != "credential" {
+		t.Fatalf("credential IPC did not survive launcher: %q, %v", tokenResponse, err)
+	}
+	var extra [1]byte
+	if _, err := credentialParent.Read(extra[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("credential socket did not close on exit: %v", err)
+	}
+	if _, err := parent.Read(extra[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("control socket did not close on exit: %v", err)
 	}
 }

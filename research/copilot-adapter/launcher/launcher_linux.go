@@ -31,13 +31,14 @@ const (
 // root. Its contents are mounted read-only except for the private state mount
 // and tmpfs paths created by bubblewrap.
 type Config struct {
-	BubblewrapPath string
-	RuntimeRoot    string
-	RuntimeBinary  string     // clean path relative to RuntimeRoot, e.g. usr/bin/copilot-adapter
-	RootManifest   []RootFile // every visible rootfs file, SHA-256 pinned; no symlinks
-	CgroupParent   string     // existing delegated cgroup v2 directory; never modified
-	Limits         Limits
-	ControlSocket  *os.File // optional connected AF_UNIX/SOCK_STREAM endpoint; child receives fd 3
+	BubblewrapPath   string
+	RuntimeRoot      string
+	RuntimeBinary    string     // clean path relative to RuntimeRoot, e.g. usr/bin/copilot-adapter
+	RootManifest     []RootFile // every visible rootfs file, SHA-256 pinned; no symlinks
+	CgroupParent     string     // existing delegated cgroup v2 directory; never modified
+	Limits           Limits
+	ControlSocket    *os.File // optional connected AF_UNIX/SOCK_STREAM endpoint; child receives fd 3
+	CredentialSocket *os.File // optional separate connected endpoint; requires ControlSocket; child receives fd 4
 }
 
 // Limits are mandatory. No unlimited/default cgroup values are accepted.
@@ -61,7 +62,8 @@ type Process struct {
 
 // Start launches the configured binary without inheriting the caller's
 // environment, host filesystem, network namespace, or descriptors. The only
-// optional descriptor passed to the child is ControlSocket at fd 3.
+// optional descriptors passed to the child are ControlSocket at fd 3 and a
+// distinct CredentialSocket at fd 4.
 func Start(ctx context.Context, cfg Config, args ...string) (proc *Process, resultErr error) {
 	if ctx == nil {
 		return nil, errors.New("launch context is required")
@@ -78,6 +80,14 @@ func Start(ctx context.Context, cfg Config, args ...string) (proc *Process, resu
 		}
 		cfg.ControlSocket = os.NewFile(uintptr(fd), "adapter-control-socket")
 		defer cfg.ControlSocket.Close()
+	}
+	if cfg.CredentialSocket != nil {
+		fd, err := unix.FcntlInt(uintptr(cfg.CredentialSocket.Fd()), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("duplicate credential socket: %w", err)
+		}
+		cfg.CredentialSocket = os.NewFile(uintptr(fd), "adapter-credential-socket")
+		defer cfg.CredentialSocket.Close()
 	}
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
@@ -231,10 +241,8 @@ func validateConfig(cfg Config) error {
 	if err := validateTrustedPath(binaryPath, false); err != nil {
 		return fmt.Errorf("runtime binary path: %w", err)
 	}
-	if cfg.ControlSocket != nil {
-		if err := validateControlSocket(cfg.ControlSocket); err != nil {
-			return fmt.Errorf("control socket: %w", err)
-		}
+	if err := validateSockets(cfg.ControlSocket, cfg.CredentialSocket); err != nil {
+		return err
 	}
 	return verifyRootFS(cfg.RuntimeRoot, cfg.RuntimeBinary, cfg.RootManifest)
 }
@@ -345,9 +353,12 @@ func buildArgs(cfg Config, rootSource, filterFD string, args ...string) []string
 }
 
 func newCommand(cfg Config, cgroupFD int, bubblewrapFile, runtimeRootFile, filter *os.File, args ...string) *exec.Cmd {
-	extraFiles := make([]*os.File, 0, 3)
+	extraFiles := make([]*os.File, 0, 4)
 	if cfg.ControlSocket != nil {
 		extraFiles = append(extraFiles, cfg.ControlSocket)
+	}
+	if cfg.CredentialSocket != nil {
+		extraFiles = append(extraFiles, cfg.CredentialSocket)
 	}
 	rootFD := 3 + len(extraFiles)
 	extraFiles = append(extraFiles, runtimeRootFile)
@@ -457,6 +468,26 @@ func validateControlSocket(file *os.File) error {
 	}
 	if _, ok := address.(*unix.SockaddrUnix); !ok {
 		return errors.New("must be a connected Unix-domain socket")
+	}
+	return nil
+}
+
+func validateSockets(control, credential *os.File) error {
+	if credential != nil && control == nil {
+		return errors.New("credential socket requires a separate control socket")
+	}
+	if err := validateControlSocket(control); err != nil {
+		return fmt.Errorf("control socket: %w", err)
+	}
+	if err := validateControlSocket(credential); err != nil {
+		return fmt.Errorf("credential socket: %w", err)
+	}
+	if credential != nil {
+		var a, b unix.Stat_t
+		if unix.Fstat(int(control.Fd()), &a) != nil || unix.Fstat(int(credential.Fd()), &b) != nil ||
+			(a.Dev == b.Dev && a.Ino == b.Ino) {
+			return errors.New("control and credential sockets must be distinct")
+		}
 	}
 	return nil
 }

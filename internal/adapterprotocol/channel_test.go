@@ -79,6 +79,29 @@ func TestChannelMalformedResponseIsUnknownWithoutEcho(t *testing.T) {
 	}
 }
 
+func TestChannelCannotMultiplexCallbackRequest(t *testing.T) {
+	client, server := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeOne(t.Context(), server, func(ctx context.Context, _ Request) (Response, error) {
+			// A callback request is not a valid worker response. There is no
+			// broker-side callback reader while Exchange waits for the result.
+			if err := writeFrame(server, []byte(`{"kind":"token-request"}`)); err != nil {
+				return Response{}, err
+			}
+			_, err := readFrame(server, 1024)
+			return Response{}, err
+		})
+	}()
+	_, err := Exchange(t.Context(), client, testRequest(time.Now()))
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("callback frame was not rejected as an ambiguous response: %v", err)
+	}
+	if err := <-done; !errors.Is(err, ErrExecution) {
+		t.Fatalf("callback unexpectedly completed: %v", err)
+	}
+}
+
 func TestChannelCancellationCannotClaimUnsentOrFailed(t *testing.T) {
 	client, server := net.Pipe()
 	defer server.Close()

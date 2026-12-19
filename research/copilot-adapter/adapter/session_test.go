@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 
@@ -14,6 +15,57 @@ type fakeSessionClient struct {
 	createFunc func(context.Context, *copilot.CreateSessionOptions) (TurnSession, error)
 	creates    int
 	stops      int
+}
+
+func TestSyntheticSessionUsesSeparateAuthorizedCallbackChannel(t *testing.T) {
+	req := turnRequest()
+	broker, peer := net.Pipe()
+	done := make(chan error, 1)
+	var attempts []adapterprotocol.CredentialAttempt
+	go func() {
+		done <- adapterprotocol.ServeSyntheticCredentials(t.Context(), broker, req, req.CredentialGeneration, func(_ context.Context, a adapterprotocol.CredentialAttempt) error {
+			attempts = append(attempts, a)
+			return nil
+		})
+	}()
+	session := &fakeTurnSession{send: func(context.Context, copilot.MessageOptions) (*copilot.SessionEvent, error) {
+		return &copilot.SessionEvent{Data: &copilot.AssistantMessageData{Content: `{"ok":true}`}}, nil
+	}}
+	client := &fakeSessionClient{createFunc: func(_ context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
+		for _, reason := range []copilot.GitHubTokenRequestReason{copilot.GitHubTokenRequestReasonInitial, copilot.GitHubTokenRequestReasonRefresh} {
+			got, err := options.GitHub.TokenProvider(copilot.GitHubTokenProviderArgs{Host: "github.com", Reason: reason})
+			if err != nil || got == nil || got.Token == nil || got.Token.AccessToken != adapterprotocol.SyntheticCredential || got.Token.ExpiresIn <= 3600 {
+				t.Fatal("synthetic callback failed")
+			}
+		}
+		return session, nil
+	}}
+	resp, err := runSyntheticAutoSession(t.Context(), client, peer, req)
+	if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted || client.stops != 1 {
+		t.Fatal("synthetic session failed")
+	}
+	if err := <-done; err != nil || len(attempts) != 2 || attempts[0].Reason != "initial" || attempts[1].Reason != "refresh" {
+		t.Fatalf("callbacks not separately authorized: %v", err)
+	}
+}
+
+func TestSyntheticSessionStopsClientOnEarlyFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		ctx  context.Context
+		req  adapterprotocol.Request
+	}{
+		{"invalid request", t.Context(), adapterprotocol.Request{}},
+		{"missing channel", t.Context(), turnRequest()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &fakeSessionClient{}
+			if _, err := runSyntheticAutoSession(tt.ctx, client, nil, tt.req); err == nil || client.creates != 0 || client.stops != 1 {
+				t.Fatal("failure did not stop the client")
+			}
+		})
+	}
 }
 
 func (c *fakeSessionClient) create(ctx context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {

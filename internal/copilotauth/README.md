@@ -147,6 +147,48 @@ existing Secret Service API supplies the required guarantees. The current
 experimental lifecycle remains unwired, and no real keychain or credential
 was used for this assessment.
 
+### Synthetic SDK callback handoff
+
+The worker request/result channel cannot carry credentials.
+`adapterprotocol.Exchange` sends one request and waits for one response;
+`ServeOne` sends that response only after the adapter execution returns.
+An SDK token callback occurs during execution, but there is no broker-side
+callback reader on that channel. A callback frame is rejected as a malformed
+result and the outcome becomes unknown, as
+`adapterprotocol.TestChannelCannotMultiplexCallbackRequest` demonstrates.
+
+The experimental launcher can now pass a separate connected capability socket
+at fd 4 alongside the request socket at fd 3. `ServeSyntheticHandoff` and
+`RunSyntheticAutoSession` exercise this channel and SDK callback with **only
+the fixed invalid synthetic token**. Messages and calls are bounded; the
+broker independently supplies the expected request and generation, checks
+host/reason and binding, numbers callbacks, and invokes a trusted authorization
+callback for each delivery with the token expiry. Denials, replay, mismatch,
+deadline and cancellation close the channel. The callback must honor its
+context and recheck all current authority, including generation. Channel
+possession is a capability, not identity or isolation proof. A successful
+write cannot be recalled, and cancellation or revocation racing an already
+commenced write cannot guarantee that no bytes reach the peer.
+
+The lifecycle also does not currently bind an authoritative credential
+generation: `WithAccess` can refresh a pair without exposing its generation.
+Consequently, copying the request's generation into a callback would not
+establish that the delivered token matches it. The SDK callback supplies host,
+reason and optional session ID, but no cancellation context; the adapter must
+bind it to the enclosing session lifetime.
+
+No live source is connected: the lifecycle has no authoritative generation,
+and the fixture callback is not the broker's policy, consent or revocation
+enforcement. Live integration would need durable generation changes on refresh,
+unique request IDs across channels and restart, independently restricted
+endpoint ownership, serialization of delivery against revocation, secure
+custody, and further concurrency, crash and cross-process tests. The SDK
+runtime receives the token and may retain it; Go cannot ensure erasure. The
+synthetic channel and launcher probe do not establish OS isolation or authorize
+live use. No adapter entrypoint currently converts fd 4 into a close-on-exec
+connection and closes the original descriptor before starting the SDK child;
+that ownership and descendant-inheritance boundary remains unverified.
+
 The trusted provider must verify subject and actual scopes on each returned
 token pair. The current experimental contract accepts only an explicitly
 verified **empty** resource scope, not an unknown or broad grant; it does not

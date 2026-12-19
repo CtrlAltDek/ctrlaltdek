@@ -98,6 +98,41 @@ func TestBuildArgsPassesOnlyExplicitBrokerSocket(t *testing.T) {
 	}
 }
 
+func TestCredentialSocketIsDistinctAndPassedAsFD4(t *testing.T) {
+	first, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, credential := os.NewFile(uintptr(first[0]), "control"), os.NewFile(uintptr(second[0]), "credential")
+	defer control.Close()
+	defer credential.Close()
+	defer unix.Close(first[1])
+	defer unix.Close(second[1])
+	if err := validateSockets(control, credential); err != nil {
+		t.Fatal(err)
+	}
+	if validateSockets(control, control) == nil || validateSockets(nil, credential) == nil {
+		t.Fatal("duplicate or unpaired credential endpoint accepted")
+	}
+	bwrap, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bwrap.Close()
+	root, filter := &os.File{}, &os.File{}
+	cfg := Config{ControlSocket: control, CredentialSocket: credential, RuntimeBinary: "bin/adapter"}
+	cmd := newCommand(cfg, 1, bwrap, root, filter)
+	if len(cmd.ExtraFiles) != 4 || cmd.ExtraFiles[0] != control || cmd.ExtraFiles[1] != credential ||
+		cmd.ExtraFiles[2] != root || cmd.ExtraFiles[3] != filter ||
+		!hasSequence(cmd.Args, "--ro-bind-fd", "5", "/") || !hasSequence(cmd.Args, "--seccomp", "6") {
+		t.Fatal("credential socket or setup descriptors assigned incorrectly")
+	}
+}
+
 func TestCommandDoesNotInheritAmbientEnvironmentOrDescriptors(t *testing.T) {
 	cfg := Config{
 		BubblewrapPath: "/usr/bin/bwrap",

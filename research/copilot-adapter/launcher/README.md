@@ -35,11 +35,12 @@ The runtime receives no ambient environment or `PATH`, inherited stdin, or arbit
 executable and rootfs directory are pinned by open
 file descriptors across `exec`; bubblewrap receives the rootfs using
 `--ro-bind-fd` and consumes the filter descriptor via `--seccomp`.
-stdout/stderr are always discarded. An optional connected
-Unix stream socket is the sole descriptor preserved into the runtime: it is
-passed as fd 3, with `CTRLALTDEK_IPC_FD=3`. The parent retains its socket peer.
-Treat this socket as a bearer capability; the launcher does not authenticate or authorize its
-protocol. With no socket, no additional descriptor is preserved. Ordinary
+stdout/stderr are always discarded. An optional connected Unix stream control
+socket is passed as fd 3, with `CTRLALTDEK_IPC_FD=3`. A distinct optional
+credential capability socket is passed as fd 4 only when fd 3 is present. The
+parent retains the respective peers. Treat both sockets as bearer capabilities;
+the launcher does not authenticate or authorize their protocols. With no
+socket, no additional descriptor is preserved. Ordinary
 adapter traffic must use the broker-mediated IPC protocol; this launcher
 provides no direct network route.
 
@@ -118,8 +119,9 @@ of isolation.
   data sent over the permitted Unix IPC channel.
 - Network is denied entirely, not routed through broker egress. This package
   does not implement credential delivery, SDK callbacks, operation-level
-  mediation, DNS/TLS policy, or live inference. A connected IPC socket is not
-  evidence of those controls.
+  mediation, DNS/TLS policy, or live inference. The separate credential
+  channel is used only for synthetic tokens; it is not live custody. A
+  connected IPC socket is not evidence of those controls.
 - The SDK adapter and any Copilot CLI it starts must both be staged in the
   curated rootfs, included in the hash manifest and use explicit in-root paths.
   The launcher provides no `PATH`, does not download the CLI, and does not
