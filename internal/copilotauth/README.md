@@ -98,6 +98,55 @@ in-package synthetic providers. Trusted wiring must ensure the binding's
 profile corresponds to the selected local vault; this package cannot inspect
 that vault's private profile binding.
 
+### Linux native custody: blocked
+
+The pinned `go-keyring` API has no context parameter. Its Linux `Set` uses
+Secret Service `CreateItem` with replacement enabled; `Delete` also makes
+uncancellable D-Bus calls. `vault.OS` returns `ErrLocked` on timeout without
+waiting for those calls. A timed-out write or delete can therefore finish
+after a later transition or after a process restart; an error is not proof
+that a mutation did not happen. The pre-cancel check only avoids starting an
+already-cancelled call; cancellation racing with dispatch remains ambiguous.
+The synthetic `vault.TestOSCallTimeoutMayMutateAfterRecovery` demonstrates
+late overwrite and deletion; it does not test a real Secret Service daemon or
+prove crash durability. `copilotauth.New` continues to reject `vault.OS`.
+
+A candidate design requires all of the following before reconsidering that
+gate:
+
+1. Hold an OS-enforced, lifecycle-wide exclusive lock across all participating
+   processes and prevent other writers from using the same account namespace, and
+   maintain a private, durable, crash-consistent, non-secret journal bound to
+   the installation and full credential binding. Reject missing, corrupt or
+   otherwise unverifiable journal state rather than treating it as a new
+   authorization. Detect rollback or restoration with an independently
+   verified monotonic anchor, or keep use blocked when freshness cannot be
+   established. Define and test initial enrollment and recovery limits.
+2. Before every keychain mutation, durably record a pending operation and a
+   fresh, never-reused generation/account identifier. Store each credential
+   generation separately; never overwrite or delete an account that can still
+   be targeted by an older outstanding call. Only durably publish the new
+   authoritative generation after a confirmed write. Read only the published
+   generation, under the same lock, and validate its binding and state.
+3. Before any acquire, refresh or revoke provider call, durably block use of
+   the prior generation. A crash or error at any step leaves the binding
+   blocked, including when a write eventually succeeded. Do not retry an
+   uncertain upstream operation or infer success from a keychain read. Recovery
+   requires independent grant revocation and an explicit durable transition to
+   a new generation; old late writes must remain unreachable. Garbage collection
+   must not race outstanding calls or reuse their identifiers.
+4. Verify the selected Secret Service provider's item identity, replacement,
+   acknowledged-write durability, locking, restart and error behavior, and
+   test crash injection at every journal/keychain/provider boundary, delayed
+   writes and deletes, competing processes, daemon restart and rollback. A
+   process-local mutex, waiting for a timed-out goroutine, a successful probe,
+   or read-after-write alone cannot establish these properties.
+
+This is a design sketch, not an implemented journal or a claim that the
+existing Secret Service API supplies the required guarantees. The current
+experimental lifecycle remains unwired, and no real keychain or credential
+was used for this assessment.
+
 The trusted provider must verify subject and actual scopes on each returned
 token pair. The current experimental contract accepts only an explicitly
 verified **empty** resource scope, not an unknown or broad grant; it does not
