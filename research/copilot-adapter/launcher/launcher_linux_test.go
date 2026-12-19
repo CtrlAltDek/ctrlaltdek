@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -16,7 +17,7 @@ func TestBuildArgsEstablishesSandboxBeforeRuntimeExec(t *testing.T) {
 		RuntimeRoot:   "/opt/ctrlaltdek/rootfs",
 		RuntimeBinary: "usr/bin/adapter",
 	}
-	args := buildArgs(cfg, "/proc/self/fd/4", "--mode", "inert")
+	args := buildArgs(cfg, "4", "5", "--mode", "inert")
 	separator := indexOf(args, "--")
 	if separator < 0 {
 		t.Fatal("missing command separator")
@@ -30,7 +31,8 @@ func TestBuildArgsEstablishesSandboxBeforeRuntimeExec(t *testing.T) {
 		"--die-with-parent",
 		"--new-session",
 		"--cap-drop",
-		"--ro-bind",
+		"--seccomp",
+		"--ro-bind-fd",
 		"--dir",
 		"--tmpfs",
 		"--dev",
@@ -54,7 +56,7 @@ func TestBuildArgsEstablishesSandboxBeforeRuntimeExec(t *testing.T) {
 	if !equalStrings(args[separator+1:], wantCommand) {
 		t.Fatalf("runtime command = %q; want %q", args[separator+1:], wantCommand)
 	}
-	if !hasSequence(args, "--ro-bind", "/proc/self/fd/4", "/") ||
+	if !hasSequence(args, "--ro-bind-fd", "4", "/") ||
 		!hasSequence(args, "--tmpfs", "/run") ||
 		!hasSequence(args, "--tmpfs", "/sys") ||
 		!hasSequence(args, "--dir", stateMount) ||
@@ -70,26 +72,28 @@ func TestBuildArgsPassesOnlyExplicitBrokerSocket(t *testing.T) {
 		RuntimeBinary:  "bin/adapter",
 		ControlSocket:  &os.File{},
 	}
-	bubblewrapFile := &os.File{}
-	runtimeRootFile := &os.File{}
-	cmd := newCommand(cfg, 17, bubblewrapFile, runtimeRootFile)
-	if len(cmd.ExtraFiles) != 3 || cmd.ExtraFiles[0] != cfg.ControlSocket ||
-		cmd.ExtraFiles[1] != bubblewrapFile || cmd.ExtraFiles[2] != runtimeRootFile {
-		t.Fatalf("command descriptor order = %v; want socket, pinned bubblewrap, pinned rootfs", cmd.ExtraFiles)
+	bubblewrapFile, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cmd.Path != "/proc/self/fd/4" || cmd.Args[0] != cfg.BubblewrapPath {
+	defer bubblewrapFile.Close()
+	runtimeRootFile := &os.File{}
+	filter := &os.File{}
+	cmd := newCommand(cfg, 17, bubblewrapFile, runtimeRootFile, filter)
+	if len(cmd.ExtraFiles) != 3 || cmd.ExtraFiles[0] != cfg.ControlSocket ||
+		cmd.ExtraFiles[1] != runtimeRootFile || cmd.ExtraFiles[2] != filter {
+		t.Fatalf("command descriptor order = %v; want socket, pinned rootfs, filter", cmd.ExtraFiles)
+	}
+	if cmd.Path != fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), bubblewrapFile.Fd()) || cmd.Args[0] != cfg.BubblewrapPath {
 		t.Fatalf("bubblewrap is not executed through its pinned fd: path=%q argv0=%q", cmd.Path, cmd.Args[0])
 	}
-	args := buildArgs(cfg, "/proc/self/fd/5")
-	if !hasSequence(args, "--preserve-fds", "1") {
-		t.Fatalf("expected exactly one preserved descriptor: %q", args)
-	}
+	args := buildArgs(cfg, "4", "5")
 	if !hasSequence(args, "--setenv", "CTRLALTDEK_IPC_FD", "3") {
 		t.Fatalf("missing fixed child IPC descriptor contract: %q", args)
 	}
 	cfg.ControlSocket = nil
-	args = buildArgs(cfg, "/proc/self/fd/4")
-	if !hasSequence(args, "--preserve-fds", "0") || indexOf(args, "CTRLALTDEK_IPC_FD") >= 0 {
+	args = buildArgs(cfg, "3", "4")
+	if indexOf(args, "CTRLALTDEK_IPC_FD") >= 0 {
 		t.Fatalf("unexpected inherited IPC descriptor: %q", args)
 	}
 }
@@ -100,12 +104,18 @@ func TestCommandDoesNotInheritAmbientEnvironmentOrDescriptors(t *testing.T) {
 		RuntimeRoot:    "/opt/runtime",
 		RuntimeBinary:  "bin/adapter",
 	}
-	cmd := newCommand(cfg, 17, &os.File{}, &os.File{})
+	bubblewrapFile, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bubblewrapFile.Close()
+	cmd := newCommand(cfg, 17, bubblewrapFile, &os.File{}, &os.File{})
 	if len(cmd.Env) != 0 {
 		t.Fatalf("wrapper environment = %q; want no inherited variables", cmd.Env)
 	}
-	if len(cmd.ExtraFiles) != 2 || cmd.Path != "/proc/self/fd/3" ||
-		!hasSequence(cmd.Args, "--ro-bind", "/proc/self/fd/4", "/") {
+	if len(cmd.ExtraFiles) != 2 || cmd.Path != fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), bubblewrapFile.Fd()) ||
+		!hasSequence(cmd.Args, "--ro-bind-fd", "3", "/") ||
+		!hasSequence(cmd.Args, "--seccomp", "4") {
 		t.Fatalf("pinned wrapper/rootfs descriptors are not wired: path=%q extras=%d args=%q", cmd.Path, len(cmd.ExtraFiles), cmd.Args)
 	}
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.UseCgroupFD || cmd.SysProcAttr.CgroupFD != 17 {

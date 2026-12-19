@@ -91,6 +91,11 @@ func Start(ctx context.Context, cfg Config, args ...string) (proc *Process, resu
 	}
 	defer bubblewrapFile.Close()
 	defer runtimeRootFile.Close()
+	filter, err := filterFile()
+	if err != nil {
+		return nil, err
+	}
+	defer filter.Close()
 
 	cgroup, err := createJobCgroup(cfg.CgroupParent, cfg.Limits)
 	if err != nil {
@@ -108,7 +113,7 @@ func Start(ctx context.Context, cfg Config, args ...string) (proc *Process, resu
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cmd := newCommand(cfg, cgroup.fd(), bubblewrapFile, runtimeRootFile, args...)
+	cmd := newCommand(cfg, cgroup.fd(), bubblewrapFile, runtimeRootFile, filter, args...)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start confined adapter: %w", err)
 	}
@@ -300,7 +305,7 @@ func validateLimits(l Limits) error {
 	return nil
 }
 
-func buildArgs(cfg Config, rootSource string, args ...string) []string {
+func buildArgs(cfg Config, rootSource, filterFD string, args ...string) []string {
 	out := []string{
 		"--unshare-user",
 		"--unshare-pid",
@@ -310,7 +315,8 @@ func buildArgs(cfg Config, rootSource string, args ...string) []string {
 		"--die-with-parent",
 		"--new-session",
 		"--cap-drop", "ALL",
-		"--ro-bind", rootSource, "/",
+		"--seccomp", filterFD,
+		"--ro-bind-fd", rootSource, "/",
 		"--tmpfs", "/run",
 		"--dir", stateMount,
 		"--dir", stateMount + "/config",
@@ -331,27 +337,24 @@ func buildArgs(cfg Config, rootSource string, args ...string) []string {
 		"--chdir", stateMount,
 	}
 	if cfg.ControlSocket != nil {
-		out = append(out, "--preserve-fds", "1")
 		out = append(out, "--setenv", "CTRLALTDEK_IPC_FD", "3")
-	} else {
-		out = append(out, "--preserve-fds", "0")
 	}
 	out = append(out, "--", "/"+filepath.ToSlash(cfg.RuntimeBinary))
 	out = append(out, args...)
 	return out
 }
 
-func newCommand(cfg Config, cgroupFD int, bubblewrapFile, runtimeRootFile *os.File, args ...string) *exec.Cmd {
+func newCommand(cfg Config, cgroupFD int, bubblewrapFile, runtimeRootFile, filter *os.File, args ...string) *exec.Cmd {
 	extraFiles := make([]*os.File, 0, 3)
 	if cfg.ControlSocket != nil {
 		extraFiles = append(extraFiles, cfg.ControlSocket)
 	}
-	bubblewrapFD := 3 + len(extraFiles)
-	extraFiles = append(extraFiles, bubblewrapFile)
 	rootFD := 3 + len(extraFiles)
 	extraFiles = append(extraFiles, runtimeRootFile)
-	path := fmt.Sprintf("/proc/self/fd/%d", bubblewrapFD)
-	cmd := exec.Command(path, buildArgs(cfg, fmt.Sprintf("/proc/self/fd/%d", rootFD), args...)...)
+	filterFD := 3 + len(extraFiles)
+	extraFiles = append(extraFiles, filter)
+	path := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), bubblewrapFile.Fd())
+	cmd := exec.Command(path, buildArgs(cfg, strconv.Itoa(rootFD), strconv.Itoa(filterFD), args...)...)
 	cmd.Args[0] = cfg.BubblewrapPath
 	cmd.ExtraFiles = extraFiles
 	cmd.Env = []string{}

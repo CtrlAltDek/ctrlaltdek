@@ -11,7 +11,7 @@ All host paths are explicit; there are no `PATH` lookups or host-home defaults.
 
 | Purpose | Host path / sandbox path | Contract |
 |---|---|---|
-| Bubblewrap | Explicit `BubblewrapPath`, commonly `/usr/bin/bwrap` | Every path component must be root-owned and not group/world writable. The executable is opened without following a final symlink, then executed through its pinned `/proc/self/fd/N` descriptor. It must have no setuid/setgid bits or file capabilities. |
+| Bubblewrap | Explicit `BubblewrapPath`, commonly `/usr/bin/bwrap` | Every path component must be root-owned and not group/world writable. The executable is opened without following a final symlink, then executed through the launcher's pinned `/proc/<parent-pid>/fd/N` descriptor. It must have no setuid/setgid bits or file capabilities. |
 | Runtime image | Explicit `RuntimeRoot`, for example `/opt/ctrlaltdek/copilot-rootfs` | Every ancestor must be root-owned and not group/world writable. The directory fd is pinned and mounted read-only as `/`; the image has a complete per-file SHA-256 manifest and a list of permitted executable files. Symlinks, hardlinks, special files, writable files/directories and unlisted executables are rejected. |
 | Runtime binary | `RuntimeBinary`, relative to `RuntimeRoot`, for example `usr/bin/ctrlaltdek-copilot-adapter` | Must be a manifest-pinned executable. The adapter is invoked directly, never through a shell. Other executable files, such as a staged CLI child and required loader, must be explicitly listed. Arguments are startup flags only; do not put credentials, prompts, or request data in argv. |
 | Writable state | `/run/ctrlaltdek` inside the sandbox | Private tmpfs under a fresh tmpfs `/run`, with `config`, `data`, and `cache` directories. No host state path is mounted or created; state is volatile and disappears with the sandbox. The cgroup memory ceiling also bounds tmpfs-backed state. |
@@ -24,7 +24,8 @@ prepared cgroup using
 `CLONE_INTO_CGROUP`, before its first instruction. If that kernel operation is
 unavailable, `exec.Start` fails; there is no move-after-start fallback.
 Bubblewrap then establishes user, PID, IPC, UTS, and **network** namespaces,
-drops capabilities, mounts the curated root read-only, overlays private
+drops capabilities, mounts the curated root read-only, installs a seccomp
+filter that denies non-Unix sockets and `io_uring`, overlays private
 volatile state under a fresh `/run`, private `/tmp` and `/sys`, `/dev` and
 `/proc`, and clears the runtime environment before executing the runtime. The
 trusted bubblewrap binary itself necessarily runs briefly before those
@@ -32,11 +33,11 @@ namespaces are established; the adapter binary does not.
 
 The runtime receives no ambient environment or `PATH`, inherited stdin, or arbitrary descriptors. Its
 executable and rootfs directory are pinned by open
-file descriptors across `exec`; bubblewrap receives the rootfs source through
-`/proc/self/fd/N`. stdout/stderr are always discarded. An optional connected
+file descriptors across `exec`; bubblewrap receives the rootfs using
+`--ro-bind-fd` and consumes the filter descriptor via `--seccomp`.
+stdout/stderr are always discarded. An optional connected
 Unix stream socket is the sole descriptor preserved into the runtime: it is
-passed as fd 3, with `CTRLALTDEK_IPC_FD=3`, and bubblewrap is told to preserve exactly one fd. With
-no socket it is told to preserve zero. The parent retains its socket peer.
+passed as fd 3, with `CTRLALTDEK_IPC_FD=3`. The parent retains its socket peer.
 Treat this socket as a bearer capability; the launcher does not authenticate or authorize its
 protocol. With no socket, no additional descriptor is preserved. Ordinary
 adapter traffic must use the broker-mediated IPC protocol; this launcher
@@ -83,8 +84,13 @@ checks but does not change either limit.
 
 Unit tests inspect generated namespace/mount/descriptor arguments, empty
 environment wiring, pre-exec cgroup placement, path/manifest rejection, and
-finite limits. They do not execute bubblewrap, alter cgroups, launch any
-provider runtime, or prove kernel behavior.
+finite limits. An independent opt-in synthetic bubblewrap probe on Gaia ran
+the generated command with its cgroup attachment removed, verified the
+private IPC socket, checked selected setup descriptors were closed and
+observed denial of IPv4, IPv6 and other socket families. Separate kernel
+tests for the filter passed on Gaia ARM64 and Apex x64. These probes did not
+alter cgroups or launch the provider runtime and are not comprehensive proof
+of isolation.
 
 ### Remaining gaps
 
@@ -94,7 +100,7 @@ provider runtime, or prove kernel behavior.
   capabilities, zero core-dump and bounded descriptor process limits. This
   code does not configure or repair any of those host prerequisites.
 - `CLONE_INTO_CGROUP`, cgroup controller behavior, `cgroup.kill`, bubblewrap
-  option compatibility (including proc-fd bind sources), actual filesystem
+  compatibility on Apex, actual filesystem
   visibility, network denial, and process-tree teardown still require
   independent tests on each supported kernel/architecture. Settings or a
   successful synthetic probe are not proof.
@@ -105,6 +111,11 @@ provider runtime, or prove kernel behavior.
 - No seccomp/Landlock rule prevents an allowed process from using
   `execveat`/`memfd` or from launching an explicitly listed executable. Shell
   detection is a basename denylist, not proof that no shell semantics exist.
+- The network filter is defense in depth: inherited sockets or descriptors
+  received over IPC could bypass socket-creation restrictions. The broker must
+  not pass unintended descriptors, and must independently test the complete
+  process tree and broker transport. The filter does not authorize or inspect
+  data sent over the permitted Unix IPC channel.
 - Network is denied entirely, not routed through broker egress. This package
   does not implement credential delivery, SDK callbacks, operation-level
   mediation, DNS/TLS policy, or live inference. A connected IPC socket is not
@@ -123,6 +134,7 @@ Run the unit tests from `research/copilot-adapter`:
 
 ```sh
 go test ./launcher
+CGO_ENABLED=0 CAD_TEST_BWRAP=1 go test -count=1 ./launcher -run TestLauncherCommandFilter
 ```
 
 ## Apex alternative: privileged transient service (candidate only)
