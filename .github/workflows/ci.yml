@@ -60,6 +60,8 @@ jobs:
           cache-dependency-path: research/copilot-adapter/go.sum
       - name: test provider-neutral protocol
         run: go test -count=1 ./internal/adapterprotocol
+      - name: check containment probe syntax
+        run: sh -n research/copilot-adapter/containment-probe.sh
       - name: test synthetic SDK harness
         working-directory: research/copilot-adapter
         run: go test -count=1 ./...

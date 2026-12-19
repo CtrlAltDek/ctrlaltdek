@@ -15,6 +15,20 @@ go test ./...
 go test -race ./...
 ```
 
+On a disposable Linux systemd host with a static C toolchain and interactive
+sudo authorization, an additional synthetic probe can be run separately:
+
+```sh
+sudo -v
+sh containment-probe.sh
+```
+
+It compiles a static probe into a temporary root directory and runs it as the
+unprivileged invoking user in a transient system service. The service has a
+private network namespace, a 32 MiB memory limit and an AF_UNIX-only socket
+policy. It removes its temporary files and does not execute the Copilot CLI.
+This experiment does not authorize or implement a production launcher.
+
 The root `internal/adapterprotocol` package defines the provider-neutral,
 versioned broker/adapter frame. It has strict bounded decoding, correlation,
 profile/processor/credential-generation binding, explicit model Auto policy,
@@ -74,6 +88,7 @@ license. Do not execute or redistribute it based on the digest alone.
 | SDK turn execution | `ExecuteTurn` compiles against the pinned SDK session; fake-session tests cover one-turn dispatch, Auto policy, response correlation, cancellation/abort and invalid output. | A real SDK session has not run. Session creation, authenticated IPC, isolation, credentials, operation-level egress and actual model response validation remain unimplemented. |
 | Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
 | Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |
+| Apex transient service probe | On x86_64 Apex, an independently inspected privileged transient service had a separate network namespace, hidden home, a 32 MiB memory limit and no effective capabilities. The static probe reported absent selected host paths and environment canary, no extra descriptors below 1024, and blocked IPv4/IPv6 socket creation. A separate limited user scope was OOM-killed after exceeding its 32 MiB limit. | The probe is synthetic and some checks are self-reported; it does not establish complete filesystem, descriptor, process or syscall isolation, actual runtime containment, broker egress, or Gaia ARM64 behavior. Unprivileged user services silently ignored private-network and home-protection settings on this host. |
 | Local race instrumentation | Normal and non-race harness tests run successfully. | Gaia currently rejects Go race binaries with `ThreadSanitizer: unsupported VMA range`; no local race result is claimed. Fresh hosted Linux race CI is the alternate evidence route. |
 | Auto and usage attribution | Public SDK types expose some resolution and usage facts after dispatch; protocol treats them as advisory. | Actual Auto selection, provider identity, entitlement, billing, token refresh and live upstream behavior. |
 | Gaia resources | Linux ARM64 host identified; cgroup v2 lacks the memory controller. | Runtime startup, idle/peak memory, CPU, latency and cancellation benchmarks are blocked. No runtime was launched and no estimate is reported. |
