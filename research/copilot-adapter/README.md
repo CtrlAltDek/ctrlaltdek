@@ -101,6 +101,15 @@ components. Unit tests for these and the protocol passed on Gaia ARM64 and
 Apex x64. Those tests did not launch the CLI, establish an operator session,
 prove a provider credential store, or authorize an actual model transfer.
 
+The launcher and SDK harness can also exercise a separate credential callback
+socket using only a fixed invalid synthetic token. The broker supplies the
+expected request, generation and per-delivery authorization callback. Focused
+tests on Gaia ARM64 and Apex x64 cover binding, replay, cancellation and
+revocation of synthetic deliveries. A Gaia bubblewrap probe additionally
+checked separate fd 3/fd 4 delivery and closure without cgroup placement.
+This does not establish live credential custody, authoritative generation,
+SDK-child descriptor isolation or authorization; no live handoff is wired.
+
 The harness's `PolicyTransport` is intentionally synthetic: direct HTTP only
 to a loopback IP literal and explicit port, exact operation paths/methods,
 operation grants, no redirects, no proxy/environment fallback, and strict
@@ -139,6 +148,7 @@ not a source-to-binary provenance attestation.
 | Empty mode and synthetic auth | Configuration explicitly selects `ModeEmpty`, empty non-nil tool allowlist, no inherited runtime environment, logged-in-user auth off, and a synthetic-only token callback. | No CLI session was created; SDK defaults do not enforce OS isolation. |
 | Provider-neutral protocol | Focused Go tests cover strict fields, malformed/oversized frames, Auto unknown-processor deny/allow, correlation, cross-profile and credential-generation substitution, unknown outcomes, optional attribution/usage and safe errors. | Protocol is not wired to `app.App` or a production broker/adapter IPC channel. |
 | Framed channel | Single-use, bounded request/response channel rejects malformed frames, correlates responses and treats interrupted or malformed responses as unknown. Linux tests exchange a synthetic request over a socket pair inherited by a child process. | The socket pair is a bearer capability and is not connected to a confined adapter. Process identity, descriptor hygiene, transfer authorization and actual runtime isolation remain unverified. |
+| Synthetic credential callback | A separate bounded channel passes only a fixed invalid token after broker-supplied per-delivery checks; synthetic tests passed on Gaia ARM64 and Apex x64, and the Gaia bubblewrap probe observed both channel descriptors and their closure. | Authoritative generation, live custody and policy, revocation serialization, SDK descendant descriptor isolation and actual runtime behavior are not established. A completed write cannot be recalled. |
 | SDK turn execution | The Auto session lifecycle and `ExecuteTurn` compile against the pinned SDK; fake-session tests cover session configuration, one-turn dispatch, cancellation, shutdown calls, result validation and advisory usage. | A real SDK session has not run. Client startup wiring, authenticated IPC, isolation, credentials, operation-level egress and actual model response validation remain unimplemented. Force-stop does not prove process-tree cleanup. |
 | Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
 | Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |
