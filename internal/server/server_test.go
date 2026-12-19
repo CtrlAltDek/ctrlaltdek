@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -156,6 +157,31 @@ func TestTransportProtections(t *testing.T) {
 		if r := h.do("GET", p, nil, nil); r.StatusCode == 200 {
 			t.Errorf("served %s", p)
 		}
+	}
+}
+
+func TestSessionEndpointUsesAuthenticatedSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.pair()
+	now := time.Now()
+	var calls atomic.Int32
+	h.srv.auth.now = func() time.Time {
+		if calls.Add(1) == 1 {
+			return now
+		}
+		return now.Add(sessionIdle + time.Second)
+	}
+	r := h.do("GET", "/v1/session", nil, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("session status %d", r.StatusCode)
+	}
+	var body struct {
+		Paired bool   `json:"paired"`
+		CSRF   string `json:"csrf"`
+	}
+	decodeBody(t, r, &body)
+	if !body.Paired || body.CSRF != h.csrf {
+		t.Fatal("authenticated session snapshot was not returned")
 	}
 }
 

@@ -23,6 +23,14 @@ type session struct {
 	lastSeen time.Time
 }
 
+type sessionContextKey struct{}
+
+type requestSession struct {
+	id      string
+	csrf    string
+	created time.Time
+}
+
 // auth manages pairing tokens and browser sessions (in memory only; a broker
 // restart requires re-pairing).
 type auth struct {

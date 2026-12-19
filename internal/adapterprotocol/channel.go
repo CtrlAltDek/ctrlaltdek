@@ -1,0 +1,143 @@
+package adapterprotocol
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"time"
+)
+
+var (
+	ErrInvalidFrame   = errors.New("provider adapter frame rejected")
+	ErrOutcomeUnknown = errors.New("provider adapter outcome unknown")
+	ErrExecution      = errors.New("provider adapter execution failed")
+)
+
+// Exchange sends one request over an already-established private channel and
+// reads its correlated response. It owns and closes conn. Any failure after a
+// send is attempted is ambiguous and must not be automatically retried.
+//
+// The caller must independently authenticate the channel, authorize the
+// complete transfer, and enforce isolation before providing the connection.
+func Exchange(ctx context.Context, conn net.Conn, req Request) (Response, error) {
+	if conn == nil {
+		return Response{}, ErrInvalidFrame
+	}
+	defer conn.Close()
+	raw, err := EncodeRequest(req, time.Now())
+	if err != nil {
+		return Response{}, ErrInvalidFrame
+	}
+	if ctx.Err() != nil {
+		return Response{}, ctx.Err()
+	}
+	deadline := time.UnixMilli(req.DeadlineUnixMS)
+	if err := setDeadline(ctx, conn, deadline); err != nil {
+		return Response{}, ErrInvalidFrame
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	if err := writeFrame(conn, raw); err != nil {
+		return Response{}, ErrOutcomeUnknown
+	}
+	raw, err = readFrame(conn, MaxResponseBytes)
+	if err != nil {
+		return Response{}, ErrOutcomeUnknown
+	}
+	resp, err := DecodeResponse(raw, req)
+	if err != nil || ctx.Err() != nil {
+		return Response{}, ErrOutcomeUnknown
+	}
+	return resp, nil
+}
+
+// ServeOne reads and processes one request on an already-authenticated
+// private channel and closes it. execute must honor its context, and its
+// caller remains responsible for terminating the isolated process tree.
+// This function is not itself an authorization or isolation boundary.
+func ServeOne(ctx context.Context, conn net.Conn, execute func(context.Context, Request) (Response, error)) error {
+	if conn == nil || execute == nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return ErrInvalidFrame
+	}
+	defer conn.Close()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := setDeadline(ctx, conn, time.Now().Add(MaxDeadline)); err != nil {
+		return ErrInvalidFrame
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	raw, err := readFrame(conn, MaxRequestBytes)
+	if err != nil {
+		return ErrInvalidFrame
+	}
+	req, err := DecodeRequest(raw, time.Now())
+	if err != nil {
+		return ErrInvalidFrame
+	}
+	deadline := time.UnixMilli(req.DeadlineUnixMS)
+	if err := setDeadline(ctx, conn, deadline); err != nil {
+		return ErrInvalidFrame
+	}
+	execCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	resp, err := execute(execCtx, req)
+	if err != nil || execCtx.Err() != nil {
+		return ErrExecution
+	}
+	raw, err = EncodeResponse(req, resp)
+	if err != nil {
+		return ErrExecution
+	}
+	if err := writeFrame(conn, raw); err != nil {
+		return ErrExecution
+	}
+	return nil
+}
+
+func setDeadline(ctx context.Context, conn net.Conn, deadline time.Time) error {
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return conn.SetDeadline(deadline)
+}
+
+func readFrame(r io.Reader, max int) ([]byte, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || uint64(size) > uint64(max) {
+		return nil, ErrInvalidFrame
+	}
+	raw := make([]byte, int(size))
+	if _, err := io.ReadFull(r, raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func writeFrame(w io.Writer, raw []byte) error {
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(raw)))
+	for _, part := range [][]byte{header[:], raw} {
+		for len(part) > 0 {
+			n, err := w.Write(part)
+			if err != nil {
+				return err
+			}
+			if n <= 0 || n > len(part) {
+				return io.ErrShortWrite
+			}
+			part = part[n:]
+		}
+	}
+	return nil
+}

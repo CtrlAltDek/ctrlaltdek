@@ -16,8 +16,8 @@ const ServiceName = "ctrlaltdek"
 
 // OS uses the platform credential store: macOS Keychain (via `security -i`,
 // secrets passed on stdin), Windows Credential Manager, or a Secret Service
-// provider over D-Bus on Linux. Calls are bounded by a timeout because Secret
-// Service unlock prompts can block indefinitely on headless systems.
+// provider over D-Bus on Linux. Callers stop waiting on timeout because Secret
+// Service unlock prompts can block indefinitely; the call itself may continue.
 type OS struct {
 	Timeout time.Duration
 	backend string
@@ -35,14 +35,16 @@ func NewOS() *OS {
 func (o *OS) call(ctx context.Context, fn func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
+	if ctx.Err() != nil {
+		return ErrLocked
+	}
 	done := make(chan error, 1)
 	go func() { done <- fn() }()
 	select {
 	case err := <-done:
 		return classify(err)
 	case <-ctx.Done():
-		// The underlying call may still be blocked on an unlock prompt; we treat
-		// the store as locked/unavailable and fail closed.
+		// The underlying call may still complete, including a mutation.
 		return ErrLocked
 	}
 }
@@ -102,13 +104,14 @@ func (o *OS) Get(ctx context.Context, account string) ([]byte, error) {
 	return b, nil
 }
 
-// Set implements Vault.
+// Set implements Vault. An error does not prove that the mutation did not
+// happen: the underlying keyring call can complete after the timeout.
 func (o *OS) Set(ctx context.Context, account string, secret []byte) error {
 	enc := base64.StdEncoding.EncodeToString(secret)
 	return o.call(ctx, func() error { return keyring.Set(ServiceName, account, enc) })
 }
 
-// Delete implements Vault.
+// Delete implements Vault, with the same ambiguous timeout semantics as Set.
 func (o *OS) Delete(ctx context.Context, account string) error {
 	return o.call(ctx, func() error { return keyring.Delete(ServiceName, account) })
 }

@@ -128,6 +128,19 @@ network policy, organisation policy, source and destination permissions,
 processor grant, specific operation grant and required checks. A missing
 required input or any deny wins. A successful connection grants no data access.
 
+An outbound **provider adapter** is a distinct, proposed component, not the
+agent worker. The worker remains zero-egress and credential-free. If a provider
+adapter is introduced, it receives only the broker-authorized inference
+projection through a bounded provider-neutral interface; it is a
+credential-bearing trusted component because some SDK token callbacks release
+raw access tokens to the runtime. Its source, policy, vault and tool access
+remain absent, and all network reachability must be independently confined to
+broker-controlled egress from process creation. SDK modes and callbacks are
+defense in depth, not containment. This is not implemented or enabled; see
+[ADR 0003](adr/0003-agent-transport.md#proposed-provider-neutral-boundary) and
+its [architecture](diagrams/copilot-adapter-architecture.mmd) and
+[trust-boundary](diagrams/copilot-adapter-trust-boundaries.mmd) diagrams.
+
 ### Registration, not provider name
 
 1. Derive origin, proposer and job/session from authenticated broker context, never request fields. Bind installation, mode, workspace, authorising principal, delegated subject, authenticated client registration and its generation. Keep the acting connector account separate.

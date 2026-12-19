@@ -1,0 +1,213 @@
+# Linux adapter launcher
+
+This package is a fail-closed Linux process launcher. It does not execute
+Copilot CLI, start an SDK session, provide credentials, or enable a live
+provider route. The default network policy is **no network namespace sharing
+and no external egress**.
+
+## Paths and process contract
+
+All host paths are explicit; there are no `PATH` lookups or host-home defaults.
+
+| Purpose | Host path / sandbox path | Contract |
+|---|---|---|
+| Bubblewrap | Explicit `BubblewrapPath`, commonly `/usr/bin/bwrap` | Every path component must be root-owned and not group/world writable. The executable is opened without following a final symlink, then executed through the launcher's pinned `/proc/<parent-pid>/fd/N` descriptor. It must have no setuid/setgid bits or file capabilities. |
+| Runtime image | Explicit `RuntimeRoot`, for example `/opt/ctrlaltdek/copilot-rootfs` | Every ancestor must be root-owned and not group/world writable. The directory fd is pinned and mounted read-only as `/`; the image has a complete per-file SHA-256 manifest and a list of permitted executable files. Symlinks, hardlinks, special files, writable files/directories and unlisted executables are rejected. |
+| Runtime binary | `RuntimeBinary`, relative to `RuntimeRoot`, for example `usr/bin/ctrlaltdek-copilot-adapter` | Must be a manifest-pinned executable. The adapter is invoked directly, never through a shell. Other executable files, such as a staged CLI child and required loader, must be explicitly listed. Arguments are startup flags only; do not put credentials, prompts, or request data in argv. |
+| Writable state | `/run/ctrlaltdek` inside the sandbox | Private tmpfs under a fresh tmpfs `/run`, with `config`, `data`, and `cache` directories. No host state path is mounted or created; state is volatile and disappears with the sandbox. The cgroup memory ceiling also bounds tmpfs-backed state. |
+| Resource boundary | Explicit delegated cgroup v2 `CgroupParent` | Every ancestor must be root-owned and protected; the final directory must be root-owned or delegated to the service account. Each run creates a `ctrlaltdek-…` child. CPU, memory, swap, and process ceilings are written there. The launcher never enables controllers or changes the parent. |
+
+`Start` requires the service process's effective, permitted, inheritable and
+ambient capability masks to be zero. It creates the bounded cgroup before
+spawning bubblewrap. Go's `SysProcAttr.UseCgroupFD` places bubblewrap in the
+prepared cgroup using
+`CLONE_INTO_CGROUP`, before its first instruction. If that kernel operation is
+unavailable, `exec.Start` fails; there is no move-after-start fallback.
+Bubblewrap then establishes user, PID, IPC, UTS, and **network** namespaces,
+drops capabilities, mounts the curated root read-only, installs a seccomp
+filter that denies non-Unix sockets and `io_uring`, overlays private
+volatile state under a fresh `/run`, private `/tmp` and `/sys`, `/dev` and
+`/proc`, and clears the runtime environment before executing the runtime. The
+trusted bubblewrap binary itself necessarily runs briefly before those
+namespaces are established; the adapter binary does not.
+
+The runtime receives no ambient environment or `PATH`, inherited stdin, or arbitrary descriptors. Its
+executable and rootfs directory are pinned by open
+file descriptors across `exec`; bubblewrap receives the rootfs using
+`--ro-bind-fd` and consumes the filter descriptor via `--seccomp`.
+stdout/stderr are always discarded. An optional connected Unix stream control
+socket is passed as fd 3, with `CTRLALTDEK_IPC_FD=3`. A distinct optional
+credential capability socket is passed as fd 4 only when fd 3 is present. The
+parent retains the respective peers. Treat both sockets as bearer capabilities;
+the launcher does not authenticate or authorize their protocols. With no
+socket, no additional descriptor is preserved. Ordinary
+adapter traffic must use the broker-mediated IPC protocol; this launcher
+provides no direct network route.
+
+Cancellation and `Process.Kill` write `1` to `cgroup.kill`, then cleanup checks
+`cgroup.events` until `populated 0`, then removes the cgroup. Volatile state
+dies with the sandbox namespace; it is never deleted from a host path. The
+cgroup is prepared only if `cpu`, `memory`, and `pids` are already
+available and enabled and `cgroup.kill`, `memory.swap.max`, and
+`memory.oom.group` are present. Missing controls, failed writes, unsupported
+namespaces, or cleanup that cannot be verified are errors. There is no
+systemd-run path or inference from systemd unit properties.
+
+## Rootfs manifest
+
+`Config.RootManifest` must enumerate every visible regular file in the staged
+root, with its lowercase SHA-256 digest and whether its execute bit is
+permitted. All executable files must be listed; common shell basenames
+(`sh`, `bash`, `dash`, `ash`, `busybox`, `zsh`, `fish`, `ksh`, `mksh`, `csh`,
+`tcsh`) are rejected. All visible directories and files must be root-owned;
+the walker rejects symlinks, hardlinks, special files, file capabilities and
+group/world-writable modes. `/run`, `/tmp`, `/dev`, `/proc`, and `/sys` are
+real directory mountpoints whose contents are masked and excluded from the
+manifest. Manifest entries are caller-supplied trusted configuration, not a
+signature or independent provenance check.
+
+The manifest constrains the files available for normal `execve`, but is not a
+kernel execution policy. A renamed or embedded shell, execution from a
+`memfd`, or malicious behavior in an explicitly allowed executable is not
+blocked by this launcher. The broker must pin and review the manifest; do not
+include shell/tool binaries for convenience.
+
+## Limits and proof status
+
+Required cgroup limits are finite: memory is 1 byte–1 TiB, CPU quota is
+bounded to 1024 CPUs with a 1 ms–1 s period, and PIDs are 1–65,536. These are
+maximum
+accepted configuration ranges, not recommended product defaults. Callers must
+select tighter profile-specific limits. Swap is set to zero. The service
+process's inherited `RLIMIT_CORE` soft and hard values must both be zero, and
+its `RLIMIT_NOFILE` hard value must be finite and at most 4096; the launcher
+checks but does not change either limit.
+
+Unit tests inspect generated namespace/mount/descriptor arguments, empty
+environment wiring, pre-exec cgroup placement, path/manifest rejection, and
+finite limits. An independent opt-in synthetic bubblewrap probe on Gaia ran
+the generated command with its cgroup attachment removed, verified the
+private IPC socket, checked selected setup descriptors were closed and
+observed denial of IPv4, IPv6 and other socket families. Separate kernel
+tests for the filter passed on Gaia ARM64 and Apex x64. These probes did not
+alter cgroups or launch the provider runtime and are not comprehensive proof
+of isolation.
+
+### Remaining gaps
+
+- The target host must supply a trusted curated rootfs, audited bubblewrap
+  binary, working unprivileged user/PID/network namespaces, and a pre-delegated
+  cgroup v2 subtree with CPU, memory, and PID controllers, zero process
+  capabilities, zero core-dump and bounded descriptor process limits. This
+  code does not configure or repair any of those host prerequisites.
+- `CLONE_INTO_CGROUP`, cgroup controller behavior, `cgroup.kill`, bubblewrap
+  compatibility on Apex, actual filesystem
+  visibility, network denial, and process-tree teardown still require
+  independent tests on each supported kernel/architecture. Settings or a
+  successful synthetic probe are not proof.
+- The manifest pins bytes only to caller-provided hashes. It does not establish
+  artifact provenance, license, loader/dependency correctness, or protection
+  against a privileged administrator replacing root-owned files during or
+  after verification.
+- No seccomp/Landlock rule prevents an allowed process from using
+  `execveat`/`memfd` or from launching an explicitly listed executable. Shell
+  detection is a basename denylist, not proof that no shell semantics exist.
+- The network filter is defense in depth: inherited sockets or descriptors
+  received over IPC could bypass socket-creation restrictions. The broker must
+  not pass unintended descriptors, and must independently test the complete
+  process tree and broker transport. The filter does not authorize or inspect
+  data sent over the permitted Unix IPC channel.
+- Network is denied entirely, not routed through broker egress. This package
+  does not implement credential delivery, SDK callbacks, operation-level
+  mediation, DNS/TLS policy, or live inference. The separate credential
+  channel is used only for synthetic tokens; it is not live custody. A
+  connected IPC socket is not evidence of those controls.
+- The SDK adapter and any Copilot CLI it starts must both be staged in the
+  curated rootfs, included in the hash manifest and use explicit in-root paths.
+  The launcher provides no `PATH`, does not download the CLI, and does not
+  execute it during tests.
+- If process cleanup cannot be verified, `Wait` returns an error and the cgroup
+  is left in place rather than pretending cleanup succeeded. Volatile state
+  remains available only to any still-running sandbox process; no host state
+  directory is created. An operator must investigate the process/cgroup before
+  removing any residual cgroup.
+
+Run the unit tests from `research/copilot-adapter`:
+
+```sh
+go test ./launcher
+CGO_ENABLED=0 CAD_TEST_BWRAP=1 go test -count=1 ./launcher -run TestLauncherCommandFilter
+```
+
+## Apex alternative: privileged transient service (candidate only)
+
+If Apex rejects the unprivileged user-namespace `uid_map`, do not weaken the
+host setting, try a `userns-try` fallback, or use a setuid bubblewrap binary.
+The current launcher must fail closed there. a candidate is a one-shot
+**system** transient service created by the privileged system manager, not a
+user unit, for example via `systemd-run --system --service-type=exec --wait
+--pipe --collect`
+with an explicit staged `RootDirectory` and properties equivalent to
+`DynamicUser=yes`, `PrivateNetwork=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`,
+`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`,
+empty `CapabilityBoundingSet`/`AmbientCapabilities`, finite `MemoryMax`,
+`MemorySwapMax=0`, `CPUQuota`, `TasksMax`, `RuntimeMaxSec`,
+`KillMode=control-group`, and `SendSIGKILL=yes`. This creates only transient
+manager state; it does not require persistent unit files or host sysctl/
+namespace changes. It requires separately authorized system-manager access
+and is not implemented here. `--pipe` changes the IPC contract to stdio; this
+fd-3 launcher cannot be used unchanged.
+
+Before accepting that route, independently inspect the launched PID's actual
+network/mount/user namespaces, effective cgroup files, capabilities, rootfs
+mounts, descriptors, filesystem writes, socket attempts, exec tree, and full
+cgroup teardown under synthetic probes. A successful unit start or the
+properties shown by `systemd-run` are not isolation evidence. If actual
+network denial, read-only filesystem, limits, or process cleanup cannot be
+observed, do not launch the adapter.
+
+An opt-in `TestSystemdTransientProbe` prepares a private synthetic root and
+starts a uniquely named, time-limited transient unit through already
+authenticated `sudo -n`. It exchanges synthetic bytes over a socket and checks
+selected PID, capability, namespace and cgroup properties independently.
+The test never invokes Copilot or consumes credentials. It refuses to start
+without the CPU, memory and PID controllers; it does not enable them.
+
+On an explicitly authorized test host, after authenticating sudo in the same
+terminal, run:
+
+```sh
+CGO_ENABLED=0 CAD_TEST_SYSTEMD=1 go test -count=1 -v ./launcher -run '^TestSystemdTransientProbe$'
+```
+
+The test attempts to stop its own unit if it fails; `RuntimeMaxSec=40s` is an
+additional limit, not a substitute for checking cleanup. A cleanup failure is
+reported for operator investigation. The probe has not yet run on Apex because
+its sudo authentication expired; Gaia rejects it before starting a unit
+because the memory controller is unavailable.
+
+## Gaia memory-controller investigation
+
+The running ARM64 kernel `6.12.115+rpt-rpi-v8` reports `CONFIG_MEMCG=y`,
+but its effective command line includes `cgroup_disable=memory` and the
+memory controller is absent from cgroup v2. The configured next boot uses a
+different kernel version (`6.12.119`), so a reboot would also change the
+running kernel. No boot files, host settings or running workloads were changed.
+
+The candidate minimum boot-file change is to append `cgroup_enable=memory`
+to the existing **single line** in `/boot/firmware/cmdline.txt`, preserving
+all other arguments, then reboot. Raspberry Pi kernel behavior and the
+ordering of this argument relative to the device-tree disable must first be
+verified for the installed next-boot kernel; the candidate is not yet a
+proven fix. A reboot interrupts all workloads, including the healthy
+CtrlAltDek deployment, and enabling the controller may change cgroup memory
+accounting or limits for other services. An operator must assess those effects
+and explicitly approve any change and reboot.
+
+If approved and applied, verify the running kernel, effective command line,
+`cgroup.controllers`, actual delegated memory limits and existing workload
+health after reboot. To roll back the boot argument, remove only the added
+`cgroup_enable=memory` token and reboot again. That rollback does **not** undo
+the separately configured kernel update; restoring the prior kernel requires
+a separate, operator-reviewed procedure. Keep the adapter disabled if memory
+enforcement cannot be independently demonstrated.

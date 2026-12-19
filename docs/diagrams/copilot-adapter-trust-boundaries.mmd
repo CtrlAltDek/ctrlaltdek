@@ -1,0 +1,28 @@
+flowchart TB
+    subgraph TBROKER["Trusted broker boundary"]
+        SRC["Authorized source projection"]
+        POLICY["Policy, consent, transfer budgets"]
+        VAULT["Vault: app secret + refresh token"]
+        WORKER["Agent worker: no network or credentials"]
+        VALIDATOR["Result validation and audit"]
+    end
+    subgraph TADAPTER["Separate credential-bearing adapter boundary"]
+        IPC["Provider-neutral typed IPC"]
+        SDK["SDK host + Copilot CLI runtime"]
+        TMP["Private ephemeral state"]
+    end
+    subgraph TEGRESS["Independent OS/network boundary"]
+        GUARD["Broker egress guard; deny by default"]
+        COPILOT["GitHub Copilot endpoints"]
+    end
+    DOWNSTREAM["Auto-selected downstream processor"]
+
+    SRC --> POLICY --> WORKER
+    WORKER <-->|"bounded request / response"| IPC
+    IPC <--> SDK
+    VAULT -->|"access token only; raw token enters adapter"| SDK
+    SDK --> TMP
+    SDK -->|"only permitted socket"| GUARD
+    GUARD -->|"approved operation and destination"| COPILOT
+    COPILOT -. "service may route after transfer" .-> DOWNSTREAM
+    SDK -->|"untrusted result and optional attribution"| VALIDATOR

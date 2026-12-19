@@ -16,6 +16,7 @@ Assets: connector and model credentials, encryption keys, source records, privat
 | Client → MCP gateway | Local registration credential or remote OAuth access token | Separate listeners and realms, verified registration, resource binding and permission intersection; no control API |
 | Agent → view service | JSON patch | Scoped personal authority, revision checks and viewer-specific rendering; no operational effects |
 | Agent → broker | Approve or publish | Pending intent only; independent trusted decision and execution; no direct provider credentials |
+| Agent worker → provider adapter | Model input/output | Bounded, versioned typed messages; worker has no network or credentials; provider adapter is separately isolated and treated as credential-bearing |
 | Broker → destination | Discord post, PR review | Correct effective identity, scope, target, audience and payload; revalidation |
 | Browser → broker | Approval click | Real authenticated operator, trusted UI, CSRF/origin protections |
 | Broker → OS vault/data store | Token resolution, data key use | Least privilege, scoped encrypted state, no fallback |
@@ -29,6 +30,8 @@ Assets: connector and model credentials, encryption keys, source records, privat
 - Agent passes private data through apparently benign action (e.g. summary, encoded string, DNS, redirect, model prompt, export). Restrict agent input and egress, propagate trusted provenance, bind data permissions to effective request. Unknown provenance blocks automatic external transfer; don't claim perfect information flow tracking.
 - SSRF and DNS rebinding against loopback, link-local, cloud metadata, private network or alternate IP representations. Validate resolved destinations and redirects, connect to verified target, enforce explicit allowlist/policy, disallow by default outside registered target scope. Deliberate internal targets require trusted configuration and network policy; never permit URL injection or implicit private-network access.
 - Agent bypasses broker via local CLI/executable, MCP/tool, hidden hook, direct network or inherited env. Prove isolation and prevent unrestricted execution; disable unsupported transports. No arbitrary shell MVP.
+- A provider runtime uses its raw Copilot token, sends authorized content to an unapproved endpoint, bypasses the selected proxy through direct/loopback/IPv6/explicit-proxy paths, or leaks through telemetry, logs or session state. Keep the agent worker zero-egress and credential-free; isolate the provider adapter from first instruction, restrict sockets at OS level, use no inherited env/config and no tools/extensions/MCP/skills, validate typed messages and output, and independently capture network/filesystem/process effects. Treat SDK `ModeEmpty`, callbacks and tool settings as defense in depth only.
+- An Auto route chooses an unknown downstream model provider after the broker has released data. Model-resolution and usage events may be optional or post-dispatch. Deny Auto unless the processor grant explicitly allows unknown downstream processors; do not infer authorization from a later event or usage record.
 - PR changes after approval, account/channel changes, consent revocation, duplicate/replayed request, race or ambiguous remote response. Bind resource revision and destination, check current grant, atomic consumption for once-only consent, idempotency and explicit unknown outcome. Test concurrent requests and cancellation.
 - Unauthorised browser page invokes localhost API, action UI is spoofed by a generated view, session fixation/CSRF or stolen cookie. Origin/host and session checks, non-agent-controlled trusted UI, CSP, authenticated pairing and separate administrative permission.
 - Keychain locked/missing, wrong account, corrupted/tampered ciphertext or backup, disk exfiltration. Block, surface safe error, authenticate ciphertext and minimise metadata; verify no unencrypted credentials, payloads or sensitive data in storage/logs.
@@ -125,10 +128,42 @@ real target, credentials, exposure or cost.
 | M / remote OAuth | Verify exact issuer/resource, authorised discovery and S256 flow through the selected remote path | Reject local credential fallback, wrong audience, missing scope, unapproved metadata fetch and replayed code/refresh, even behind a loopback relay |
 | V / presentation | Multiple direct temporary edits within one grant, attributable revisions, conflict handling, restore, delete and revocation | Reject quota excess, stale revision, source creation, persistence or sharing escalation, hidden operations and executable content. Remove viewer access and check titles, aggregates, history, caches and streams; no implicit external calls |
 | A / outbound | Verified artifacts, cold-start confinement, approved broker-only wire request, strict output validation and complete job cleanup | Missing or changed dependency, lazy download, direct network, inherited credentials, host files, tools, transport fallback, excessive output or late completion: no unauthorised send, mutation or orphan |
+| A / provider adapter | Separate credential-bearing adapter with a provider-neutral bounded protocol; broker-only token resolution; operation-specific auth/catalog/inference/telemetry policy; kernel-enforced egress through the broker; independent process, file, DNS and socket capture; Auto processor policy explicitly permits or denies unknown downstream processors | Reject callback-only claims, MODE_EMPTY-as-isolation claims, proxy/DNS bypass, ambient proxy/PAC/WPAD, raw token in worker/logs, unknown operation/destination, over-limit or malformed output, unbounded persistence, uncontained child process, and any Auto transfer without explicit unknown-processor authorization |
 | T / remote profile | Authenticated edge-to-broker routing, OAuth across the actual topology, least disclosure, isolation, redacted logs and teardown | Reject cross-customer routing, stripped auth, control-plane exposure, a broker-access key outside broker custody or policy bypass; infrastructure identity alone never grants data |
 | S / personal hosted, optional | For the chosen route: documented support, a registered client presenting its own credential or key with identity and custody the broker can verify, short-lived, audience-bound, sender-constrained user OAuth, distinct processor and transfer grants, a separate one-shot consent and one request to an isolated fixture-only broker. A fresh, independent broker nonce bound to the run and request returns through the authenticated round trip, and the receipt matches the host tool result and trusted broker evidence | Static Sites-only output; unverifiable client identity or custody; broker credentials or keys in the adapter or host; a forwarded bearer; an IP address, client label, personal visibility, unsigned header or DPoP alone treated as identity; replayed, expired or revoked token, grant or nonce; unchecked error bodies; fixture or control endpoint reuse; relay or route fallback; live data or a second request. Unknown stays unknown |
 | W / external effect | Independently reviewed decision, matched actor, exact target, current permission, payload, audience and provider evidence | Deny changed head, unverifiable required condition, new member or altered mentions. Ambiguous delivery requires reconciliation; cleanup is another operation |
 | E / managed deployment | Demonstrate required federation, vault, hook and network controls on that deployment | Fail closed when any mandatory control loses coverage; never switch to personal identity or unmanaged transport |
+
+### Copilot isolated-adapter research gate (19 December 2026)
+
+The versioned upstream evidence and prototype design are in
+[ADR 0003](adr/0003-agent-transport.md#versioned-upstream-evidence-and-revised-scope).
+The prior v2.0.15 / CLI 1.0.128 offline no-go remains scoped to its original
+conditions; it is not an architectural impossibility result. The SDK v2.0.16
+and CLI v1.0.129 are pinned for a synthetic, provider-neutral harness only.
+The installed Go module checksum and the downloaded ARM64 CLI release digest
+were checked, but the CLI release is mutable and no independent signed
+provenance attestation has been established. The binary is not in the repo or
+live deployment.
+
+The development host is Linux ARM64. Its cgroup v2 controllers expose
+`cpuset`, `cpu`, `io` and `pids`, but not `memory`. Therefore the Copilot CLI
+runtime was **not started**: there is no enforceable per-job memory limit, and
+the current host must not be reconfigured to bypass this blocker. No OAuth app,
+real credentials, live inference, source data, network endpoint, or running
+deployment was changed. Configuration/protocol tests and a separate
+network-namespace smoke test are not evidence of runtime containment or actual
+subscription behavior.
+
+Still required before any real run: independently signed/reviewed artifact
+provenance and license handling; a dedicated memory/CPU/process-limited
+boundary; complete startup/auth/refresh/catalog/inference/telemetry socket
+capture; proof that only broker egress is reachable from first instruction;
+credential/log/persistence/tool/extension attacks; synthetic model Auto and
+usage event validation; and Gaia ARM64 startup/idle/peak memory/CPU/latency/
+cancellation benchmarks. An offline synthetic endpoint cannot establish
+entitlement, billing, upstream Auto selection, downstream processor identity,
+or production TLS inspection.
 
 ## Residual risks
 
@@ -211,6 +246,9 @@ secret-leak testing and independent cryptographic review remain open gates.
 ### Not yet enforced or not yet verified
 
 - **Agent integration.** Only the in-process fake agent runs. The tested subscription path is blocked ([ADR 0003](adr/0003-agent-transport.md)); the [inbound proposal](adr/0007-inbound-mcp-interface.md) is not a deployed gateway. The [personal hosted test](#personal-hosted-evidence) reached no broker.
+- **Isolated Copilot research.** The SDK runtime would hold a raw provider token and is therefore a credential-bearing trust boundary, not the zero-egress agent worker. A research launcher, OAuth lifecycle and fixed-route broker HTTP primitive are unwired and tested only with synthetic inputs. They do not establish actual runtime containment, credential custody, operator consent, process execution restrictions or complete network/data-transfer mediation. In particular, destination allowlisting or encrypted CONNECT traffic cannot prove what information leaves through an allowed service; Auto's downstream processor may remain unknown until after transfer. See [ADR 0003](adr/0003-agent-transport.md).
+- **Executable allowlist limitations.** A synthetic Apex x64 test found that Landlock file-execution rules alone allowed memfd execution and execution through an allowed dynamic loader. The pinned CLI declares a dynamic interpreter. The launcher must not treat a file manifest or Landlock alone as proof that arbitrary execution is blocked; test the complete runtime and combined kernel controls independently.
+- **Operator-session lifetime.** HTTP handlers use the session snapshot authenticated by their middleware, avoiding a second lookup racing with expiry or logout. This is not a broker-held authorization capability: an already-authenticated request can continue after a concurrent logout, and live processor registration and transfer must not rely on that snapshot as a current consent check.
 - **Real hooks.** No real hook integration exists; all hooks are simulated. Hook discovery of repository hooks is not implemented.
 - **Real provider writes and live GitHub reads.** These are disabled, and their release gates above are not yet met with real credentials.
 - **Platforms.** Hosted race tests target Ubuntu and macOS, not the development Pi. The macOS Keychain and Windows Credential Manager paths require separate opt-in tests.

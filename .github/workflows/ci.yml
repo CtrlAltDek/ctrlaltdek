@@ -46,6 +46,35 @@ jobs:
             GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /dev/null ./cmd/ctrlaltdek
           done
 
+  provider-adapter-research:
+    name: provider adapter synthetic harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: research/copilot-adapter/go.sum
+      - name: test provider-neutral protocol
+        run: go test -count=1 ./internal/adapterprotocol
+      - name: check containment probe syntax
+        run: sh -n research/copilot-adapter/containment-probe.sh
+      - name: test synthetic SDK harness
+        working-directory: research/copilot-adapter
+        run: go test -count=1 ./...
+      - name: race-test synthetic SDK harness
+        working-directory: research/copilot-adapter
+        run: go test -race -count=1 ./...
+      - name: vet synthetic SDK harness
+        working-directory: research/copilot-adapter
+        run: go vet ./...
+      - name: scan synthetic SDK dependencies
+        working-directory: research/copilot-adapter
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -68,7 +97,15 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: gitleaks
-        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git . --no-banner --redact
+        run: |
+          set +e
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 git . --no-banner --redact --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"
+          status=$?
+          set -e
+          if [ -f "$RUNNER_TEMP/gitleaks.json" ]; then
+            jq -r '.[] | "\(.RuleID) \(.File):\(.StartLine) commit \(.Commit)"' "$RUNNER_TEMP/gitleaks.json"
+          fi
+          exit "$status"
       - name: web unit tests
         run: node --test web/test/*.test.mjs
 
