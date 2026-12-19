@@ -97,7 +97,15 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: gitleaks
-        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git . --no-banner --redact
+        run: |
+          set +e
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 git . --no-banner --redact --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"
+          status=$?
+          set -e
+          if [ -f "$RUNNER_TEMP/gitleaks.json" ]; then
+            jq -r '.[] | "\(.RuleID) \(.File):\(.StartLine) commit \(.Commit)"' "$RUNNER_TEMP/gitleaks.json"
+          fi
+          exit "$status"
       - name: web unit tests
         run: node --test web/test/*.test.mjs
 
