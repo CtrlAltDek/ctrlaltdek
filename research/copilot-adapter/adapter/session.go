@@ -1,0 +1,78 @@
+package adapter
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
+)
+
+// RunAutoSession creates one SDK session, executes one approved turn and
+// force-stops the client. CreateSession can start or restart the CLI. The
+// caller must first confine the entire process tree, authorize the complete
+// transfer, provide a session-bound credential callback and enforce egress.
+// The launcher must still kill descendants and erase private session state.
+// This function is not wired to the product or a live transport.
+func RunAutoSession(ctx context.Context, client *copilot.Client, tokenProvider copilot.GitHubTokenProvider, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+	if client == nil {
+		return adapterprotocol.Response{}, errors.New("provider client unavailable")
+	}
+	return runAutoSession(ctx, sdkSessionClient{client}, tokenProvider, req)
+}
+
+type sessionClient interface {
+	create(context.Context, *copilot.CreateSessionOptions) (TurnSession, error)
+	forceStop()
+}
+
+type sdkSessionClient struct{ client *copilot.Client }
+
+func (c sdkSessionClient) create(ctx context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
+	s, err := c.client.CreateSession(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	if s == nil {
+		return nil, errors.New("provider session unavailable")
+	}
+	return s, nil
+}
+
+func (c sdkSessionClient) forceStop() { c.client.ForceStop() }
+
+func runAutoSession(ctx context.Context, client sessionClient, tokenProvider copilot.GitHubTokenProvider, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+	defer client.forceStop()
+	if ctx == nil || tokenProvider == nil || adapterprotocol.ValidateRequest(req, time.Now()) != nil {
+		return adapterprotocol.Response{}, errors.New("provider request rejected")
+	}
+	response := adapterprotocol.Response{
+		Version: adapterprotocol.Version, RequestID: req.RequestID, ProfileID: req.ProfileID,
+		ProcessorID: req.ProcessorID, CredentialGeneration: req.CredentialGeneration,
+		Outcome: adapterprotocol.OutcomeFailed,
+	}
+	if req.ModelPolicy != adapterprotocol.ModelAuto {
+		response.ErrorCode = "denied"
+		return response, nil
+	}
+	if ctx.Err() != nil {
+		response.ErrorCode = "cancelled"
+		return response, nil
+	}
+	sessionCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(req.DeadlineUnixMS))
+	defer cancel()
+	session, err := client.create(sessionCtx, autoSessionOptions(tokenProvider))
+	if err != nil || session == nil {
+		response.ErrorCode = "unavailable"
+		if sessionCtx.Err() != nil {
+			response.ErrorCode = "cancelled"
+		}
+		return response, nil
+	}
+	if sessionCtx.Err() != nil {
+		response.ErrorCode = "cancelled"
+		return response, nil
+	}
+	return ExecuteTurn(sessionCtx, session, req)
+}

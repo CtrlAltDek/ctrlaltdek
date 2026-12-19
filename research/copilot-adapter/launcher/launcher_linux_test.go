@@ -1,0 +1,257 @@
+//go:build linux
+
+package launcher
+
+import (
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestBuildArgsEstablishesSandboxBeforeRuntimeExec(t *testing.T) {
+	cfg := Config{
+		RuntimeRoot:   "/opt/ctrlaltdek/rootfs",
+		RuntimeBinary: "usr/bin/adapter",
+	}
+	args := buildArgs(cfg, "/proc/self/fd/4", "--mode", "inert")
+	separator := indexOf(args, "--")
+	if separator < 0 {
+		t.Fatal("missing command separator")
+	}
+	for _, required := range []string{
+		"--unshare-user",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--unshare-net",
+		"--die-with-parent",
+		"--new-session",
+		"--cap-drop",
+		"--ro-bind",
+		"--dir",
+		"--tmpfs",
+		"--dev",
+		"--proc",
+		"--clearenv",
+	} {
+		if indexOf(args[:separator], required) < 0 {
+			t.Errorf("sandbox argument %q is missing before runtime exec", required)
+		}
+	}
+	if indexOf(args[:separator], "--share-net") >= 0 {
+		t.Fatal("network namespace is explicitly shared")
+	}
+	if indexOf(args[:separator], "--bind") >= 0 {
+		t.Fatal("sandbox exposes a writable host bind mount")
+	}
+	if !hasSequence(args[:separator], "--cap-drop", "ALL") {
+		t.Fatal("sandbox does not drop all capabilities")
+	}
+	wantCommand := []string{"/usr/bin/adapter", "--mode", "inert"}
+	if !equalStrings(args[separator+1:], wantCommand) {
+		t.Fatalf("runtime command = %q; want %q", args[separator+1:], wantCommand)
+	}
+	if !hasSequence(args, "--ro-bind", "/proc/self/fd/4", "/") ||
+		!hasSequence(args, "--tmpfs", "/run") ||
+		!hasSequence(args, "--tmpfs", "/sys") ||
+		!hasSequence(args, "--dir", stateMount) ||
+		!hasSequence(args, "--dir", stateMount+"/config") {
+		t.Fatalf("filesystem mounts do not match private-root/volatile-state contract: %q", args)
+	}
+}
+
+func TestBuildArgsPassesOnlyExplicitBrokerSocket(t *testing.T) {
+	cfg := Config{
+		BubblewrapPath: "/usr/bin/bwrap",
+		RuntimeRoot:    "/opt/runtime",
+		RuntimeBinary:  "bin/adapter",
+		ControlSocket:  &os.File{},
+	}
+	bubblewrapFile := &os.File{}
+	runtimeRootFile := &os.File{}
+	cmd := newCommand(cfg, 17, bubblewrapFile, runtimeRootFile)
+	if len(cmd.ExtraFiles) != 3 || cmd.ExtraFiles[0] != cfg.ControlSocket ||
+		cmd.ExtraFiles[1] != bubblewrapFile || cmd.ExtraFiles[2] != runtimeRootFile {
+		t.Fatalf("command descriptor order = %v; want socket, pinned bubblewrap, pinned rootfs", cmd.ExtraFiles)
+	}
+	if cmd.Path != "/proc/self/fd/4" || cmd.Args[0] != cfg.BubblewrapPath {
+		t.Fatalf("bubblewrap is not executed through its pinned fd: path=%q argv0=%q", cmd.Path, cmd.Args[0])
+	}
+	args := buildArgs(cfg, "/proc/self/fd/5")
+	if !hasSequence(args, "--preserve-fds", "1") {
+		t.Fatalf("expected exactly one preserved descriptor: %q", args)
+	}
+	if !hasSequence(args, "--setenv", "CTRLALTDEK_IPC_FD", "3") {
+		t.Fatalf("missing fixed child IPC descriptor contract: %q", args)
+	}
+	cfg.ControlSocket = nil
+	args = buildArgs(cfg, "/proc/self/fd/4")
+	if !hasSequence(args, "--preserve-fds", "0") || indexOf(args, "CTRLALTDEK_IPC_FD") >= 0 {
+		t.Fatalf("unexpected inherited IPC descriptor: %q", args)
+	}
+}
+
+func TestCommandDoesNotInheritAmbientEnvironmentOrDescriptors(t *testing.T) {
+	cfg := Config{
+		BubblewrapPath: "/usr/bin/bwrap",
+		RuntimeRoot:    "/opt/runtime",
+		RuntimeBinary:  "bin/adapter",
+	}
+	cmd := newCommand(cfg, 17, &os.File{}, &os.File{})
+	if len(cmd.Env) != 0 {
+		t.Fatalf("wrapper environment = %q; want no inherited variables", cmd.Env)
+	}
+	if len(cmd.ExtraFiles) != 2 || cmd.Path != "/proc/self/fd/3" ||
+		!hasSequence(cmd.Args, "--ro-bind", "/proc/self/fd/4", "/") {
+		t.Fatalf("pinned wrapper/rootfs descriptors are not wired: path=%q extras=%d args=%q", cmd.Path, len(cmd.ExtraFiles), cmd.Args)
+	}
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.UseCgroupFD || cmd.SysProcAttr.CgroupFD != 17 {
+		t.Fatalf("process is not attached to its cgroup before exec: %#v", cmd.SysProcAttr)
+	}
+	if cmd.SysProcAttr.Pdeathsig != syscall.SIGKILL {
+		t.Fatalf("parent-death signal = %v; want SIGKILL", cmd.SysProcAttr.Pdeathsig)
+	}
+	if indexOf(cmd.Args, "PATH") >= 0 {
+		t.Fatal("runtime environment still contains an ambient PATH")
+	}
+	if cmd.Stdin != nil || cmd.Stdout == nil || cmd.Stderr == nil {
+		t.Fatal("standard streams are not isolated from ambient process descriptors")
+	}
+}
+
+func TestLimitsRejectUnboundedAndInvalidValues(t *testing.T) {
+	tests := []struct {
+		name   string
+		limits Limits
+	}{
+		{"zero memory", Limits{CPUQuotaUS: 100000, CPUPeriodUS: 100000, PIDs: 32}},
+		{"unbounded CPU", Limits{MemoryBytes: 64 << 20, CPUPeriodUS: 100000, PIDs: 32}},
+		{"zero pids", Limits{MemoryBytes: 64 << 20, CPUQuotaUS: 100000, CPUPeriodUS: 100000}},
+		{"excessive pids", Limits{MemoryBytes: 64 << 20, CPUQuotaUS: 100000, CPUPeriodUS: 100000, PIDs: 65537}},
+		{"excessive CPU", Limits{MemoryBytes: 64 << 20, CPUQuotaUS: 1025_00000, CPUPeriodUS: 100000, PIDs: 32}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateLimits(test.limits); err == nil {
+				t.Fatal("invalid or unbounded limits were accepted")
+			}
+		})
+	}
+	if err := validateLimits(Limits{MemoryBytes: 64 << 20, CPUQuotaUS: 100000, CPUPeriodUS: 100000, PIDs: 32}); err != nil {
+		t.Fatalf("valid finite limits rejected: %v", err)
+	}
+}
+
+func TestInheritedRlimitsRequireNoCoreDumpAndBoundedFDs(t *testing.T) {
+	tests := []struct {
+		name   string
+		core   unix.Rlimit
+		nofile unix.Rlimit
+	}{
+		{"core soft enabled", unix.Rlimit{Cur: 1, Max: 1}, unix.Rlimit{Cur: 256, Max: 1024}},
+		{"core hard enabled", unix.Rlimit{Cur: 0, Max: 1}, unix.Rlimit{Cur: 256, Max: 1024}},
+		{"unbounded descriptors", unix.Rlimit{Cur: 0, Max: 0}, unix.Rlimit{Cur: 256, Max: unix.RLIM_INFINITY}},
+		{"too many descriptors", unix.Rlimit{Cur: 0, Max: 0}, unix.Rlimit{Cur: 256, Max: 4097}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateInheritedLimits(test.core, test.nofile); err == nil {
+				t.Fatal("unsafe inherited resource limits were accepted")
+			}
+		})
+	}
+	if err := validateInheritedLimits(unix.Rlimit{}, unix.Rlimit{Cur: 256, Max: 4096}); err != nil {
+		t.Fatalf("valid inherited limits rejected: %v", err)
+	}
+}
+
+func TestCapabilityStatusMustBeCompleteAndEmpty(t *testing.T) {
+	status := "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"
+	if err := validateCapabilityStatus(status); err != nil {
+		t.Fatalf("empty capability state rejected: %v", err)
+	}
+	if err := validateCapabilityStatus(status + "CapEff:\t0000000000000001\n"); err == nil {
+		t.Fatal("nonzero effective capability accepted")
+	}
+	if err := validateCapabilityStatus("CapEff:\t0000000000000000\n"); err == nil {
+		t.Fatal("incomplete capability state accepted")
+	}
+}
+
+func TestValidateArgumentsRejectsNULAndOversize(t *testing.T) {
+	for _, args := range [][]string{
+		{"--bad\x00arg"},
+		{strings.Repeat("x", 4097)},
+	} {
+		if err := validateArguments(args); err == nil {
+			t.Fatalf("invalid arguments accepted: %q", args)
+		}
+	}
+	if err := validateArguments([]string{"--mode", "fixture"}); err != nil {
+		t.Fatalf("valid startup flags rejected: %v", err)
+	}
+}
+
+func TestRuntimePathMustStayInsideRoot(t *testing.T) {
+	for _, path := range []string{"/usr/bin/copilot", "../copilot", "bin/../../copilot"} {
+		cfg := Config{RuntimeBinary: path}
+		if err := validateRuntimeBinaryPath(cfg.RuntimeBinary); err == nil {
+			t.Fatalf("unsafe runtime path accepted: %q", path)
+		}
+	}
+	if err := validateRuntimeBinaryPath("usr/bin/copilot"); err != nil {
+		t.Fatalf("valid root-relative path rejected: %v", err)
+	}
+}
+
+func TestParsePopulatedFailsClosedOnUnknownState(t *testing.T) {
+	for _, value := range []string{"", "populated 2\n", "frozen 0\n"} {
+		if _, err := parsePopulated(value); err == nil {
+			t.Fatalf("invalid cgroup.events accepted: %q", value)
+		}
+	}
+	populated, err := parsePopulated("populated 0\n")
+	if err != nil || populated {
+		t.Fatalf("empty cgroup state parsed as populated=%v, err=%v", populated, err)
+	}
+}
+
+func indexOf(values []string, value string) int {
+	for i, entry := range values {
+		if entry == value {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasSequence(values []string, sequence ...string) bool {
+	for i := 0; i+len(sequence) <= len(values); i++ {
+		match := true
+		for j := range sequence {
+			if values[i+j] != sequence[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

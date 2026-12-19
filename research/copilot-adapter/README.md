@@ -4,9 +4,9 @@ This is an offline research module, not a live provider integration. It pins
 the Copilot Go SDK at v2.0.16 and constructs `ModeEmpty`, token-provider,
 HTTP request-handler and WebSocket-handler configuration using synthetic
 values and an ephemeral loopback endpoint. It includes a one-turn executor
-compatible with an existing SDK session; tests use a fake session. It
-deliberately does not call `copilot.NewClient`, `Client.Start`, or spawn the
-CLI, and the executor is not wired to the product or a live transport.
+and session lifecycle compatible with the pinned SDK; tests use fake sessions.
+It deliberately does not call `copilot.NewClient`, `Client.Start`, or spawn the
+CLI in tests, and is not wired to the product or a live transport.
 
 Run the bounded unit tests from this directory:
 
@@ -60,6 +60,22 @@ The caller must also establish that the session uses Auto; the executor cannot
 inspect a pre-existing session's model configuration. No structured-output
 schema is supplied, so acceptance of JSON by an actual model is unverified.
 
+`RunAutoSession` applies the explicit Auto session configuration before the
+turn and force-stops its SDK client afterward. SDK session creation can start
+or restart the CLI, so the caller must establish the OS boundary before
+calling it. Force-stop is not process-tree cleanup or proof of erased state.
+For a single root usage event observed during the turn, the executor records
+reported model, opaque provider ID and complete token counts when present.
+The reported provider ID is not treated as an underlying processor identity.
+Multiple usage events and partial counts are not aggregated or guessed, and
+events that arrive after the turn may not be observed.
+
+The [Linux launcher](launcher/README.md), [experimental OAuth lifecycle](../../internal/copilotauth/README.md),
+and `internal/brokernet` fixed-operation HTTP primitive are separate, unwired
+components. Unit tests for these and the protocol passed on Gaia ARM64 and
+Apex x64. Those tests did not launch the CLI, establish an operator session,
+prove a provider credential store, or authorize an actual model transfer.
+
 The harness's `PolicyTransport` is intentionally synthetic: direct HTTP only
 to a loopback IP literal and explicit port, exact operation paths/methods,
 operation grants, no redirects, no proxy/environment fallback, and strict
@@ -76,6 +92,19 @@ The binary is not included here. Its upstream release is mutable, has no
 independently verified signed provenance in this research, and has a separate
 license. Do not execute or redistribute it based on the digest alone.
 
+The separately downloaded Linux x64 v1.0.129 archive matched the release API
+SHA-256 `b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87`;
+its extracted ELF64/x86-64 executable had SHA-256
+`d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3`.
+The pinned tag commit is unsigned and the GitHub SLSA attestation lookup
+returned HTTP 404. Neither absence of other attestations nor artifact
+acceptance is established, and the executable was not run. Separately,
+`npm audit signatures` verified the registry signature on
+`@github/copilot-linux-x64@1.0.129`; its executable had the same SHA-256.
+The package was installed only in a disposable verification directory with
+scripts disabled and a cross-architecture override. The registry signature is
+not a source-to-binary provenance attestation.
+
 ## Evidence matrix
 
 | Property | Result | What remains unproven |
@@ -85,7 +114,7 @@ license. Do not execute or redistribute it based on the digest alone.
 | Empty mode and synthetic auth | Configuration explicitly selects `ModeEmpty`, empty non-nil tool allowlist, no inherited runtime environment, logged-in-user auth off, and a synthetic-only token callback. | No CLI session was created; SDK defaults do not enforce OS isolation. |
 | Provider-neutral protocol | Focused Go tests cover strict fields, malformed/oversized frames, Auto unknown-processor deny/allow, correlation, cross-profile and credential-generation substitution, unknown outcomes, optional attribution/usage and safe errors. | Protocol is not wired to `app.App` or a production broker/adapter IPC channel. |
 | Framed channel | Single-use, bounded request/response channel rejects malformed frames, correlates responses and treats interrupted or malformed responses as unknown. Linux tests exchange a synthetic request over a socket pair inherited by a child process. | The socket pair is a bearer capability and is not connected to a confined adapter. Process identity, descriptor hygiene, transfer authorization and actual runtime isolation remain unverified. |
-| SDK turn execution | `ExecuteTurn` compiles against the pinned SDK session; fake-session tests cover one-turn dispatch, Auto policy, response correlation, cancellation/abort and invalid output. | A real SDK session has not run. Session creation, authenticated IPC, isolation, credentials, operation-level egress and actual model response validation remain unimplemented. |
+| SDK turn execution | The Auto session lifecycle and `ExecuteTurn` compile against the pinned SDK; fake-session tests cover session configuration, one-turn dispatch, cancellation, shutdown calls, result validation and advisory usage. | A real SDK session has not run. Client startup wiring, authenticated IPC, isolation, credentials, operation-level egress and actual model response validation remain unimplemented. Force-stop does not prove process-tree cleanup. |
 | Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
 | Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |
 | Apex transient service probe | On x86_64 Apex, an independently inspected privileged transient service had a separate network namespace, hidden home, a 32 MiB memory limit and no effective capabilities. The static probe reported absent selected host paths and environment canary, no extra descriptors below 1024, and blocked IPv4/IPv6 socket creation. A separate limited user scope was OOM-killed after exceeding its 32 MiB limit. | The probe is synthetic and some checks are self-reported; it does not establish complete filesystem, descriptor, process or syscall isolation, actual runtime containment, broker egress, or Gaia ARM64 behavior. Unprivileged user services silently ignored private-network and home-protection settings on this host. |

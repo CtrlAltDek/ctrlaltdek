@@ -19,6 +19,16 @@ type fakeTurnSession struct {
 	sendCalls  int
 }
 
+type observedTurnSession struct {
+	*fakeTurnSession
+	handler copilot.SessionEventHandler
+}
+
+func (s *observedTurnSession) On(handler copilot.SessionEventHandler) func() {
+	s.handler = handler
+	return func() { s.handler = nil }
+}
+
 func (s *fakeTurnSession) SendAndWait(ctx context.Context, options copilot.MessageOptions) (*copilot.SessionEvent, error) {
 	s.sendCalls++
 	return s.send(ctx, options)
@@ -160,5 +170,54 @@ func TestBrokerChannelRunsOneSyntheticSDKTurn(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExecuteTurnReportsOnlyObservedModelProviderAndUsage(t *testing.T) {
+	input, output, actual := int64(11), int64(7), "reported-model"
+	session := &observedTurnSession{fakeTurnSession: &fakeTurnSession{}}
+	session.send = func(context.Context, copilot.MessageOptions) (*copilot.SessionEvent, error) {
+		session.handler(copilot.SessionEvent{Data: &copilot.AssistantUsageData{
+			Model: "auto", ResponseModel: &actual,
+			Provider: &copilot.ModelProviderRef{ID: "reported-provider"}, InputTokens: &input, OutputTokens: &output,
+		}})
+		return &copilot.SessionEvent{Data: &copilot.AssistantMessageData{Content: `{}`}}, nil
+	}
+	resp, err := ExecuteTurn(t.Context(), session, turnRequest())
+	if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted || resp.Attribution == nil ||
+		resp.Attribution.ResolvedModel != actual || resp.Attribution.ReportedProviderID != "reported-provider" ||
+		resp.Attribution.DownstreamProcessor != "" || resp.Usage == nil ||
+		resp.Usage.InputTokens != input || resp.Usage.OutputTokens != output || session.handler != nil {
+		t.Fatalf("unexpected observed attribution: %+v, %v", resp, err)
+	}
+}
+
+func TestExecuteTurnDoesNotInventUsageForAmbiguousOrPartialEvents(t *testing.T) {
+	input, child, checkpoint := int64(5), "child", true
+	cases := map[string][]copilot.SessionEvent{
+		"multiple": {
+			{Data: &copilot.AssistantUsageData{Model: "one"}},
+			{Data: &copilot.AssistantUsageData{Model: "two"}},
+		},
+		"partial": {{Data: &copilot.AssistantUsageData{Model: "auto", InputTokens: &input}}},
+		"subagent and replay": {
+			{AgentID: &child, Data: &copilot.AssistantUsageData{Model: "child-model"}},
+			{Checkpoint: &checkpoint, Data: &copilot.AssistantUsageData{Model: "replayed-model"}},
+		},
+	}
+	for name, events := range cases {
+		t.Run(name, func(t *testing.T) {
+			session := &observedTurnSession{fakeTurnSession: &fakeTurnSession{}}
+			session.send = func(context.Context, copilot.MessageOptions) (*copilot.SessionEvent, error) {
+				for _, event := range events {
+					session.handler(event)
+				}
+				return &copilot.SessionEvent{Data: &copilot.AssistantMessageData{Content: `{}`}}, nil
+			}
+			resp, err := ExecuteTurn(t.Context(), session, turnRequest())
+			if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted || resp.Usage != nil || resp.Attribution != nil {
+				t.Fatalf("fabricated or ambiguous attribution: %+v, %v", resp, err)
+			}
+		})
 	}
 }

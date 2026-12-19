@@ -86,6 +86,9 @@ type Response struct {
 type Attribution struct {
 	ResolvedModel       string `json:"resolvedModel,omitempty"`
 	DownstreamProcessor string `json:"downstreamProcessor,omitempty"`
+	// ReportedProviderID is the upstream's opaque provider identifier. It is
+	// not evidence of which downstream processor received the request.
+	ReportedProviderID string `json:"reportedProviderId,omitempty"`
 }
 
 type Usage struct {
@@ -239,13 +242,16 @@ func ValidateResponse(req Request, resp Response) error {
 			return schema.Errf("resultJson", "invalid UTF-8")
 		}
 		if resp.Attribution != nil {
-			if resp.Attribution.ResolvedModel == "" && resp.Attribution.DownstreamProcessor == "" {
+			if resp.Attribution.ResolvedModel == "" && resp.Attribution.DownstreamProcessor == "" && resp.Attribution.ReportedProviderID == "" {
 				return schema.Errf("attribution", "must contain reported model or processor information")
 			}
 			if err := optionalText("attribution.resolvedModel", resp.Attribution.ResolvedModel, 128); err != nil {
 				return err
 			}
 			if err := optionalText("attribution.downstreamProcessor", resp.Attribution.DownstreamProcessor, 128); err != nil {
+				return err
+			}
+			if err := optionalText("attribution.reportedProviderId", resp.Attribution.ReportedProviderID, 128); err != nil {
 				return err
 			}
 		}

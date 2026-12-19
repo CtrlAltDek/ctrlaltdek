@@ -246,6 +246,7 @@ secret-leak testing and independent cryptographic review remain open gates.
 ### Not yet enforced or not yet verified
 
 - **Agent integration.** Only the in-process fake agent runs. The tested subscription path is blocked ([ADR 0003](adr/0003-agent-transport.md)); the [inbound proposal](adr/0007-inbound-mcp-interface.md) is not a deployed gateway. The [personal hosted test](#personal-hosted-evidence) reached no broker.
+- **Isolated Copilot research.** The SDK runtime would hold a raw provider token and is therefore a credential-bearing trust boundary, not the zero-egress agent worker. A research launcher, OAuth lifecycle and fixed-route broker HTTP primitive are unwired and tested only with synthetic inputs. They do not establish actual runtime containment, credential custody, operator consent, process execution restrictions or complete network/data-transfer mediation. In particular, destination allowlisting or encrypted CONNECT traffic cannot prove what information leaves through an allowed service; Auto's downstream processor may remain unknown until after transfer. See [ADR 0003](adr/0003-agent-transport.md).
 - **Real hooks.** No real hook integration exists; all hooks are simulated. Hook discovery of repository hooks is not implemented.
 - **Real provider writes and live GitHub reads.** These are disabled, and their release gates above are not yet met with real credentials.
 - **Platforms.** Hosted race tests target Ubuntu and macOS, not the development Pi. The macOS Keychain and Windows Credential Manager paths require separate opt-in tests.

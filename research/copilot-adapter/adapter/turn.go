@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,6 +20,68 @@ type TurnSession interface {
 }
 
 var _ TurnSession = (*copilot.Session)(nil)
+
+type eventSession interface {
+	On(copilot.SessionEventHandler) func()
+}
+
+type usageObservation struct {
+	mu       sync.Mutex
+	count    int
+	model    string
+	provider string
+	input    *int64
+	output   *int64
+}
+
+func (u *usageObservation) observe(event copilot.SessionEvent) {
+	if (event.AgentID != nil && *event.AgentID != "") || (event.Checkpoint != nil && *event.Checkpoint) {
+		return
+	}
+	data, ok := event.Data.(*copilot.AssistantUsageData)
+	if !ok || data == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.count >= 2 {
+		return
+	}
+	u.count++
+	if u.count != 1 {
+		return
+	}
+	u.model = data.Model
+	if data.ResponseModel != nil && *data.ResponseModel != "" {
+		u.model = *data.ResponseModel
+	}
+	if u.model == "auto" {
+		u.model = ""
+	}
+	if data.Provider != nil {
+		u.provider = data.Provider.ID
+	}
+	if data.InputTokens != nil && data.OutputTokens != nil {
+		input, output := *data.InputTokens, *data.OutputTokens
+		u.input, u.output = &input, &output
+	}
+}
+
+func (u *usageObservation) apply(response *adapterprotocol.Response) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	// Multiple usage events can represent retries or multiple model calls.
+	// Do not invent a single attribution or total for an ambiguous turn.
+	if u.count != 1 {
+		return
+	}
+	if u.model != "" || u.provider != "" {
+		response.Attribution = &adapterprotocol.Attribution{ResolvedModel: u.model, ReportedProviderID: u.provider}
+	}
+	if u.input != nil && u.output != nil {
+		response.Usage = &adapterprotocol.Usage{InputTokens: *u.input, OutputTokens: *u.output}
+	}
+}
 
 // ExecuteTurn runs a single approved Auto request against an existing session.
 // The trusted caller must ensure the session actually uses Auto: this function
@@ -48,6 +111,13 @@ func ExecuteTurn(ctx context.Context, session TurnSession, req adapterprotocol.R
 
 	turnCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(req.DeadlineUnixMS))
 	defer cancel()
+	var observation usageObservation
+	if subscriber, ok := session.(eventSession); ok {
+		unsubscribe := subscriber.On(observation.observe)
+		if unsubscribe != nil {
+			defer unsubscribe()
+		}
+	}
 	event, err := session.SendAndWait(turnCtx, copilot.MessageOptions{Prompt: req.PayloadJSON})
 	if err != nil || turnCtx.Err() != nil {
 		abortCtx, abortCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -71,9 +141,11 @@ func ExecuteTurn(ctx context.Context, session TurnSession, req adapterprotocol.R
 		return response, nil
 	}
 	response.Outcome, response.ResultJSON = adapterprotocol.OutcomeCompleted, message.Content
+	observation.apply(&response)
 	if err := adapterprotocol.ValidateResponse(req, response); err != nil {
 		// In particular, never return a result that arrived after its deadline.
 		response.Outcome, response.ResultJSON = adapterprotocol.OutcomeUnknown, ""
+		response.Attribution, response.Usage = nil, nil
 	}
 	return response, nil
 }

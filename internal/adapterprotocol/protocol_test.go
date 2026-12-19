@@ -125,6 +125,7 @@ func TestResponseValidationAndCorrelation(t *testing.T) {
 		"completed oversized":         withResult(testResponse(req, OutcomeCompleted), `"`+strings.Repeat("x", req.MaxOutputBytes)+`"`),
 		"negative usage":              withUsage(withResult(testResponse(req, OutcomeCompleted), `{}`), &Usage{InputTokens: -1}),
 		"empty attribution":           withAttribution(withResult(testResponse(req, OutcomeCompleted), `{}`), &Attribution{}),
+		"oversized provider":          withAttribution(withResult(testResponse(req, OutcomeCompleted), `{}`), &Attribution{ReportedProviderID: strings.Repeat("x", 129)}),
 	}
 	for name, resp := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -140,9 +141,15 @@ func TestResponseValidationAndCorrelation(t *testing.T) {
 		t.Fatalf("ambiguous response rejected: %v", err)
 	}
 	resp := withResult(testResponse(req, OutcomeCompleted), `{}`)
-	resp.Attribution, resp.Usage = &Attribution{ResolvedModel: "model-a"}, &Usage{InputTokens: 10, OutputTokens: 4}
-	if err := ValidateResponse(req, resp); err != nil {
+	resp.Attribution, resp.Usage = &Attribution{ReportedProviderID: "reported-provider"}, &Usage{InputTokens: 10, OutputTokens: 4}
+	wire, err = EncodeResponse(req, resp)
+	if err != nil {
 		t.Fatalf("optional post-transfer metadata rejected: %v", err)
+	}
+	got, err := DecodeResponse(wire, req)
+	if err != nil || got.Attribution == nil || got.Attribution.ReportedProviderID != "reported-provider" ||
+		got.Attribution.DownstreamProcessor != "" {
+		t.Fatalf("reported provider was lost or treated as a downstream processor: %+v, %v", got, err)
 	}
 }
 

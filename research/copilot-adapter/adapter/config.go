@@ -45,6 +45,10 @@ func SyntheticOptions(stateDir string, transport http.RoundTripper) (*copilot.Cl
 // SyntheticSessionOptions explicitly disables the runtime's optional tools and
 // persistent/discovery features. The token callback returns only a fake value.
 func SyntheticSessionOptions() *copilot.CreateSessionOptions {
+	return autoSessionOptions(SyntheticTokenProvider)
+}
+
+func autoSessionOptions(tokenProvider copilot.GitHubTokenProvider) *copilot.CreateSessionOptions {
 	return &copilot.CreateSessionOptions{
 		Model:                 "auto",
 		EnableConfigDiscovery: copilot.Bool(false),
@@ -76,7 +80,7 @@ func SyntheticSessionOptions() *copilot.CreateSessionOptions {
 			DisabledServers: []string{},
 		},
 		GitHub: copilot.SessionGitHubOptions{
-			TokenProvider:    SyntheticTokenProvider,
+			TokenProvider:    tokenProvider,
 			TelemetryEnabled: copilot.Bool(false),
 		},
 		Plugins:    copilot.SessionPluginOptions{Directories: []string{}},
