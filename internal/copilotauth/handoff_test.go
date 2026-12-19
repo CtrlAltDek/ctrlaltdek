@@ -15,6 +15,9 @@ func TestSyntheticHandoffUsesTrustedBrokerGeneration(t *testing.T) {
 		DeadlineUnixMS: time.Now().Add(time.Minute).UnixMilli(), ModelPolicy: adapterprotocol.ModelFixed,
 		ModelID: "synthetic", UnknownProcessorPolicy: adapterprotocol.DenyUnknownProcessor,
 		PayloadJSON: `{}`, MaxOutputBytes: 16}
+	if err := adapterprotocol.ValidateRequest(req, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	broker, peer := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
