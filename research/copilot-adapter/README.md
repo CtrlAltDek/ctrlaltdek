@@ -25,6 +25,14 @@ retried automatically. The codec is not an authorization mechanism: only a
 broker-validated transfer over a separately authenticated channel may create
 an authorized request. Such a channel is not implemented here.
 
+The protocol now includes a single-use bounded framed exchange and, on Linux,
+a private Unix socket-pair constructor. A local subprocess test verifies that
+the child can receive its endpoint as an explicitly inherited file descriptor.
+The executor is also tested over an in-memory channel with a fake SDK session.
+These are transport tests only: an endpoint is a bearer capability, not proof
+that a child executable is isolated, authorized, or free of other descriptors.
+No application path launches or connects the real adapter.
+
 `ExecuteTurn` sends the supplied approved projection to a session, applies
 the request deadline, and returns a correlated bounded response. It refuses
 Auto without explicit unknown-processor authorization and rejects tool
@@ -62,6 +70,7 @@ license. Do not execute or redistribute it based on the digest alone.
 | CLI v1.0.129 ARM64 artifact | Release asset digest, extracted binary digest and ELF64/AArch64 metadata matched. | Signed/immutable provenance and license acceptance; binary was not executed. |
 | Empty mode and synthetic auth | Configuration explicitly selects `ModeEmpty`, empty non-nil tool allowlist, no inherited runtime environment, logged-in-user auth off, and a synthetic-only token callback. | No CLI session was created; SDK defaults do not enforce OS isolation. |
 | Provider-neutral protocol | Focused Go tests cover strict fields, malformed/oversized frames, Auto unknown-processor deny/allow, correlation, cross-profile and credential-generation substitution, unknown outcomes, optional attribution/usage and safe errors. | Protocol is not wired to `app.App` or a production broker/adapter IPC channel. |
+| Framed channel | Single-use, bounded request/response channel rejects malformed frames, correlates responses and treats interrupted or malformed responses as unknown. Linux tests exchange a synthetic request over a socket pair inherited by a child process. | The socket pair is a bearer capability and is not connected to a confined adapter. Process identity, descriptor hygiene, transfer authorization and actual runtime isolation remain unverified. |
 | SDK turn execution | `ExecuteTurn` compiles against the pinned SDK session; fake-session tests cover one-turn dispatch, Auto policy, response correlation, cancellation/abort and invalid output. | A real SDK session has not run. Session creation, authenticated IPC, isolation, credentials, operation-level egress and actual model response validation remain unimplemented. |
 | Controlled HTTP | Local tests cover operation/path/method policy, loopback-only destination, credential-header rejection, redirects, body limits and no proxy inheritance. | Does not exercise actual SDK or CLI HTTP, WebSocket, DNS, authentication or telemetry. |
 | Host containment smoke probe | One `bubblewrap --unshare-net` probe observed no non-loopback routes and no effective capabilities. | No external syscall capture and no tests of actual runtime, host-file/socket access, process spawning or escape resistance. |

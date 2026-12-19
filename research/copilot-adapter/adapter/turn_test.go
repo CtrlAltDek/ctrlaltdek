@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -135,5 +136,29 @@ func TestExecuteTurnDiscardsLateResultAndAborts(t *testing.T) {
 	resp, err := ExecuteTurn(ctx, session, req)
 	if err != nil || resp.Outcome != adapterprotocol.OutcomeUnknown || resp.ResultJSON != "" || session.abortCalls != 1 {
 		t.Fatalf("late result was not discarded: %+v, %v", resp, err)
+	}
+}
+
+func TestBrokerChannelRunsOneSyntheticSDKTurn(t *testing.T) {
+	client, server := net.Pipe()
+	req := turnRequest()
+	session := &fakeTurnSession{send: func(_ context.Context, options copilot.MessageOptions) (*copilot.SessionEvent, error) {
+		if options.Prompt != req.PayloadJSON {
+			t.Error("channel changed the broker projection")
+		}
+		return &copilot.SessionEvent{Data: &copilot.AssistantMessageData{Content: `{"message":"synthetic"}`}}, nil
+	}}
+	done := make(chan error, 1)
+	go func() {
+		done <- adapterprotocol.ServeOne(t.Context(), server, func(ctx context.Context, input adapterprotocol.Request) (adapterprotocol.Response, error) {
+			return ExecuteTurn(ctx, session, input)
+		})
+	}()
+	resp, err := adapterprotocol.Exchange(t.Context(), client, req)
+	if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted || resp.ResultJSON != `{"message":"synthetic"}` {
+		t.Fatalf("synthetic broker/adapter exchange failed: %+v %v", resp, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
