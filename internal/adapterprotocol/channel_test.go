@@ -33,6 +33,21 @@ func TestChannelRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBeginExchangeBoundsBlockedHandoff(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := BeginExchange(ctx, client, testRequest(start))
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("blocked handoff returned %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("handoff waited for the longer request context")
+	}
+}
+
 func TestChannelRejectsOversizedRequestBeforeExecution(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
