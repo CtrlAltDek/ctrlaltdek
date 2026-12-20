@@ -79,7 +79,7 @@ func TestApexSyntheticSudoCommandsAreExactAndUnitBound(t *testing.T) {
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,
 			"--property=LoadState,Description,ControlGroup,InvocationID"}},
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,
-			"--property=LoadState,ActiveState,Job,Description,InvocationID"}},
+			"--property=LoadState,ActiveState,MainPID,ControlGroup,Restart,Job,Description,InvocationID"}},
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "kill", "--kill-whom=all", "--signal=KILL", u.name}},
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "stop", u.name}},
 	} {

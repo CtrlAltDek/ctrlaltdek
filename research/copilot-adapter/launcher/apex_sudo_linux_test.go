@@ -93,7 +93,7 @@ func validSyntheticSystemctlArgs(name string, args []string) bool {
 		{"--all", "show", name, "--property=LoadState,ActiveState,Job,ControlGroup,InvocationID"},
 		{"--all", "show", name, "--property=LoadState,ActiveState,MainPID,ControlGroup,RuntimeMaxUSec,RuntimeRandomizedExtraUSec,Description,Type,DynamicUser,Job,InvocationID,Restart,PrivateNetwork,RestrictAddressFamilies"},
 		{"--all", "show", name, "--property=LoadState,Description,ControlGroup,InvocationID"},
-		{"--all", "show", name, "--property=LoadState,ActiveState,Job,Description,InvocationID"},
+		{"--all", "show", name, "--property=LoadState,ActiveState,MainPID,ControlGroup,Restart,Job,Description,InvocationID"},
 		{"kill", "--kill-whom=all", "--signal=KILL", name},
 		{"stop", name},
 	} {
