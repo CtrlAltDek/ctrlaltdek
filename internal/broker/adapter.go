@@ -1,0 +1,138 @@
+package broker
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"io"
+	"net"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+)
+
+type adapterWait struct {
+	grant  string
+	cancel context.CancelFunc
+}
+
+func newAdapterRequestID(random io.Reader) (string, error) {
+	var id [16]byte
+	if _, err := io.ReadFull(random, id[:]); err != nil {
+		return "", err
+	}
+	return "adapter-" + hex.EncodeToString(id[:]), nil
+}
+
+// Exchange owns an independently authenticated, isolated adapter channel.
+// This is trusted wiring only: no application runner or credential API is
+// installed. ResultJSON and attribution remain untrusted, not view authority.
+func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn net.Conn) (adapterprotocol.Response, error) {
+	if conn == nil {
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	defer conn.Close()
+	if a.transfer.b == nil || ctx == nil {
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	b := a.transfer.b
+	cfg := b.liveTransfer
+	if cfg == nil {
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	requestID, err := newAdapterRequestID(rand.Reader)
+	if err != nil {
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	deadline := time.Now().Add(time.Minute)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	req := adapterprotocol.Request{
+		Version: adapterprotocol.Version, RequestID: requestID,
+		ProfileID: cfg.ProfileID, ProcessorID: cfg.Processor.Registration,
+		CredentialGeneration: cfg.CredentialGeneration, DeadlineUnixMS: deadline.UnixMilli(),
+		ModelPolicy: adapterprotocol.ModelAuto, UnknownProcessorPolicy: adapterprotocol.AllowUnknownProcessor,
+		MaxOutputBytes: cfg.MaxOutputBytes,
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	b.mu.Lock()
+	if b.adapterWaits == nil {
+		b.adapterWaits = map[string]adapterWait{}
+	}
+	b.adapterWaits[req.RequestID] = adapterWait{grant: cfg.Scope.ID, cancel: cancel}
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.adapterWaits, req.RequestID)
+		b.mu.Unlock()
+	}()
+	correlation := audit.Record{AdapterRequestID: req.RequestID, AdapterProfileID: req.ProfileID,
+		CredentialGeneration: req.CredentialGeneration, AdapterDeadlineMS: req.DeadlineUnixMS}
+	a.transfer.correlation = &correlation
+	a.transfer.validate = func(raw []byte) error {
+		if hooks.ContainsSecret(req.ProfileID) || hooks.ContainsSecret(req.ProcessorID) ||
+			hooks.ContainsSecret(req.CredentialGeneration) {
+			return ErrTransferDenied
+		}
+		req.PayloadJSON = string(raw)
+		_, err := adapterprotocol.EncodeRequest(req, time.Now())
+		return err
+	}
+	var pending *adapterprotocol.PendingExchange
+	var sendErr error
+	if err := a.release(ctx, prompt, func(raw []byte) {
+		// release holds the revocation lock through BeginExchange only.
+		// PayloadJSON is precisely the serialization committed to audit.
+		pending, sendErr = adapterprotocol.BeginExchange(ctx, conn, req)
+	}); err != nil {
+		return adapterprotocol.Response{}, err
+	}
+	resp := adapterprotocol.Response{}
+	err = sendErr
+	if err == nil {
+		resp, err = pending.Await(ctx)
+	}
+	b.mu.Lock()
+	g := b.transfers[cfg.Scope.ID]
+	revoked := g == nil || g.Revoked
+	b.mu.Unlock()
+	if ctx.Err() != nil || revoked {
+		resp = adapterprotocol.Response{}
+		err = adapterprotocol.ErrOutcomeUnknown
+	}
+	outcome := adapterprotocol.OutcomeUnknown
+	if err == nil {
+		outcome = resp.Outcome
+	}
+	r := correlation
+	r.Kind, r.Actor, r.Operation, r.Destination = "model.adapter.outcome", "broker", ModelRequestOp, cfg.Provider
+	r.GrantID, r.Registration, r.ProcessorDigest = cfg.Scope.ID, cfg.Processor.Registration, b.agent.ProcessorDigest
+	r.Outcome, r.PolicyVersion = string(outcome), b.org.Version
+	if err == nil {
+		r.AdapterEvidenceAdvisory = resp.Usage != nil || resp.Attribution != nil
+		if resp.Usage != nil {
+			r.InputTokens, r.OutputTokens = resp.Usage.InputTokens, resp.Usage.OutputTokens
+		}
+		if resp.Attribution != nil {
+			r.ResolvedModel = hooks.Redact(resp.Attribution.ResolvedModel)
+			r.DownstreamProcessor = hooks.Redact(resp.Attribution.DownstreamProcessor)
+			r.ReportedProviderID = hooks.Redact(resp.Attribution.ReportedProviderID)
+		}
+	}
+	if _, auditErr := b.audit.Append(r); auditErr != nil {
+		b.mu.Lock()
+		if b.fault == nil {
+			b.fault = auditErr
+		}
+		b.mu.Unlock()
+		return adapterprotocol.Response{}, adapterprotocol.ErrOutcomeUnknown
+	}
+	if err != nil {
+		return adapterprotocol.Response{}, adapterprotocol.ErrOutcomeUnknown
+	}
+	return resp, nil
+}

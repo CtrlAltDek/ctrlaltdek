@@ -241,6 +241,8 @@ func (s TransferSink) ReleaseRequest(ctx context.Context, ws, viewID, prompt str
 	return revision, withheld, nil
 }
 
+const copilotResponseFormat = `Return exactly one JSON object with a required "message" string and an optional "patch" object containing "summary" string and "ops" array. No other fields, Markdown, tools, actions, or tool calls. Use only identifiers supplied in this request; never invent identifiers. If the request supplies no identifiers needed for a patch, omit "patch". A patch is an untrusted proposal, not permission to mutate anything.`
+
 // CopilotAutoRequest is the closed projection delivered directly from trusted
 // broker code to a future provider adapter. It contains no credentials, grant
 // identifiers, view mutation authority, or caller-selected routing policy.
@@ -251,11 +253,12 @@ type CopilotAutoRequest struct {
 	Parameters      struct {
 		MaxOutputBytes int `json:"maxOutputBytes"`
 	} `json:"parameters"`
-	Prompt      string        `json:"prompt"`
-	WorkspaceID string        `json:"workspaceId"`
-	Sources     []SourceInfo  `json:"sources"`
-	Items       []ContextItem `json:"items"`
-	Count       int           `json:"count"`
+	Prompt         string        `json:"prompt"`
+	ResponseFormat string        `json:"responseFormat"`
+	WorkspaceID    string        `json:"workspaceId"`
+	Sources        []SourceInfo  `json:"sources"`
+	Items          []ContextItem `json:"items"`
+	Count          int           `json:"count"`
 }
 
 // CopilotAutoAdapter is a narrowly scoped, trusted broker handoff. No worker
@@ -294,6 +297,26 @@ func (b *Broker) currentLiveTransferLocked(ws string) *processorGrant {
 // Release delivers the broker-built projection to trusted adapter code only
 // after its complete serialized request, scope, hooks and audit commit pass.
 func (a CopilotAutoAdapter) Release(ctx context.Context, prompt string, deliver func(CopilotAutoRequest)) error {
+	if deliver == nil {
+		return ErrTransferDenied
+	}
+	var decodeErr error
+	err := a.release(ctx, prompt, func(raw []byte) {
+		var approved CopilotAutoRequest
+		if decodeErr = json.Unmarshal(raw, &approved); decodeErr == nil {
+			deliver(approved)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if decodeErr != nil {
+		return a.transfer.deny()
+	}
+	return nil
+}
+
+func (a CopilotAutoAdapter) release(ctx context.Context, prompt string, deliver func([]byte)) error {
 	s := a.transfer
 	if s.b == nil || deliver == nil {
 		return ErrTransferDenied
@@ -311,6 +334,7 @@ func (a CopilotAutoAdapter) Release(ctx context.Context, prompt string, deliver 
 		Provider:        d.terms.Provider,
 		ModelPolicy:     d.terms.ModelPolicy,
 		Prompt:          prompt,
+		ResponseFormat:  copilotResponseFormat,
 		WorkspaceID:     ws,
 	}
 	req.Parameters.MaxOutputBytes = d.terms.MaxOutputBytes
@@ -337,17 +361,5 @@ func (a CopilotAutoAdapter) Release(ctx context.Context, prompt string, deliver 
 		}
 	}
 	req.Count = len(req.Items)
-	var decodeErr error
-	if err := d.release(ctx, req, func(raw []byte) {
-		var approved CopilotAutoRequest
-		if decodeErr = json.Unmarshal(raw, &approved); decodeErr == nil {
-			deliver(approved)
-		}
-	}); err != nil {
-		return err
-	}
-	if decodeErr != nil {
-		return s.deny()
-	}
-	return nil
+	return d.release(ctx, req, deliver)
 }
