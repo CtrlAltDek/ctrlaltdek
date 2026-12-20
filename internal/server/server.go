@@ -511,6 +511,9 @@ func (s *Server) register() {
 	})
 
 	// Fixture controls (registered only in fixture mode).
+	s.handle("GET", "/v1/admin/view-proposals", "admin", "List broker-bound one-shot live view proposals", sess, s.viewProposals)
+	s.handle("POST", "/v1/admin/view-proposals/{id}/decide", "admin", "Decide one exact live view proposal once", sess, s.decideViewProposal)
+
 	s.handle("POST", "/v1/fixture/control", "fixture", "Change the simulated world (fixture mode only)", fx, s.fixtureControl)
 }
 

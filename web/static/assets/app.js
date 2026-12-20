@@ -1,6 +1,7 @@
 // CtrlAltDek browser client. Trusted static code: view documents and items are data
 // rendered exclusively through textContent and fixed element types. No innerHTML.
 import * as R from "./render.js";
+import * as V from "./view-decisions.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -62,6 +63,8 @@ const S = {
   audit: [],
   auditVerified: null,
   mode: null,
+  viewDecisions: null,
+  viewDecisionAttempts: new Map(),
   agent: null,
   examples: [],
   harnesses: [],
@@ -170,7 +173,9 @@ async function loadSnapshot() {
   }
   S.cursor = snap.cursor;
   S.stream = snap.stream || "";
+  if (S.mode?.profileId !== snap.mode?.profileId) S.viewDecisionAttempts.clear();
   S.mode = snap.mode;
+  S.viewDecisions = S.mode?.fixture ? null : await api("GET", "/v1/admin/view-proposals");
   S.workspaces = snap.workspaces || [];
   S.views = snap.views || [];
   S.summaries = snap.viewSummaries || [];
@@ -862,6 +867,7 @@ function openTab(name, focus) {
     setMobilePane("trusted");
     $("tab-" + name).focus();
   }
+  if (name === "inbox" && S.mode && !S.mode.fixture && !$("app").hidden) refreshViewDecisions();
 }
 
 for (const t of TABS) $("tab-" + t).addEventListener("click", () => openTab(t));
@@ -1031,14 +1037,20 @@ function renderInbox() {
   const actions = [...S.actions.values()];
   const open = R.inboxOrder(actions);
   const recent = R.recentClosed(actions);
+  const proposals = S.viewDecisions?.available ? [...(S.viewDecisions.proposals || [])] : [];
+  for (const attempt of S.viewDecisionAttempts.values()) {
+    if (attempt.profileId === S.mode?.profileId && !proposals.some((p) => p.ID === attempt.proposal.ID)) proposals.push(attempt.proposal);
+  }
+  const pendingViews = proposals.filter((p) => V.canDecide(p) && !viewDecisionAttempted(p)).length;
   for (const id of ["inbox-count", "inbox-count-m"]) {
-    $(id).textContent = String(open.length);
-    $(id).classList.toggle("has", open.length > 0);
+    $(id).textContent = String(open.length + pendingViews);
+    $(id).classList.toggle("has", open.length + pendingViews > 0);
   }
   const panel = $("panel-inbox");
   const focusAction = document.activeElement && panel.contains(document.activeElement) ? document.activeElement.closest("[data-action]")?.dataset.action : null;
+  const focusView = document.activeElement && panel.contains(document.activeElement) ? document.activeElement.closest("[data-view-proposal]")?.dataset.viewProposal : null;
   const kids = [];
-  if (!open.length) {
+  if (!open.length && !proposals.length) {
     kids.push(
       h(
         "div",
@@ -1050,6 +1062,16 @@ function renderInbox() {
     );
   }
   kids.push(...open.map(consentCard));
+  if (S.viewDecisions && !S.viewDecisions.available) {
+    kids.push(h("p", { class: "small", role: "status" }, "Live selected-view decisions unavailable: " + S.viewDecisions.reason));
+  } else if (S.viewDecisions) {
+    kids.push(h("p", { class: "small" }, "Live view decisions are one-shot. Lost responses remain unconfirmed; never retry or infer success from later view updates."));
+  }
+  kids.push(...proposals.map((p) => V.consentCard(h, p, {
+    disabled: !V.canDecide(p) || viewDecisionAttempted(p),
+    status: S.viewDecisionAttempts.get(p.ID)?.message,
+    decide: (approve) => decideViewProposal(p, approve),
+  })));
   if (recent.length) {
     kids.push(h("h3", { class: "panel-h" }, "Recent outcomes"));
     kids.push(
@@ -1071,6 +1093,54 @@ function renderInbox() {
   }
   setKids(panel, ...kids);
   if (focusAction) panel.querySelector(`[data-action="${CSS.escape(focusAction)}"] button:not(:disabled)`)?.focus();
+  if (focusView) {
+    const card = panel.querySelector(`[data-view-proposal="${CSS.escape(focusView)}"]`);
+    (card?.querySelector("button:not(:disabled)") || card)?.focus();
+  }
+}
+
+function viewDecisionAttempted(proposal) {
+  if (S.viewDecisionAttempts.has(proposal.ID)) return true;
+  try {
+    return V.wasAttempted(window.sessionStorage, S.mode.profileId, proposal);
+  } catch {
+    return true;
+  }
+}
+
+async function decideViewProposal(proposal, approve) {
+  if (viewDecisionAttempted(proposal) || !V.canDecide(proposal)) return;
+  const profileId = S.mode.profileId;
+  S.viewDecisionAttempts.set(proposal.ID, { profileId, proposal, message: "Sending once. Do not retry." });
+  renderInbox();
+  let result;
+  try {
+    result = await V.sendDecision(window.sessionStorage, profileId, proposal, approve, api);
+  } catch {
+    result = { outcome: "unconfirmed", message: "Decision not confirmed. Do not retry." };
+  }
+  if (S.mode?.profileId !== profileId) return;
+  S.viewDecisionAttempts.set(proposal.ID, { ...result, profileId, proposal });
+  renderInbox();
+  toast(result.message, result.outcome === "unconfirmed");
+}
+
+let refreshingViewDecisions = false;
+async function refreshViewDecisions() {
+  if (refreshingViewDecisions || !S.mode || S.mode.fixture) return;
+  const profileId = S.mode.profileId;
+  refreshingViewDecisions = true;
+  try {
+    const state = await api("GET", "/v1/admin/view-proposals");
+    if (S.mode?.profileId === profileId) S.viewDecisions = state;
+  } catch {
+    if (S.mode?.profileId === profileId) S.viewDecisions = {
+      available: false, reason: "Current authorization could not be verified.", proposals: [],
+    };
+  } finally {
+    refreshingViewDecisions = false;
+    renderInbox();
+  }
 }
 
 function renderGrants() {
@@ -1494,6 +1564,7 @@ window.addEventListener("hashchange", async () => {
 
 setInterval(() => {
   if (!$("app").hidden) {
+    if (S.mode && !S.mode.fixture) refreshViewDecisions();
     dirty.board = true;
     dirty.sources = true;
     schedule();
