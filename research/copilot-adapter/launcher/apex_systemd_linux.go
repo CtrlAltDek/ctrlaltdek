@@ -308,6 +308,7 @@ func (u *ApexSystemdUnit) startArgs() []string {
 		"--property=SystemCallArchitectures=native", "--property=ProtectControlGroups=yes",
 		"--property=RestrictSUIDSGID=yes", "--property=LockPersonality=yes",
 		"--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register pidfd_getfd ptrace process_vm_readv process_vm_writev",
+		"--property=SystemCallErrorNumber=EPERM",
 		"--property=ProtectProc=invisible", "--property=ProcSubset=pid",
 		stateMount,
 		"--property=BindReadOnlyPaths=" + u.socket + ":/run/ctrlaltdek/supervisor.sock",

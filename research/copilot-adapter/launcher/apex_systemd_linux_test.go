@@ -62,6 +62,7 @@ func TestApexSystemdRequiresBoundedUnit(t *testing.T) {
 		"--unit=" + u.name, "--property=RuntimeMaxSec=30s", "--property=RuntimeRandomizedExtraSec=0",
 		"--property=RestrictAddressFamilies=AF_UNIX", "--property=PrivateNetwork=yes",
 		"--property=DynamicUser=yes", "--property=MemoryMax=1024", "--property=MemorySwapMax=0", "--property=OOMPolicy=kill",
+		"--property=SystemCallErrorNumber=EPERM",
 		"--property=CPUQuota=50%", "--property=TasksMax=8", "--property=KillMode=control-group",
 		"--property=Restart=no", "--property=SystemCallFilter=~io_uring_setup",
 		"--property=BindReadOnlyPaths=" + u.socket + ":/run/ctrlaltdek/supervisor.sock",
