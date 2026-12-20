@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net"
 	"time"
@@ -32,6 +33,49 @@ func newAdapterRequestID(random io.Reader) (string, error) {
 // installed. ResultJSON and attribution remain untrusted, not view authority.
 func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn net.Conn) (adapterprotocol.Response, error) {
 	return a.exchange(ctx, prompt, conn, nil, nil)
+}
+
+func (a CopilotAutoAdapter) selectView(workspace, viewID string, base int64) (CopilotAutoAdapter, error) {
+	if a.transfer.b == nil {
+		return CopilotAutoAdapter{}, ErrTransferDenied
+	}
+	b := a.transfer.b
+	if _, ok := b.LiveViewChanges(); !ok || b.liveTransfer.Processor.Workspace != workspace {
+		return CopilotAutoAdapter{}, ErrTransferDenied
+	}
+	selected, err := b.liveViews.Get(workspace, viewID)
+	if err != nil || selected.ID != viewID || selected.Revision != base {
+		return CopilotAutoAdapter{}, ErrTransferDenied
+	}
+	a.transfer.selected = selected.Clone()
+	return a, nil
+}
+
+// ExchangeSelected obtains the snapshot from trusted view storage and releases
+// it only through the existing source/field/classification disclosure checks.
+func (a CopilotAutoAdapter) ExchangeSelected(ctx context.Context, prompt, workspace, viewID string, base int64, conn net.Conn) (adapterprotocol.Response, error) {
+	selected, err := a.selectView(workspace, viewID, base)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return adapterprotocol.Response{}, err
+	}
+	return selected.Exchange(ctx, prompt, conn)
+}
+
+func (a CopilotAutoAdapter) ExchangeSelectedWithCredentials(ctx context.Context, prompt, workspace, viewID string, base int64, conn, credentials net.Conn, manager *copilotauth.Manager) (adapterprotocol.Response, error) {
+	selected, err := a.selectView(workspace, viewID, base)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if credentials != nil {
+			_ = credentials.Close()
+		}
+		return adapterprotocol.Response{}, err
+	}
+	return selected.ExchangeWithCredentials(ctx, prompt, conn, credentials, manager)
 }
 
 // ExchangeWithCredentials is experimental trusted wiring, never a worker API.
@@ -198,6 +242,34 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 	}
 	if err != nil {
 		return adapterprotocol.Response{}, adapterprotocol.ErrOutcomeUnknown
+	}
+	if resp.Outcome == adapterprotocol.OutcomeCompleted && b.liveViews != nil {
+		b.mu.Lock()
+		for id, receipt := range b.modelReceipts {
+			if !b.now().Before(receipt.ExpiresAt) {
+				delete(b.modelReceipts, id)
+			}
+		}
+		for id, proposal := range b.viewProposals {
+			if !b.now().Before(proposal.ExpiresAt) {
+				delete(b.viewProposals, id)
+			}
+		}
+		g := b.transfers[cfg.Scope.ID]
+		if b.fault == nil && g != nil && !g.Revoked && len(b.modelReceipts) < 64 {
+			var projection CopilotAutoRequest
+			if err := json.Unmarshal([]byte(req.PayloadJSON), &projection); err != nil {
+				b.mu.Unlock()
+				return adapterprotocol.Response{}, adapterprotocol.ErrOutcomeUnknown
+			}
+			if projection.SelectedView != nil {
+				b.modelReceipts[req.RequestID] = modelReceipt{RequestID: req.RequestID, GrantID: cfg.Scope.ID,
+					Workspace: cfg.Processor.Workspace, Profile: cfg.ProfileID, Result: resp.ResultJSON,
+					TermsDigest: digest("processor-terms", b.liveTerms()), SelectedSnapshot: projection.SelectedView,
+					ExpiresAt: b.now().Add(5 * time.Minute)}
+			}
+		}
+		b.mu.Unlock()
 	}
 	return resp, nil
 }

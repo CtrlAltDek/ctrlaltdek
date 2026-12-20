@@ -243,6 +243,8 @@ func (s TransferSink) ReleaseRequest(ctx context.Context, ws, viewID, prompt str
 
 const copilotResponseFormat = `Return exactly one JSON object with a required "message" string and an optional "patch" object containing "summary" string and "ops" array. No other fields, Markdown, tools, actions, or tool calls. Use only identifiers supplied in this request; never invent identifiers. If the request supplies no identifiers needed for a patch, omit "patch". A patch is an untrusted proposal, not permission to mutate anything.`
 
+const selectedResponseFormat = copilotResponseFormat + ` For this selected view, the only supported operation is {"op":"setTitle","title":"new plain-text title"}. A valid complete example is {"message":"Proposed a title","patch":{"summary":"Rename selected view","ops":[{"op":"setTitle","title":"Release watch"}]}}. Do not include workspaceId, viewId, baseRevision, or any other operation fields. Those bindings are supplied by the broker.`
+
 // CopilotAutoRequest is the closed projection delivered directly from trusted
 // broker code to a future provider adapter. It contains no credentials, grant
 // identifiers, view mutation authority, or caller-selected routing policy.
@@ -259,6 +261,7 @@ type CopilotAutoRequest struct {
 	Sources        []SourceInfo  `json:"sources"`
 	Items          []ContextItem `json:"items"`
 	Count          int           `json:"count"`
+	SelectedView   *view.View    `json:"selectedView,omitempty"`
 }
 
 // CopilotAutoAdapter is a narrowly scoped, trusted broker handoff. No worker
@@ -338,6 +341,14 @@ func (a CopilotAutoAdapter) release(ctx context.Context, prompt string, deliver 
 		WorkspaceID:     ws,
 	}
 	req.Parameters.MaxOutputBytes = d.terms.MaxOutputBytes
+	if s.selected != nil {
+		if !d.viewSources(s.selected) {
+			return s.deny()
+		}
+		req.SelectedView = s.selected.Clone()
+		req.ResponseFormat = selectedResponseFormat
+		d.query = digest("selected-request-input", []any{prompt, req.SelectedView})
+	}
 	descs, _, items := b.items.Snapshot()
 	byID := make(map[string]source.Descriptor, len(descs))
 	for _, desc := range descs {
