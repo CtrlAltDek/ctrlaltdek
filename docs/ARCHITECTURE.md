@@ -184,8 +184,10 @@ supervisor lifecycle interface. A trusted-only in-process app entrypoint binds
 an exact selected view and returns the bounded message from the broker's
 retained, validated response, with a broker-owned proposal only when a valid
 patch is present; it does not apply the proposal. Both handoff entry points
-are hard-disabled, the default app has no configured live broker or runner, and
-there is no network endpoint to configure or launch one. Synthetic tests use a
+remain hard-disabled, and the default app has no configured live broker or runner.
+The authenticated operator API accepts a selected-view prompt, but cannot configure
+the runner: its launch binding is injected explicitly by trusted in-process code.
+Fixture and unconfigured requests fail closed. Synthetic tests use a
 fake supervisor, in-memory fixture credentials and a local rejecting proxy; they
 do not establish runtime containment or actual inference. The concrete Apex
 manager remains in the separate research module. The actual process boundary,
@@ -194,6 +196,22 @@ independent containment gates remain outstanding; see
 [ADR 0003](adr/0003-agent-transport.md#accepted-provider-neutral-target-boundary) and
 its [architecture](diagrams/copilot-adapter-architecture.mmd) and
 [trust-boundary](diagrams/copilot-adapter-trust-boundaries.mmd) diagrams.
+
+The paired control API's `GET /v1/agent/copilot-auto` currently returns
+`{"available":false,"reason":"Copilot Auto runtime is disabled"}`, including
+when a launch binding is injected. `POST /v1/agent/copilot-auto` requires a
+session, CSRF token and approved origin. Its strict JSON body is
+`{"prompt":"...","workspace":"personal","viewId":"...","revision":1}`.
+The prompt is 1–1000 characters and nonblank, identifiers use the standard
+view identifier format, and revision is a positive integer. On confirmed
+success it returns `{"message":"...","proposal":null}` or a broker-owned
+proposal in place of `null`; it never applies a proposal. Invalid bodies
+return 422. Unavailable or unconfirmed execution returns 503 without internal
+error details and must not be automatically retried. The runtime remains
+disabled even with the process-local launch binding.
+Availability is advisory, not transfer authorization: the runtime gate, a valid
+trusted launch, a matching live app/view binding and current broker transfer
+consent are all required. The request path rechecks the binding and consent.
 
 ### Registration, not provider name
 

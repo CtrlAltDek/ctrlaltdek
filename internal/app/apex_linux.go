@@ -43,6 +43,28 @@ func NewTrustedApexLaunch(lifecycle apexruntime.Lifecycle, credentials *copilota
 	return TrustedApexLaunch{lifecycle: lifecycle, credentials: credentials, proxy: proxy}, nil
 }
 
+// ApexSelectedAvailability is advisory; RunApexSelected rechecks the launch,
+// application binding and broker authorization when a request is submitted.
+func (a *App) ApexSelectedAvailability(launch TrustedApexLaunch) (bool, string) {
+	return a.apexSelectedAvailability(launch, apexruntime.Enabled())
+}
+
+func (a *App) apexSelectedAvailability(launch TrustedApexLaunch, runtimeEnabled bool) (bool, string) {
+	if !runtimeEnabled {
+		return false, "Copilot Auto runtime is disabled"
+	}
+	if _, ok := a.liveViewOperator(); !ok {
+		return false, "live view binding is unavailable"
+	}
+	if _, err := NewTrustedApexLaunch(launch.lifecycle, launch.credentials, launch.proxy); err != nil {
+		return false, "trusted Apex launch is unavailable"
+	}
+	if _, ok := a.Broker.CopilotAutoTransfer(); !ok {
+		return false, "Copilot Auto transfer is unavailable"
+	}
+	return true, ""
+}
+
 // RunApexSelected is trusted in-process wiring only. It never accepts a model
 // response or patch from the caller, and it cannot enable the disabled runtime.
 func (a *App) RunApexSelected(ctx context.Context, launch TrustedApexLaunch, prompt, workspace, viewID string, revision int64) (ApexSelectedResult, error) {

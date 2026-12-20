@@ -23,6 +23,9 @@ var ErrDisabled = errors.New("Apex provider runtime is disabled pending independ
 
 const verifiedApexLive = false
 
+// Enabled reports the existing runtime gate without starting a lifecycle.
+func Enabled() bool { return verifiedApexLive }
+
 // Lifecycle is supplied only by trusted process-management code. It must call
 // action at most once, synchronously, after verifying the supervisor, and must
 // finish bounded teardown before returning.

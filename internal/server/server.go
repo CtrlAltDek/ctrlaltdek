@@ -57,6 +57,7 @@ type Server struct {
 	static  fs.FS
 	log     *slog.Logger
 	routes  []Route
+	apex    copilotAutoBinding
 }
 
 // New builds a server.
@@ -399,6 +400,8 @@ func (s *Server) register() {
 	})
 
 	// Inference family (model transfer).
+	s.handle("GET", "/v1/agent/copilot-auto", "inference", "Copilot Auto selected-view availability", sess, s.copilotAutoAvailability)
+	s.handle("POST", "/v1/agent/copilot-auto", "inference", "Submit an operator prompt for a selected view to Copilot Auto", sess, s.copilotAuto)
 	s.handle("POST", "/v1/inference/agent", "inference", "Submit an operator prompt to the configured agent", sess, func(w http.ResponseWriter, r *http.Request) error {
 		var body struct {
 			WorkspaceID string `json:"workspaceId"`

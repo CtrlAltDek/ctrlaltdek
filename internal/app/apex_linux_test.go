@@ -29,6 +29,52 @@ func (l *apexTestLifecycle) RunWithSupervisor(context.Context, func(context.Cont
 	return errors.New("synthetic lifecycle must remain disabled")
 }
 
+func TestApexSelectedAvailabilityRequiresCurrentTrustedBinding(t *testing.T) {
+	a := apexSelectedApp(t)
+	lifecycle := &apexTestLifecycle{}
+	launch, err := NewTrustedApexLaunch(lifecycle, &copilotauth.Manager{}, &providerproxy.Broker{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := a.ApexSelectedAvailability(launch); ok || apexruntime.Enabled() {
+		t.Fatal("disabled runtime reported available")
+	}
+	if ok, reason := a.apexSelectedAvailability(launch, true); !ok || reason != "" {
+		t.Fatalf("synthetic enabled gate with valid binding: %v %q", ok, reason)
+	}
+	var nilLifecycle *apexTestLifecycle
+	for _, invalid := range []TrustedApexLaunch{
+		{},
+		{lifecycle: nilLifecycle, credentials: &copilotauth.Manager{}, proxy: &providerproxy.Broker{}},
+		{lifecycle: lifecycle, proxy: &providerproxy.Broker{}},
+		{lifecycle: lifecycle, credentials: &copilotauth.Manager{}},
+	} {
+		if ok, _ := a.apexSelectedAvailability(invalid, true); ok {
+			t.Fatal("invalid launch reported available")
+		}
+	}
+	fixture, err := New(t.Context(), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if ok, _ := fixture.apexSelectedAvailability(launch, true); ok {
+		t.Fatal("fixture reported available")
+	}
+	originalViews := a.Views
+	a.Views = nil
+	if ok, _ := a.apexSelectedAvailability(launch, true); ok {
+		t.Fatal("broken live binding reported available")
+	}
+	a.Views = originalViews
+	if err := a.Broker.RevokeProcessor("synthetic-scope"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := a.apexSelectedAvailability(launch, true); ok {
+		t.Fatal("revoked transfer reported available")
+	}
+}
+
 type apexTestSources struct{ descriptor source.Descriptor }
 
 func (s apexTestSources) Known(id string) bool { return id == s.descriptor.ID }

@@ -174,6 +174,9 @@ func TestRuntimeRejectsLateLifecycleCallback(t *testing.T) {
 }
 
 func TestSelectedRuntimeForwardsExactSelectionAndRejectsInvalid(t *testing.T) {
+	if Enabled() {
+		t.Fatal("disabled runtime reported enabled")
+	}
 	lifecycle := &fakeLifecycle{}
 	calls := 0
 	r := &Runner{lifecycle: lifecycle, credentials: &copilotauth.Manager{}, proxy: &providerproxy.Broker{},
