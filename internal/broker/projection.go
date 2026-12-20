@@ -36,8 +36,18 @@ func (d *disclosure) source(id string) (source.Descriptor, bool) {
 		return desc, true
 	}
 	desc, ok := d.sink.b.items.Descriptor(id)
-	if !ok || desc.ID != id || !desc.Simulated || !contains(d.terms.Scope.Sources, id) {
+	simulated := !d.terms.Live
+	if !ok || desc.ID != id || desc.Simulated != simulated || !contains(d.terms.Scope.Sources, id) {
 		return source.Descriptor{}, false
+	}
+	if !simulated {
+		d.sink.b.mu.Lock()
+		conn := d.sink.b.conns[desc.ConnectionID]
+		providerMatches := conn != nil && conn.Provider == desc.Provider
+		d.sink.b.mu.Unlock()
+		if !providerMatches {
+			return source.Descriptor{}, false
+		}
 	}
 	if readable, _ := d.sink.b.ReadAllowed(desc); !readable {
 		return source.Descriptor{}, false
@@ -49,8 +59,12 @@ func (d *disclosure) source(id string) (source.Descriptor, bool) {
 
 func (d *disclosure) observe(desc source.Descriptor, it source.Item) bool {
 	p := it.Provenance
+	simulated := !d.terms.Live
+	methodOK := p.Method == "fixture" && simulated ||
+		(p.Method == "http" || p.Method == "git") && !simulated
 	if it.SourceID != desc.ID || it.ID == "" || p.SourceID != desc.ID || p.ConnectionID != desc.ConnectionID ||
-		p.Method != "fixture" || !p.Simulated || p.Collector == "" || p.Classification != desc.Classification || p.ContentDigest != it.Digest() {
+		!methodOK || p.Simulated != simulated || p.Collector == "" ||
+		p.Classification != desc.Classification || p.ContentDigest != it.Digest() {
 		return false
 	}
 	d.include(p.Classification)
@@ -225,4 +239,115 @@ func (s TransferSink) ReleaseRequest(ctx context.Context, ws, viewID, prompt str
 		return 0, 0, s.deny()
 	}
 	return revision, withheld, nil
+}
+
+// CopilotAutoRequest is the closed projection delivered directly from trusted
+// broker code to a future provider adapter. It contains no credentials, grant
+// identifiers, view mutation authority, or caller-selected routing policy.
+type CopilotAutoRequest struct {
+	ProtocolVersion int    `json:"protocolVersion"`
+	Provider        string `json:"provider"`
+	ModelPolicy     string `json:"modelPolicy"`
+	Parameters      struct {
+		MaxOutputBytes int `json:"maxOutputBytes"`
+	} `json:"parameters"`
+	Prompt      string        `json:"prompt"`
+	WorkspaceID string        `json:"workspaceId"`
+	Sources     []SourceInfo  `json:"sources"`
+	Items       []ContextItem `json:"items"`
+	Count       int           `json:"count"`
+}
+
+// CopilotAutoAdapter is a narrowly scoped, trusted broker handoff. No worker
+// can obtain this capability through AgentProposals or TransferTo.
+type CopilotAutoAdapter struct {
+	transfer TransferSink
+}
+
+// CopilotAutoTransfer returns the configured adapter handoff only when the
+// persisted, current operator consent is active.
+func (b *Broker) CopilotAutoTransfer() (CopilotAutoAdapter, bool) {
+	if b == nil || b.sim {
+		return CopilotAutoAdapter{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cfg := b.liveTransfer
+	if cfg == nil {
+		return CopilotAutoAdapter{}, false
+	}
+	g := b.transfers[cfg.Scope.ID]
+	if g == nil || g.Revoked || !g.Terms.Live ||
+		g.Terms.Provider != CopilotProvider || g.Terms.ModelPolicy != ModelPolicyAuto ||
+		!g.Terms.UnknownDownstream || !g.Terms.OpaqueNativeTraffic ||
+		b.currentLiveTransferLocked(cfg.Scope.Workspaces[0]) == nil {
+		return CopilotAutoAdapter{}, false
+	}
+	return CopilotAutoAdapter{transfer: TransferSink{b: b, id: cfg.Scope.ID}}, true
+}
+
+func (b *Broker) currentLiveTransferLocked(ws string) *processorGrant {
+	s := TransferSink{b: b, id: b.liveTransfer.Scope.ID}
+	return s.currentLocked(ws, ModelRequestOp)
+}
+
+// Release delivers the broker-built projection to trusted adapter code only
+// after its complete serialized request, scope, hooks and audit commit pass.
+func (a CopilotAutoAdapter) Release(ctx context.Context, prompt string, deliver func(CopilotAutoRequest)) error {
+	s := a.transfer
+	if s.b == nil || deliver == nil {
+		return ErrTransferDenied
+	}
+	b := s.b
+	ws := b.liveTransfer.Processor.Workspace
+	d := s.begin(ws, ModelRequestOp)
+	if d == nil || schema.MultilineText("prompt", prompt, 1, 1000) != nil || hooks.ContainsSecret(prompt) {
+		return s.deny()
+	}
+	d.include(source.Internal)
+	d.query = digest("request-input", prompt)
+	req := CopilotAutoRequest{
+		ProtocolVersion: 1,
+		Provider:        d.terms.Provider,
+		ModelPolicy:     d.terms.ModelPolicy,
+		Prompt:          prompt,
+		WorkspaceID:     ws,
+	}
+	req.Parameters.MaxOutputBytes = d.terms.MaxOutputBytes
+	descs, _, items := b.items.Snapshot()
+	byID := make(map[string]source.Descriptor, len(descs))
+	for _, desc := range descs {
+		byID[desc.ID] = desc
+	}
+	for _, id := range d.terms.Scope.Sources {
+		desc, ok := byID[id]
+		if !ok {
+			return s.deny()
+		}
+		current, ok := d.source(desc.ID)
+		if !ok || current.Classification != desc.Classification || current.ConnectionID != desc.ConnectionID {
+			return s.deny()
+		}
+		req.Sources = append(req.Sources, SourceInfo{current.ID, current.Title, string(current.Kind)})
+		for _, it := range items[id] {
+			if len(req.Items) >= 200 || len(req.Items) >= d.terms.Scope.MaxItems || !d.observe(current, it) {
+				return s.deny()
+			}
+			req.Items = append(req.Items, projectItem(it))
+		}
+	}
+	req.Count = len(req.Items)
+	var decodeErr error
+	if err := d.release(ctx, req, func(raw []byte) {
+		var approved CopilotAutoRequest
+		if decodeErr = json.Unmarshal(raw, &approved); decodeErr == nil {
+			deliver(approved)
+		}
+	}); err != nil {
+		return err
+	}
+	if decodeErr != nil {
+		return s.deny()
+	}
+	return nil
 }

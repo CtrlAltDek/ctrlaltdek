@@ -53,44 +53,47 @@ type ItemLookup interface {
 
 // Config wires a Broker.
 type Config struct {
-	Identity    FixtureIdentity
-	Connections []Connection
-	Org         OrgPolicy
-	Handlers    []Handler
-	Hooks       *hooks.Registry
-	Vault       vault.Vault
-	Items       ItemLookup
-	Audit       *audit.Log
-	Persist     audit.PolicyStore
-	Hub         *events.Hub
-	Simulated   bool
+	Identity     FixtureIdentity
+	LiveTransfer *LiveTransferConfig
+	Connections  []Connection
+	Org          OrgPolicy
+	Handlers     []Handler
+	Hooks        *hooks.Registry
+	Vault        vault.Vault
+	Items        ItemLookup
+	Audit        *audit.Log
+	Persist      audit.PolicyStore
+	Hub          *events.Hub
+	Simulated    bool
 }
 
 // Broker is the trusted policy and execution component.
 type Broker struct {
-	operator   Binding
-	agent      Binding
-	workspaces []string
-	mu         sync.Mutex
-	handlers   map[string]Handler
-	conns      map[string]*Connection
-	connIDs    []string
-	org        OrgPolicy
-	actions    map[string]*Action
-	grants     map[string]*Grant
-	transfers  map[string]*processorGrant
-	hooks      *hooks.Registry
-	vault      vault.Vault
-	items      ItemLookup
-	audit      *audit.Log
-	persist    audit.PolicyStore
-	versions   map[slot][sha256.Size]byte
-	fault      error
-	dispatch   sync.RWMutex
-	modeEpoch  uint64
-	hub        *events.Hub
-	now        func() time.Time
-	sim        bool
+	operator      Binding
+	agent         Binding
+	workspaces    []string
+	mu            sync.Mutex
+	handlers      map[string]Handler
+	conns         map[string]*Connection
+	connIDs       []string
+	org           OrgPolicy
+	actions       map[string]*Action
+	grants        map[string]*Grant
+	transfers     map[string]*processorGrant
+	liveTransfer  *LiveTransferConfig
+	hooks         *hooks.Registry
+	vault         vault.Vault
+	items         ItemLookup
+	audit         *audit.Log
+	persist       audit.PolicyStore
+	versions      map[slot][sha256.Size]byte
+	fault         error
+	liveConfigErr error
+	dispatch      sync.RWMutex
+	modeEpoch     uint64
+	hub           *events.Hub
+	now           func() time.Time
+	sim           bool
 	// ExecTimeout bounds a provider call.
 	ExecTimeout time.Duration
 }
@@ -120,10 +123,21 @@ func New(cfg Config) (*Broker, error) {
 		b.conns[c.ID] = &c
 		b.connIDs = append(b.connIDs, c.ID)
 	}
+	if cfg.LiveTransfer != nil {
+		if err := b.bindLiveTransfer(cfg.LiveTransfer); err != nil {
+			b.liveConfigErr = err
+		}
+	}
 	if err := b.load(); err != nil {
 		return nil, err
 	}
+	if b.liveConfigErr != nil {
+		return nil, b.liveConfigErr
+	}
 	if err := b.bindFixtureRequest(cfg.Identity); err != nil {
+		return nil, err
+	}
+	if err := b.bindLiveTransferConsent(); err != nil {
 		return nil, err
 	}
 	return b, nil

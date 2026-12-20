@@ -22,6 +22,8 @@ const (
 	processorSlot    = "processor-grant"
 	ModelRequestOp   = "model.request"
 	maxTransferBytes = 128 << 10
+	CopilotProvider  = "github-copilot"
+	ModelPolicyAuto  = "auto"
 )
 
 // ErrTransferDenied is the only error exposed at a processor boundary.
@@ -50,33 +52,81 @@ type FixtureRequestGrant struct {
 	Scope                    TransferScope
 }
 
+// LiveProcessorIdentity and LiveTransferConsent are supplied only by trusted
+// broker wiring. They are not request fields or an application/UI capability.
+type LiveProcessorIdentity struct {
+	Registration, Provider, Host, Client string
+	Principal, Account, Workspace        string
+	TrustProfile, HandlingPolicy         string
+	Evidence                             string
+}
+
+type LiveTransferConsent struct {
+	ID, ApprovedBy, Provider, ModelPolicy, Purpose string
+	ApprovedAt                                     time.Time
+	AllowUnknownDownstream                         bool
+	AcceptOpaqueNativeTraffic                      bool
+}
+
+// LiveTransferConfig is an explicit, trusted opt-in for one bounded Copilot
+// Auto transfer. It does not enable a runner, provider invocation, or view
+// mutation. A future adapter must receive only the projection returned by the
+// broker and must satisfy the separate isolation and operational gates.
+type LiveTransferConfig struct {
+	Installation, ControlClient string
+	Provider, ModelPolicy       string
+	Processor                   LiveProcessorIdentity
+	Scope                       TransferScope
+	Consent                     LiveTransferConsent
+	MaxOutputBytes              int
+	MaxReleases                 int
+	// LiveTrial applies the separately authorized five-request trial ceiling,
+	// not a general product restriction.
+	LiveTrial bool
+}
+
+func (c LiveTransferConfig) clone() LiveTransferConfig {
+	c.Scope = c.Scope.clone()
+	return c
+}
+
 type processorTerms struct {
 	Scope               TransferScope
 	Binding             Binding
 	PolicyVersion       int
 	PolicyDigest        string
+	ConsentID           string `json:"ConsentID,omitempty"`
+	Purpose             string `json:"Purpose,omitempty"`
+	Provider            string `json:"Provider,omitempty"`
+	ModelPolicy         string `json:"ModelPolicy,omitempty"`
+	UnknownDownstream   bool   `json:"UnknownDownstream,omitempty"`
+	OpaqueNativeTraffic bool   `json:"OpaqueNativeTraffic,omitempty"`
+	MaxOutputBytes      int    `json:"MaxOutputBytes,omitempty"`
+	MaxReleases         int    `json:"MaxReleases,omitempty"`
+	Live                bool   `json:"Live,omitempty"`
 	IssuedAt, ExpiresAt time.Time
 }
 
-// Only opaque fingerprints persist, not field values, search terms or prompts.
+// The ledger keeps consent terms and opaque disclosure fingerprints, not
+// disclosed field values, search terms or prompts.
 type processorGrant struct {
 	Terms         processorTerms
 	Revoked       bool
+	Releases      int `json:"Releases,omitempty"`
 	Items, Fields []string
 }
 
 func (b *Broker) loadTransfers() error {
 	b.transfers = make(map[string]*processorGrant)
+	// The transactional store has a closed slot catalogue. Profiles already
+	// isolate databases; the Live term additionally rejects cross-mode restore.
 	raws, err := b.persist.LoadPolicy(processorSlot)
 	if err != nil {
 		return err
 	}
-	if !b.sim && len(raws) != 0 {
-		return ErrReadOnly
-	}
 	latest := map[string]string{}
 	for _, r := range b.audit.List(math.MaxInt) {
-		if r.TransferState != "" && latest[r.GrantID] == "" {
+		if r.Simulated == b.sim && r.TransferState != "" && latest[r.GrantID] == "" {
 			latest[r.GrantID] = r.TransferState
 		}
 	}
@@ -86,7 +136,14 @@ func (b *Broker) loadTransfers() error {
 			return err
 		}
 		id := g.Terms.Scope.ID
-		if id == "" || latest[id] != digest("processor-state", g) {
+		if g.Terms.Live == b.sim {
+			return ErrReadOnly
+		}
+		if id == "" || b.transfers[id] != nil || g.Releases < 0 ||
+			g.Terms.Live && g.Terms.Scope.Operation != ModelRequestOp ||
+			!g.Terms.Live && !transferOperation(g.Terms.Scope.Operation) ||
+			g.Terms.Live && (g.Terms.MaxReleases < 1 || g.Releases > g.Terms.MaxReleases) ||
+			!g.Terms.Live && g.Releases != 0 || latest[id] != digest("processor-state", g) {
 			return errors.New("broker: inconsistent processor ledger")
 		}
 		delete(latest, id)
@@ -96,7 +153,171 @@ func (b *Broker) loadTransfers() error {
 	if len(latest) != 0 {
 		return errors.New("broker: missing processor ledger")
 	}
+	if !b.sim && b.liveTransfer == nil {
+		for _, g := range b.transfers {
+			if g.Revoked {
+				continue
+			}
+			next := *g
+			next.Revoked = true
+			notify, err := b.saveTransferLocked(next, audit.Record{
+				Kind: "processor.invalidated", Actor: "broker",
+				Reasons: []string{"trusted live-transfer configuration removed or rejected"},
+			}, nil)
+			if err != nil {
+				return err
+			}
+			notifyAudit(notify)
+		}
+	}
 	return nil
+}
+
+func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
+	if b.sim || cfg == nil || b.org.Version <= 0 || cfg.Installation == "" || cfg.ControlClient == "" ||
+		cfg.Provider != CopilotProvider || cfg.ModelPolicy != ModelPolicyAuto ||
+		cfg.Consent.Provider != cfg.Provider || cfg.Consent.ModelPolicy != cfg.ModelPolicy ||
+		cfg.Consent.ID == "" || cfg.Consent.ApprovedBy != b.operator.Principal ||
+		cfg.Consent.ApprovedAt.IsZero() || cfg.Consent.ApprovedAt.After(b.now().UTC()) ||
+		!cfg.Consent.AllowUnknownDownstream || !cfg.Consent.AcceptOpaqueNativeTraffic ||
+		schema.Text("purpose", cfg.Consent.Purpose, 1, 200) != nil || hooks.ContainsSecret(cfg.Consent.Purpose) ||
+		cfg.MaxOutputBytes < 1 || cfg.MaxOutputBytes > 32<<10 ||
+		cfg.MaxReleases < 1 || cfg.MaxReleases > 10000 || cfg.LiveTrial && cfg.MaxReleases > 5 {
+		return ErrReadOnly
+	}
+	p := cfg.Processor
+	for _, value := range []string{cfg.Installation, cfg.ControlClient, p.Registration, p.Provider, p.Host, p.Client,
+		p.Principal, p.Account, p.Workspace, p.TrustProfile, p.HandlingPolicy, cfg.Consent.ID} {
+		if value == "unknown" || schema.Ident("identity", value) != nil {
+			return ErrReadOnly
+		}
+	}
+	if p.Provider != cfg.Provider || p.Evidence != "verified" && p.Evidence != "operator-asserted" ||
+		cfg.Scope.Operation != ModelRequestOp || schema.Ident("grant", cfg.Scope.ID) != nil ||
+		cfg.Scope.TTL <= 0 || cfg.Scope.TTL > 24*time.Hour ||
+		source.ClassificationRank(cfg.Scope.Ceiling) > source.ClassificationRank(source.Restricted) ||
+		cfg.Scope.MaxItems < 1 || cfg.Scope.MaxItems > 200 || cfg.Scope.MaxFields < 1 || cfg.Scope.MaxFields > 8192 ||
+		len(cfg.Scope.Workspaces) != 1 || cfg.Scope.Workspaces[0] != p.Workspace ||
+		len(cfg.Scope.Sources) > 64 || len(cfg.Scope.Fields) == 0 || len(cfg.Scope.Fields) > 128 {
+		return ErrReadOnly
+	}
+	ceiling, registered := b.org.Processors[p.Registration]
+	if !registered || source.ClassificationRank(ceiling) > source.ClassificationRank(source.Restricted) ||
+		source.ClassificationRank(cfg.Scope.Ceiling) > source.ClassificationRank(ceiling) {
+		return ErrReadOnly
+	}
+	for _, id := range cfg.Scope.Sources {
+		if schema.Ident("source", id) != nil {
+			return ErrReadOnly
+		}
+	}
+	seenFields := make(map[string]bool, len(cfg.Scope.Fields))
+	for _, field := range cfg.Scope.Fields {
+		if schema.Text("field", field, 1, 80) != nil {
+			return ErrReadOnly
+		}
+		if seenFields[field] {
+			return ErrReadOnly
+		}
+		seenFields[field] = true
+	}
+	seenSources := make(map[string]bool, len(cfg.Scope.Sources))
+	if b.items == nil || b.hooks == nil || len(b.handlers) != 0 {
+		return ErrReadOnly
+	}
+	for _, id := range b.connIDs {
+		c := b.conns[id]
+		if c == nil || c.Simulated || c.Mode != ModeReadOnly && c.Mode != ModeDisabled ||
+			len(c.WriteOps) != 0 || c.HasCredential || c.CredentialRef != "" {
+			return ErrReadOnly
+		}
+	}
+	for _, id := range cfg.Scope.Sources {
+		if seenSources[id] {
+			return ErrReadOnly
+		}
+		seenSources[id] = true
+		desc, ok := b.items.Descriptor(id)
+		if !ok {
+			return ErrReadOnly
+		}
+		conn := b.conns[desc.ConnectionID]
+		if desc.ID != id || desc.Simulated || conn == nil || conn.Provider != desc.Provider ||
+			schema.Ident("provider", desc.Provider) != nil ||
+			source.ClassificationRank(desc.Classification) > source.ClassificationRank(cfg.Scope.Ceiling) {
+			return ErrReadOnly
+		}
+		if ok, _ := b.ReadAllowed(desc); !ok {
+			return ErrReadOnly
+		}
+	}
+	cloned := cfg.clone()
+	b.liveTransfer = &cloned
+	b.workspaces = slices.Clone(cfg.Scope.Workspaces)
+	b.agent = Binding{
+		Origin:          "live-copilot-adapter",
+		Principal:       cfg.Consent.ApprovedBy,
+		ControlClient:   cfg.ControlClient,
+		ProfileDigest:   digest("live-profile", cfg.Installation),
+		Registration:    p.Registration,
+		ProcessorDigest: digest("live-processor", p),
+		Workspace:       p.Workspace,
+	}
+	return nil
+}
+
+func (b *Broker) liveTerms() processorTerms {
+	cfg := b.liveTransfer
+	return processorTerms{
+		Scope: cfg.Scope.clone(), Binding: b.agent, PolicyVersion: b.org.Version,
+		PolicyDigest: b.transferPolicyDigest(), ConsentID: cfg.Consent.ID, Purpose: cfg.Consent.Purpose,
+		Provider: cfg.Provider, ModelPolicy: cfg.ModelPolicy,
+		UnknownDownstream:   cfg.Consent.AllowUnknownDownstream,
+		OpaqueNativeTraffic: cfg.Consent.AcceptOpaqueNativeTraffic,
+		MaxOutputBytes:      cfg.MaxOutputBytes, MaxReleases: cfg.MaxReleases,
+		Live: true, IssuedAt: cfg.Consent.ApprovedAt.UTC(),
+		ExpiresAt: cfg.Consent.ApprovedAt.UTC().Add(cfg.Scope.TTL),
+	}
+}
+
+func (b *Broker) bindLiveTransferConsent() error {
+	if b.liveTransfer == nil {
+		return nil
+	}
+	terms := b.liveTerms()
+	blocked := false
+	for id, existing := range b.transfers {
+		if digest("processor-terms", existing.Terms) != digest("processor-terms", terms) {
+			if !existing.Revoked {
+				next := *existing
+				next.Revoked = true
+				notify, err := b.saveTransferLocked(next, audit.Record{
+					Kind: "processor.invalidated", Actor: "broker",
+					Reasons: []string{"trusted identity, scope or policy changed"},
+				}, nil)
+				if err != nil {
+					return err
+				}
+				notifyAudit(notify)
+			}
+			if id == terms.Scope.ID || existing.Terms.ConsentID == terms.ConsentID {
+				blocked = true
+			}
+			continue
+		}
+	}
+	if blocked {
+		b.liveTransfer = nil
+		b.agent = Binding{}
+		return nil
+	}
+	if b.transfers[terms.Scope.ID] != nil {
+		return nil
+	}
+	if !b.permitsLive(terms.Scope) || !b.now().Before(terms.ExpiresAt) {
+		return nil
+	}
+	return b.grantLiveTransfer(terms)
 }
 
 func (b *Broker) bindFixtureRequest(id FixtureIdentity) error {
@@ -123,10 +344,35 @@ func (b *Broker) permits(s TransferScope) bool {
 		!contains(b.org.DenyOperations, "model.transfer") && !contains(b.org.DenyOperations, s.Operation)
 }
 
+func (b *Broker) permitsLive(s TransferScope) bool {
+	if b.sim || b.liveTransfer == nil || s.Operation != ModelRequestOp ||
+		s.ID != b.liveTransfer.Scope.ID ||
+		b.liveTransfer.Provider != CopilotProvider || b.liveTransfer.ModelPolicy != ModelPolicyAuto ||
+		!b.liveTransfer.Consent.AllowUnknownDownstream || !b.liveTransfer.Consent.AcceptOpaqueNativeTraffic ||
+		contains(b.org.DenyOperations, "model.transfer") || contains(b.org.DenyOperations, s.Operation) {
+		return false
+	}
+	ceiling, registered := b.org.Processors[b.liveTransfer.Processor.Registration]
+	if !registered || source.ClassificationRank(ceiling) > source.ClassificationRank(source.Restricted) ||
+		source.ClassificationRank(s.Ceiling) > source.ClassificationRank(ceiling) {
+		return false
+	}
+	for _, c := range b.conns {
+		if c.Simulated || c.Mode != ModeReadOnly && c.Mode != ModeDisabled ||
+			len(c.WriteOps) != 0 || c.HasCredential || c.CredentialRef != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *Broker) transferPolicyDigest() string {
-	// The fixture bootstrap is deliberately not serialized in OrgPolicy's
-	// operator/API representation. Its removal must still invalidate consent.
-	return digest("transfer-policy", []any{b.org, b.org.FixtureRequest})
+	// Bootstrap consent is trusted wiring, not operator/API policy data. Its
+	// removal or material change must still invalidate persisted authority.
+	if b.sim {
+		return digest("transfer-policy", []any{b.org, b.org.FixtureRequest})
+	}
+	return digest("transfer-policy", []any{b.org, b.liveTransfer})
 }
 
 // GrantFixtureTransfer is a trusted operator capability, never supplied to
@@ -166,6 +412,18 @@ func (b *Broker) GrantFixtureTransfer(s TransferScope) error {
 	return err
 }
 
+func (b *Broker) grantLiveTransfer(t processorTerms) error {
+	now := b.now().UTC()
+	if !b.permitsLive(t.Scope) || !now.Before(t.ExpiresAt) || !t.Live ||
+		t.Binding != b.agent || t.PolicyDigest != b.transferPolicyDigest() {
+		return ErrTransferDenied
+	}
+	g := processorGrant{Terms: t}
+	notify, err := b.saveTransferLocked(g, audit.Record{Kind: "processor.granted", Actor: b.operator.Principal}, nil)
+	notifyAudit(notify)
+	return err
+}
+
 func (b *Broker) RevokeProcessor(id string) error {
 	b.dispatch.Lock()
 	b.mu.Lock()
@@ -186,10 +444,17 @@ func (b *Broker) RevokeProcessor(id string) error {
 
 func (b *Broker) saveTransferLocked(g processorGrant, r audit.Record, checks []write) (func(), error) {
 	t := g.Terms
-	r.GrantID, r.Operation, r.Simulated = t.Scope.ID, t.Scope.Operation, true
+	r.GrantID, r.Operation, r.Simulated = t.Scope.ID, t.Scope.Operation, !t.Live
 	r.Registration, r.ProcessorDigest, r.PolicyVersion = t.Binding.Registration, t.Binding.ProcessorDigest, t.PolicyVersion
 	r.GrantDigest, r.TransferState = digest("processor-terms", t), digest("processor-state", g)
 	r.DistinctItems, r.DistinctFields = len(g.Items), len(g.Fields)
+	if t.Live {
+		r.Destination = t.Provider
+		r.Decision = t.ModelPolicy
+		if len(r.Reasons) == 0 {
+			r.Reasons = []string{"unknown downstream explicitly accepted", "opaque provider traffic explicitly accepted"}
+		}
+	}
 	notify, err := b.commitLocked(r, append(checks, write{slot{processorSlot, r.GrantID}, g})...)
 	if err == nil {
 		b.transfers[r.GrantID] = &g
@@ -205,6 +470,9 @@ type TransferSink struct {
 }
 
 func (b *Broker) TransferTo(id string, views *view.Service) TransferSink {
+	if !b.sim {
+		return TransferSink{}
+	}
 	return TransferSink{b, id, views}
 }
 
@@ -227,9 +495,19 @@ func (s TransferSink) currentLocked(ws, op string) *processorGrant {
 		return nil
 	}
 	t, now := g.Terms, b.now()
+	allowed := b.permits(t.Scope)
+	if t.Live {
+		allowed = b.permitsLive(t.Scope)
+	}
 	if t.Binding != b.agent || t.PolicyVersion != b.org.Version || t.PolicyDigest != b.transferPolicyDigest() ||
-		t.Scope.Operation != op || !b.permits(t.Scope) || !contains(t.Scope.Workspaces, ws) || !contains(b.workspaces, ws) ||
+		t.Scope.Operation != op || !allowed || !contains(t.Scope.Workspaces, ws) || !contains(b.workspaces, ws) ||
 		now.Before(t.IssuedAt) || !now.Before(t.ExpiresAt) {
+		return nil
+	}
+	if t.Live && digest("processor-terms", t) != digest("processor-terms", b.liveTerms()) {
+		return nil
+	}
+	if t.MaxReleases > 0 && g.Releases >= t.MaxReleases {
 		return nil
 	}
 	return g
@@ -274,7 +552,11 @@ func (d *disclosure) release(ctx context.Context, payload any, deliver func([]by
 	}
 	op := d.terms.Scope.Operation
 	required := b.transferHooks(op)
-	if ok, _ := b.hooks.EvaluateRequired(ctx, required, hooks.Request{Operation: op, Family: string(FamilyInference), Destination: b.agent.Registration, Payload: string(raw)}); !ok {
+	destination := b.agent.Registration
+	if d.terms.Live {
+		destination = d.terms.Provider
+	}
+	if ok, _ := b.hooks.EvaluateRequired(ctx, required, hooks.Request{Operation: op, Family: string(FamilyInference), Destination: destination, Payload: string(raw)}); !ok {
 		return s.deny()
 	}
 	// The scheduler can consult ReadAllowed while holding its own lock.
@@ -319,7 +601,8 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 	var checks []write
 	for _, desc := range d.sources {
 		c := b.conns[desc.ConnectionID]
-		if c == nil || !c.CanRead() || !c.Simulated {
+		if c == nil || !c.CanRead() || c.Simulated != !g.Terms.Live ||
+			g.Terms.Live && c.Mode != ModeReadOnly {
 			return nil, ErrTransferDenied
 		}
 		checks = append(checks, write{slot{"connection-mode", c.ID}, nil})
@@ -327,12 +610,19 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 	next := *g
 	next.Items = union(g.Items, d.items)
 	next.Fields = union(g.Fields, d.fields)
+	if g.Terms.Live {
+		next.Releases++
+	}
 	if len(next.Items) > g.Terms.Scope.MaxItems || len(next.Fields) > g.Terms.Scope.MaxFields {
 		return nil, ErrTransferDenied
 	}
 	sum := sha256.Sum256(raw)
 	r := audit.Record{Kind: "model.transfer", Actor: "broker", Destination: g.Terms.Binding.Registration, Outcome: "released", Classification: string(d.class),
 		PayloadDigest: hex.EncodeToString(sum[:]), PayloadLength: len(raw)}
+	if g.Terms.Live {
+		r.Destination = g.Terms.Provider
+		r.Decision = g.Terms.ModelPolicy
+	}
 	r.EffectiveDigest = digest("transfer", []any{g.Terms, d.workspace, d.query, d.sources, d.contributors, d.class, required, r.PayloadDigest})
 	return b.saveTransferLocked(next, r, checks)
 }
