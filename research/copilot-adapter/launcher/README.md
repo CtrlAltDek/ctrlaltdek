@@ -195,8 +195,11 @@ manifest-verified rootfs and a separate, bounded syscall trace. It waits for
 an independent check of the process's root, network and mount namespaces,
 capabilities, UID, seccomp state, read-only root and cgroup limits before
 starting the CLI. The service uses a private network namespace, Unix-only
-socket policy, private temporary state, a read-only empty `/sys`, and finite
-CPU, memory, process and time limits. It checks the root by device and inode
+socket policy, a 512 MiB noexec tmpfs under `/run`, inaccessible `/sys`, `/tmp`
+and `/var/tmp`, and finite CPU, memory, process and time limits. The inaccessible
+paths use read-only binds to systemd's mode-000 directory, because automatic
+API and private-tmp mounts can override `InaccessiblePaths=`. It checks
+those path restrictions and the root by device and inode
 because a private mount namespace can give it a different pathname.
 The driver supplies only a fixed synthetic token and synthetic
 request, with no inherited CLI environment or logged-in-user fallback.
@@ -224,6 +227,18 @@ system-manager access. A successful CLI start is not evidence of live
 subscription authentication, full tool prevention, production containment,
 or authorization of network transfers. Failed startup and partial traces are
 not successes.
+
+On Apex, the preflight passed and the approved executable was observed starting
+via guarded `execveat` in the disconnected service. Trace
+`/tmp/cad-apex-lab.CqePKYSq/runtime-v13.trace` (SHA-256
+`2ca41fe098d0a34d8cd764b6905a22490db4f8476b5c98f80113b172be07afd3`)
+records the runtime extracting its bundled package into `/run`, then failing
+to map `cli-native.node` with `PROT_EXEC` (`EPERM`) on the noexec tmpfs. The
+SDK connection did not start and the opt-in test failed. Earlier, the CLI's
+io_uring attempt was killed by systemd's default seccomp action; the current
+configuration denies it with `EPERM` instead. A 64 MiB tmpfs also ran out of
+space during extraction; the current size is independently verified. No live
+inference occurred. This observation does not establish production containment.
 
 ## Gaia memory-controller investigation
 

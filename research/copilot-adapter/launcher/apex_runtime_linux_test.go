@@ -117,14 +117,14 @@ func TestApexOfflineRuntime(t *testing.T) {
 		"--property=RestrictAddressFamilies=AF_UNIX", "--property=RestrictNamespaces=yes",
 		"--property=SystemCallArchitectures=native",
 		"--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register pidfd_getfd",
-		"--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M",
-		"--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=64M",
-		"--property=TemporaryFileSystem=/sys:ro,nosuid,nodev,noexec,size=4k",
+		"--property=SystemCallErrorNumber=EPERM",
+		"--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=512M,mode=1777",
+		"--property=BindReadOnlyPaths=/run/systemd/inaccessible/dir:/sys /run/systemd/inaccessible/dir:/tmp /run/systemd/inaccessible/dir:/var/tmp",
 		"--property=MemoryMax=2G", "--property=MemorySwapMax=0",
 		"--property=CPUQuota=100%", "--property=CPUQuotaPeriodSec=100ms",
 		"--property=TasksMax=128", "--property=LimitCORE=0", "--property=LimitNOFILE=4096",
 		"--property=RuntimeMaxSec=100s", "--property=KillMode=control-group",
-		"/usr/bin/strace", "-f", "-qq", "-s", "64", "-e", "trace=%process,%file,%network",
+		"/usr/bin/strace", "-f", "-qq", "-yy", "-s", "64", "-e", "trace=%process,%file,%network,%memory",
 		"/opt/ctrlaltdek/probe")
 	cmd.Stdin, cmd.Stdout = child, child
 	cmd.Stderr = &boundedTrace{out: trace, remaining: 16 << 20}
@@ -152,6 +152,9 @@ func TestApexOfflineRuntime(t *testing.T) {
 		t.Fatal("probe did not reach the pre-execution inspection point")
 	}
 	group := inspectApexOfflineUnit(t, unit, root)
+	if err := verifyRootFS(root, "opt/ctrlaltdek/probe", manifest); err != nil {
+		t.Fatalf("runtime root changed during service setup: %v", err)
+	}
 	if _, err := parent.Write([]byte("s")); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +168,7 @@ func TestApexOfflineRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	traceBytes, err := os.ReadFile(tracePath)
-	if err != nil || !regexp.MustCompile(`execveat\(1024, "",.*\) += 0`).Match(traceBytes) {
+	if err != nil || !regexp.MustCompile(`execveat\(1024(?:<[^>]*>)?, "",.*\) += 0`).Match(traceBytes) {
 		t.Fatal("trace does not establish successful guarded runtime execution")
 	}
 	if !bytes.Contains(output, []byte("runtime-started\n")) {
@@ -255,8 +258,26 @@ func inspectApexOfflineUnit(t *testing.T, unit, root string) string {
 		}
 	}
 	mounts, err := exec.Command("sudo", "-n", "cat", "--", filepath.Join(proc, "mountinfo")).Output()
-	if err != nil || !safeApexMounts(string(mounts)) {
-		t.Fatal("sandbox mounts are not isolated and bounded")
+	if err != nil {
+		t.Fatal("cannot inspect sandbox mounts")
+	}
+	if !safeApexMounts(string(mounts)) {
+		t.Fatalf("sandbox mounts are not isolated and bounded: %s", describeApexMounts(string(mounts)))
+	}
+	inaccessible, err := os.Stat("/run/systemd/inaccessible/dir")
+	if err != nil {
+		t.Fatal("cannot inspect systemd inaccessible directory")
+	}
+	inaccessibleStat, ok := inaccessible.Sys().(*syscall.Stat_t)
+	if !ok || inaccessibleStat.Uid != 0 || inaccessible.Mode().Perm() != 0 {
+		t.Fatal("systemd inaccessible directory is unsafe")
+	}
+	want := fmt.Sprintf("%d:%d", inaccessibleStat.Dev, inaccessibleStat.Ino)
+	for _, path := range []string{"sys", "tmp", "var/tmp"} {
+		value, err := exec.Command("sudo", "-n", "stat", "-Lc", "%d:%i", "--", filepath.Join(proc, "root", path)).Output()
+		if err != nil || strings.TrimSpace(string(value)) != want {
+			t.Fatalf("sandbox %s is not inaccessible (got %q, want %q, error %v): %s", path, strings.TrimSpace(string(value)), want, err, describeApexMounts(string(mounts)))
+		}
 	}
 	cgroup, err := os.ReadFile(filepath.Join(proc, "cgroup"))
 	if err != nil || !strings.HasPrefix(string(cgroup), "0::/") {
@@ -281,13 +302,23 @@ func inspectApexOfflineUnit(t *testing.T, unit, root string) string {
 	return group
 }
 
+func describeApexMounts(mounts string) string {
+	var selected []string
+	for _, line := range strings.Split(mounts, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 6 && (fields[4] == "/" || fields[4] == "/sys" || fields[4] == "/run" || fields[4] == "/tmp" || fields[4] == "/proc" || fields[4] == "/var/tmp") {
+			selected = append(selected, line)
+		}
+	}
+	return strings.Join(selected, "; ")
+}
+
 func safeApexMounts(mounts string) bool {
 	type requirement struct{ fs, access string }
 	required := map[string]requirement{
-		"/":    {"", "ro"},
-		"/tmp": {"tmpfs", "rw"},
-		"/run": {"tmpfs", "rw"},
-		"/sys": {"tmpfs", "ro"},
+		"/":     {"", "ro"},
+		"/run":  {"tmpfs", "rw"},
+		"/proc": {"proc", "rw"},
 	}
 	found := map[string]bool{}
 	for _, line := range strings.Split(mounts, "\n") {
@@ -296,7 +327,7 @@ func safeApexMounts(mounts string) bool {
 			continue
 		}
 		fields, fs := strings.Fields(parts[0]), strings.Fields(parts[1])
-		if len(fields) < 6 || len(fs) < 1 {
+		if len(fields) < 6 || len(fs) < 3 {
 			continue
 		}
 		req, ok := required[fields[4]]
@@ -308,6 +339,13 @@ func safeApexMounts(mounts string) bool {
 		if fields[4] != "/" {
 			valid = valid && strings.Contains(opts, ",nosuid,") && strings.Contains(opts, ",nodev,") &&
 				strings.Contains(opts, ",noexec,")
+		}
+		if fields[4] == "/proc" {
+			super := "," + fs[2] + ","
+			valid = valid && strings.Contains(super, ",hidepid=invisible,") && strings.Contains(super, ",subset=pid,")
+		}
+		if fields[4] == "/run" {
+			valid = valid && strings.Contains(","+fs[2]+",", ",size=524288k,")
 		}
 		found[fields[4]] = valid
 	}
@@ -321,19 +359,20 @@ func safeApexMounts(mounts string) bool {
 
 func TestSafeApexMounts(t *testing.T) {
 	const root = "1 0 8:1 / / ro,relatime - ext4 /dev/test rw\n"
-	const tmp = "2 1 0:2 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n"
-	const run = "3 1 0:3 / /run rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n"
-	const sys = "4 1 0:4 / /sys ro,nosuid,nodev,noexec - tmpfs tmpfs ro\n"
-	valid := root + tmp + run + sys
+	const run = "3 1 0:3 / /run rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=524288k\n"
+	const proc = "4 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=invisible,subset=pid\n"
+	valid := root + run + proc
 	if !safeApexMounts(valid) {
 		t.Fatal("safe mount configuration rejected")
 	}
 	for name, mounts := range map[string]string{
-		"missing":        root + tmp + run,
-		"writable root":  strings.Replace(valid, "/ / ro,", "/ / rw,", 1),
-		"host sysfs":     strings.Replace(valid, "- tmpfs tmpfs ro", "- sysfs sysfs ro", 1),
-		"executable tmp": strings.Replace(valid, "/tmp rw,nosuid,nodev,noexec", "/tmp rw,nosuid,nodev", 1),
-		"writable sys":   strings.Replace(valid, "/sys ro,", "/sys rw,", 1),
+		"missing":       root + run,
+		"writable root": strings.Replace(valid, "/ / ro,", "/ / rw,", 1),
+		"host run":      strings.Replace(valid, "- tmpfs tmpfs rw", "- ext4 /dev/root rw", 1),
+		"unbounded run": strings.Replace(valid, ",size=524288k", "", 1),
+		"executable":    strings.Replace(valid, "/run rw,nosuid,nodev,noexec", "/run rw,nosuid,nodev", 1),
+		"visible proc":  strings.Replace(valid, ",hidepid=invisible", "", 1),
+		"full proc":     strings.Replace(valid, ",subset=pid", "", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if safeApexMounts(mounts) {

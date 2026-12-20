@@ -27,7 +27,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "probe requires an unprivileged sandbox")
 		os.Exit(1)
 	}
-	dir, err := os.MkdirTemp("/tmp", "cad-apex-")
+	dir, err := os.MkdirTemp("/run", "cad-apex-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "private state unavailable")
 		os.Exit(1)
