@@ -117,6 +117,21 @@ func ReceiveCapabilities(ctx context.Context, control *net.UnixConn) ([capabilit
 		}
 		fds = append(fds, rights...)
 	}
+	if parseErr == nil && flags&(unix.MSG_CTRUNC|unix.MSG_TRUNC) == 0 &&
+		n == 1 && body[0] == 1 && len(fds) == capabilityCount {
+		for i, fd := range fds {
+			if fd >= 3 {
+				continue
+			}
+			dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 3)
+			if err != nil {
+				parseErr = err
+				break
+			}
+			_ = unix.Close(fd)
+			fds[i] = dup
+		}
+	}
 	if parseErr != nil || flags&(unix.MSG_CTRUNC|unix.MSG_TRUNC) != 0 || n != 1 || body[0] != 1 ||
 		len(fds) != capabilityCount || validateCapabilityControl(control, fds) != nil || ctx.Err() != nil {
 		for _, fd := range fds {

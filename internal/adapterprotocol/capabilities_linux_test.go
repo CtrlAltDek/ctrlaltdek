@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -27,6 +28,48 @@ func capabilityControlPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
 		t.Fatal(err)
 	}
 	return left.(*net.UnixConn), right.(*net.UnixConn)
+}
+
+func TestCapabilityHandoffWithClosedStdin(t *testing.T) {
+	if os.Getenv("CAD_CLOSED_STDIN_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCapabilityHandoffWithClosedStdin$")
+		cmd.Env = append(os.Environ(), "CAD_CLOSED_STDIN_CHILD=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("handoff with closed stdin failed: %v: %s", err, output)
+		}
+		return
+	}
+	left, right := capabilityControlPair(t)
+	defer left.Close()
+	defer right.Close()
+	var sent [capabilityCount]*os.File
+	for i := range sent {
+		peer, file, err := NewPrivateSocketPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		defer file.Close()
+		sent[i] = file
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := SendCapabilities(ctx, left, sent); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Close(0); err != nil {
+		t.Fatal(err)
+	}
+	files, err := ReceiveCapabilities(ctx, right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		defer file.Close()
+		if file.Fd() < 3 {
+			t.Fatal("received capability occupies a standard descriptor")
+		}
+	}
 }
 
 func TestCapabilityHandoffTransfersDistinctCloseOnExecSockets(t *testing.T) {
