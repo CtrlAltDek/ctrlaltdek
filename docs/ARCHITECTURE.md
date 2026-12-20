@@ -178,10 +178,19 @@ Destination-only confinement is not evidence that native auth, discovery,
 inference or telemetry is operation-controlled or transparent.
 
 This design is accepted as a target decision. Experimental protocol, launcher,
-channel and OAuth pieces exist, but the production adapter, broker integration,
-runtime containment and live runner are not implemented or enabled. The actual
-process boundary, key lifecycle, network capture, proxy behavior, opaque native
-traffic and independent containment gates remain outstanding; see
+channel and OAuth pieces exist. A product-side Apex exchange coordinator now
+connects the broker's managed-egress and credential exchange to the experimental
+supervisor lifecycle interface. A trusted-only in-process app entrypoint binds
+an exact selected view and returns the bounded message from the broker's
+retained, validated response, with a broker-owned proposal only when a valid
+patch is present; it does not apply the proposal. Both handoff entry points
+are hard-disabled, the default app has no configured live broker or runner, and
+there is no network endpoint to configure or launch one. Synthetic tests use a
+fake supervisor, in-memory fixture credentials and a local rejecting proxy; they
+do not establish runtime containment or actual inference. The concrete Apex
+manager remains in the separate research module. The actual process boundary,
+key lifecycle, network capture, proxy behavior, opaque native traffic and
+independent containment gates remain outstanding; see
 [ADR 0003](adr/0003-agent-transport.md#accepted-provider-neutral-target-boundary) and
 its [architecture](diagrams/copilot-adapter-architecture.mmd) and
 [trust-boundary](diagrams/copilot-adapter-trust-boundaries.mmd) diagrams.

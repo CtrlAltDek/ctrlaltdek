@@ -223,6 +223,58 @@ func (s scopedViewSources) Known(id string) bool {
 	return ok
 }
 
+// SelectedMessage reads only the broker-retained, audited response. The
+// boolean reports whether it contains a patch; it does not authorize one.
+func (o LiveViewOperator) SelectedMessage(ctx context.Context, requestID, workspace, viewID string, base int64) (string, bool, error) {
+	if o.b == nil || ctx == nil || ctx.Err() != nil {
+		return "", false, ErrTransferDenied
+	}
+	b := o.b
+	b.mu.Lock()
+	receipt, ok := b.modelReceipts[requestID]
+	_, consumed := b.viewClaims[requestID]
+	grant := b.transfers[receipt.GrantID]
+	if !ok || consumed || grant == nil || !b.now().Before(receipt.ExpiresAt) ||
+		receipt.Workspace != workspace || receipt.SelectedSnapshot == nil ||
+		receipt.SelectedSnapshot.ID != viewID || receipt.SelectedSnapshot.Revision != base ||
+		hooks.ContainsSecret(receipt.Result) {
+		b.mu.Unlock()
+		return "", false, ErrTransferDenied
+	}
+	sources := make(scopedViewSources, len(grant.Terms.Scope.Sources))
+	for _, id := range grant.Terms.Scope.Sources {
+		sources[id] = struct{}{}
+	}
+	message, patch, err := modeloutput.Decode([]byte(receipt.Result), workspace, receipt.SelectedSnapshot, sources, b.now())
+	p := ViewPatchProposal{GrantID: receipt.GrantID, Operator: b.operator, PolicyDigest: b.transferPolicyDigest(),
+		TermsDigest: receipt.TermsDigest, ExpiresAt: receipt.ExpiresAt,
+		SelectedSnapshotDigest: digest("selected-view", receipt.SelectedSnapshot),
+		Patch:                  view.PatchRequest{WorkspaceID: workspace, ViewID: viewID, BaseRevision: base},
+		RequiredHooks:          b.hooks.RequiredFor(ViewPatchOp, b.org.RequireHooks[ViewPatchOp])}
+	allowed := err == nil && b.viewAuthorityLocked(p)
+	b.mu.Unlock()
+	if !allowed {
+		return "", false, ErrTransferDenied
+	}
+	current, err := b.liveViews.Get(workspace, viewID)
+	if err != nil || digest("selected-view", current) != p.SelectedSnapshotDigest {
+		return "", false, ErrTransferDenied
+	}
+	descriptors, err := b.viewSourceDescriptors(current)
+	if err != nil {
+		return "", false, ErrTransferDenied
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	retained, ok := b.modelReceipts[requestID]
+	_, consumed = b.viewClaims[requestID]
+	if ctx.Err() != nil || !ok || consumed || retained != receipt ||
+		!b.viewAuthorityLocked(p) || !b.viewSourceScopeLocked(descriptors, p.GrantID) {
+		return "", false, ErrTransferDenied
+	}
+	return message, patch != nil, nil
+}
+
 // Propose binds a retained, successfully audited response to a trusted selected
 // view. Operations are decoded from that response, never supplied by a caller.
 func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, viewID string, base int64) (ViewPatchProposal, error) {
