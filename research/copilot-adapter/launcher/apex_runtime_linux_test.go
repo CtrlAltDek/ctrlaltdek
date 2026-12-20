@@ -1,0 +1,274 @@
+//go:build linux && amd64
+
+package launcher
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
+)
+
+const apexCLIHash = "d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3"
+
+// TestApexOfflineRuntime is explicitly operator-enabled and is never part of
+// ordinary tests. Its root, manifest and trace path are prepared separately.
+func TestApexOfflineRuntime(t *testing.T) {
+	if os.Getenv("CAD_APEX_LAB") != "1" {
+		t.Skip("requires the separately approved Apex laboratory")
+	}
+	root, manifestPath := os.Getenv("CAD_APEX_LAB_ROOT"), os.Getenv("CAD_APEX_LAB_MANIFEST")
+	tracePath := os.Getenv("CAD_APEX_LAB_TRACE")
+	if os.Geteuid() == 0 || !filepath.IsAbs(tracePath) {
+		t.Fatal("an unprivileged operator and absolute trace path are required")
+	}
+	if err := validateTrustedPath(root, true); err != nil {
+		t.Fatalf("untrusted root: %v", err)
+	}
+	if err := validateTrustedPath(manifestPath, false); err != nil {
+		t.Fatalf("untrusted manifest: %v", err)
+	}
+	manifestInfo, err := os.Lstat(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, _, err := hashTrustedFile(manifestPath, manifestInfo)
+	if err != nil || digest != os.Getenv("CAD_APEX_LAB_MANIFEST_SHA256") {
+		t.Fatal("manifest digest mismatch")
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil || len(raw) > 64<<10 {
+		t.Fatal("manifest unavailable or oversized")
+	}
+	var manifest []RootFile
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal("invalid manifest")
+	}
+	pinned := false
+	for _, entry := range manifest {
+		if entry.Path == "opt/ctrlaltdek/copilot" && entry.SHA256 == apexCLIHash && entry.Executable {
+			pinned = true
+		}
+	}
+	if !pinned {
+		t.Fatal("the operator-approved CLI is not pinned")
+	}
+	if err := verifyRootFS(root, "opt/ctrlaltdek/probe", manifest); err != nil {
+		t.Fatal(err)
+	}
+	for _, mountpoint := range []string{"dev", "proc", "run", "sys", "tmp"} {
+		entries, err := os.ReadDir(filepath.Join(root, mountpoint))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("sandbox mountpoint %s must be empty", mountpoint)
+		}
+	}
+	controllers, err := os.ReadFile("/sys/fs/cgroup/cgroup.controllers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	available := parseControllerList(string(controllers))
+	if !available["cpu"] || !available["memory"] || !available["pids"] {
+		t.Fatal("required cgroup controllers unavailable")
+	}
+	if err := exec.Command("sudo", "-n", "true").Run(); err != nil {
+		t.Fatal("sudo is not authenticated in this terminal")
+	}
+	trace, err := os.OpenFile(tracePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal("cannot create private trace")
+	}
+	defer trace.Close()
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	unit := "ctrlaltdek-apex-lab-" + hex.EncodeToString(nonce[:])
+	parent, child, err := adapterprotocol.NewPrivateSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	defer child.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "systemd-run", "--system", "--quiet",
+		"--pipe", "--wait", "--collect", "--expand-environment=no", "--unit="+unit,
+		"--property=Type=exec", "--property=RootDirectory="+root, "--property=DynamicUser=yes",
+		"--property=PrivateNetwork=yes", "--property=PrivateDevices=yes", "--property=MountAPIVFS=yes",
+		"--property=ProtectProc=invisible", "--property=ProcSubset=pid",
+		"--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
+		"--property=CapabilityBoundingSet=", "--property=AmbientCapabilities=",
+		"--property=RestrictAddressFamilies=AF_UNIX", "--property=RestrictNamespaces=yes",
+		"--property=SystemCallArchitectures=native",
+		"--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register pidfd_getfd",
+		"--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M",
+		"--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=64M",
+		"--property=MemoryMax=2G", "--property=MemorySwapMax=0",
+		"--property=CPUQuota=100%", "--property=CPUQuotaPeriodSec=100ms",
+		"--property=TasksMax=128", "--property=LimitCORE=0", "--property=LimitNOFILE=4096",
+		"--property=RuntimeMaxSec=100s", "--property=KillMode=control-group",
+		"/usr/bin/strace", "-f", "-qq", "-s", "64", "-e", "trace=%process,%file,%network",
+		"/opt/ctrlaltdek/probe")
+	cmd.Stdin, cmd.Stdout = child, child
+	cmd.Stderr = &boundedTrace{out: trace, remaining: 16 << 20}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			if output, err := exec.Command("sudo", "-n", "systemctl", "stop", unit).CombinedOutput(); err != nil {
+				t.Errorf("stop unit: %v: %s", err, output)
+			}
+			_ = cmd.Wait()
+		}
+	}()
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.SetDeadline(time.Now().Add(105 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(io.LimitReader(parent, 4096))
+	line, err := reader.ReadString('\n')
+	if err != nil || line != "ready-for-independent-inspection\n" {
+		t.Fatal("probe did not reach the pre-execution inspection point")
+	}
+	group := inspectApexOfflineUnit(t, unit, root)
+	if _, err := parent.Write([]byte("s")); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(reader)
+	waitErr := cmd.Wait()
+	finished = true
+	if err != nil || waitErr != nil {
+		t.Fatalf("laboratory probe failed: %v; %v; status %q", err, waitErr, output)
+	}
+	if err := trace.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	traceBytes, err := os.ReadFile(tracePath)
+	if err != nil || !regexp.MustCompile(`execveat\(1024, "",.*\) += 0`).Match(traceBytes) {
+		t.Fatal("trace does not establish successful guarded runtime execution")
+	}
+	if !bytes.Contains(output, []byte("runtime-started\n")) {
+		t.Fatalf("runtime did not establish the SDK connection: %q", output)
+	}
+	events, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", group, "cgroup.events"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err == nil && !strings.Contains(string(events), "populated 0\n") {
+		t.Fatal("laboratory cgroup remains populated")
+	}
+	t.Logf("runtime observed; status %q; trace %s", strings.TrimSpace(string(output)), tracePath)
+}
+
+type boundedTrace struct {
+	out       io.Writer
+	remaining int
+}
+
+func (b *boundedTrace) Write(p []byte) (int, error) {
+	if len(p) > b.remaining {
+		return 0, fmt.Errorf("trace exceeded its limit")
+	}
+	n, err := b.out.Write(p)
+	b.remaining -= n
+	return n, err
+}
+
+func inspectApexOfflineUnit(t *testing.T, unit, root string) string {
+	t.Helper()
+	out, err := exec.Command("systemctl", "show", unit, "--property=MainPID", "--value").Output()
+	pid, parseErr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || parseErr != nil || pid <= 1 {
+		t.Fatal("cannot identify sandbox process")
+	}
+	proc := fmt.Sprintf("/proc/%d", pid)
+	status, err := os.ReadFile(filepath.Join(proc, "status"))
+	if err != nil || !strings.Contains(string(status), "CapEff:\t0000000000000000\n") ||
+		!strings.Contains(string(status), "CapPrm:\t0000000000000000\n") ||
+		!strings.Contains(string(status), "CapInh:\t0000000000000000\n") ||
+		!strings.Contains(string(status), "CapAmb:\t0000000000000000\n") ||
+		!strings.Contains(string(status), "NoNewPrivs:\t1\n") ||
+		!strings.Contains(string(status), "Seccomp:\t2\n") {
+		t.Fatal("sandbox privilege restrictions are not enforced")
+	}
+	foundUID := false
+	for _, line := range strings.Split(string(status), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 5 && fields[0] == "Uid:" {
+			uid, err := strconv.Atoi(fields[2])
+			if err != nil || uid <= 0 {
+				t.Fatal("sandbox is not running as an unprivileged user")
+			}
+			foundUID = true
+		}
+	}
+	if !foundUID {
+		t.Fatal("sandbox UID unavailable")
+	}
+	for _, name := range []string{"root", "ns/net", "ns/mnt"} {
+		value, err := exec.Command("sudo", "-n", "readlink", "--", filepath.Join(proc, name)).Output()
+		if err != nil {
+			t.Fatalf("cannot inspect %s", name)
+		}
+		got := strings.TrimSpace(string(value))
+		if name == "root" {
+			if got != root {
+				t.Fatal("sandbox root differs from verified root")
+			}
+		} else {
+			host, err := os.Readlink(filepath.Join("/proc/self", name))
+			if err != nil || got == host {
+				t.Fatalf("sandbox %s is not isolated", name)
+			}
+		}
+		mounts, err := exec.Command("sudo", "-n", "cat", "--", filepath.Join(proc, "mountinfo")).Output()
+		if err != nil {
+			t.Fatal("cannot inspect sandbox mounts")
+		}
+		readOnlyRoot := false
+		for _, line := range strings.Split(string(mounts), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 6 && fields[4] == "/" && strings.Contains(","+fields[5]+",", ",ro,") {
+				readOnlyRoot = true
+			}
+		}
+		if !readOnlyRoot {
+			t.Fatal("sandbox root is not read-only")
+		}
+	}
+	cgroup, err := os.ReadFile(filepath.Join(proc, "cgroup"))
+	if err != nil || !strings.HasPrefix(string(cgroup), "0::/") {
+		t.Fatal("sandbox cgroup unavailable")
+	}
+	group := strings.TrimSpace(strings.TrimPrefix(string(cgroup), "0::"))
+	if !strings.HasPrefix(group, "/") || !strings.Contains(group, unit) || filepath.Clean(group) != group {
+		t.Fatal("sandbox cgroup identity mismatch")
+	}
+	for name, want := range map[string]string{
+		"memory.max": "2147483648", "memory.swap.max": "0", "pids.max": "128", "cpu.max": "100000 100000",
+	} {
+		value, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", group, name))
+		if err != nil || strings.TrimSpace(string(value)) != want {
+			t.Fatalf("sandbox %s is not enforced", name)
+		}
+	}
+	return group
+}

@@ -186,6 +186,43 @@ reported for operator investigation. The probe has not yet run on Apex because
 its sudo authentication expired; Gaia rejects it before starting a unit
 because the memory controller is unavailable.
 
+### Apex pinned-runtime laboratory
+
+The operator's hash-bound exception in ADR 0003 permits only disconnected
+synthetic use of the pinned x64 CLI. The opt-in `TestApexOfflineRuntime` runs
+an SDK driver under a transient systemd service, with a root-owned,
+manifest-verified rootfs and a separate, bounded syscall trace. It waits for
+an independent check of the process's root, network and mount namespaces,
+capabilities, UID, seccomp state, read-only root and cgroup limits before
+starting the CLI. The service uses a private network namespace, Unix-only
+socket policy, private temporary state and finite CPU, memory, process and
+time limits. The driver supplies only a fixed synthetic token and synthetic
+request, with no inherited CLI environment or logged-in-user fallback.
+
+The single-threaded `apex-exec-guard.c.txt` opens the pinned in-root CLI,
+duplicates it onto fd 1024 with close-on-exec, lowers the hard and soft
+descriptor limit below that fd, then installs seccomp before the sole
+`execveat`. Subsequent processes cannot reacquire that descriptor or use
+`execve`; socket families other than Unix, io_uring, ptrace and `pidfd_getfd`
+are denied. This relies on the enclosing service denying namespace creation
+and providing an unprivileged user without capabilities. It is not a general
+runtime launcher or protection against arbitrary code running inside the
+allowed executable.
+
+The synthetic guard test runs independently on Apex x64:
+
+```sh
+CAD_APEX_GUARD_TEST=1 go test -count=1 -run '^TestApexGuardSynthetic$' ./launcher
+```
+
+The runtime test requires explicit `CAD_APEX_LAB=1`, a root-owned rootfs and
+manifest, the separately supplied manifest digest, and a new private trace
+path. It remains skipped in ordinary tests and needs separately authorized
+system-manager access. A successful CLI start is not evidence of live
+subscription authentication, full tool prevention, production containment,
+or authorization of network transfers. Failed startup and partial traces are
+not successes.
+
 ## Gaia memory-controller investigation
 
 The running ARM64 kernel `6.12.115+rpt-rpi-v8` reports `CONFIG_MEMCG=y`,

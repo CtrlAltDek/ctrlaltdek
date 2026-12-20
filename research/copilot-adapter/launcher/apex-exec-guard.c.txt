@@ -1,0 +1,89 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef CAD_RUNTIME_PATH
+#define CAD_RUNTIME_PATH "/opt/ctrlaltdek/copilot"
+#endif
+
+#define EXEC_FD 1024
+#define DENY (SECCOMP_RET_ERRNO | EPERM)
+#define STMT(code, value) BPF_STMT((code), (value))
+#define JUMP(code, value, yes, no) BPF_JUMP((code), (value), (yes), (no))
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc;
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) < 0) {
+        perror("close descriptors");
+        return 125;
+    }
+    int file = open(CAD_RUNTIME_PATH, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    if (file < 0 || fcntl(file, F_DUPFD_CLOEXEC, EXEC_FD) != EXEC_FD) {
+        perror("open runtime");
+        return 125;
+    }
+    if (close(file) < 0) {
+        perror("close runtime descriptor");
+        return 125;
+    }
+    struct rlimit limits = {EXEC_FD, EXEC_FD};
+    if (setrlimit(RLIMIT_NOFILE, &limits) < 0) {
+        perror("limit descriptors");
+        return 125;
+    }
+    struct sock_filter filter[] = {
+        STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1),
+        STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 0, 1),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ptrace, 0, 1),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup, 0, 1),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_enter, 0, 1),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_register, 0, 1),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_getfd, 0, 1),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 0, 4),
+        STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, EXEC_FD, 0, 1),
+        STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        STMT(BPF_RET | BPF_K, DENY),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 3),
+        STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0),
+        STMT(BPF_RET | BPF_K, DENY),
+        STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) < 0) {
+        perror("install execution filter");
+        return 125;
+    }
+    argv[0] = CAD_RUNTIME_PATH;
+    syscall(SYS_execveat, EXEC_FD, "", argv, envp, AT_EMPTY_PATH);
+    perror("execute runtime");
+    return 125;
+}

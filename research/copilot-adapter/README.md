@@ -131,13 +131,15 @@ SHA-256 `b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87`;
 its extracted ELF64/x86-64 executable had SHA-256
 `d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3`.
 The pinned tag commit is unsigned and the GitHub SLSA attestation lookup
-returned HTTP 404. Neither absence of other attestations nor artifact
+returned HTTP 404. Neither absence of other attestations nor production artifact
 acceptance is established, and the executable was not run. Separately,
 `npm audit signatures` verified the registry signature on
 `@github/copilot-linux-x64@1.0.129`; its executable had the same SHA-256.
 The package was installed only in a disposable verification directory with
 scripts disabled and a cross-architecture override. The registry signature is
 not a source-to-binary provenance attestation.
+The operator accepted a hash-bound exception solely for disconnected synthetic
+testing on Apex; see [ADR 0003](../../docs/adr/0003-agent-transport.md#apex-laboratory-provenance-exception).
 
 ## Evidence matrix
 
