@@ -539,7 +539,7 @@ func liveTransferConfig(items *liveSourceItems) broker.Config {
 		Ceiling: source.Internal, TTL: time.Hour, MaxItems: 100, MaxFields: 2048,
 		Fields: []string{
 			"protocolVersion", "provider", "modelPolicy", "parameters", "parameters.maxOutputBytes",
-			"prompt", "workspaceId", "sources", "sources.id", "sources.title", "sources.kind",
+			"prompt", "responseFormat", "workspaceId", "sources", "sources.id", "sources.title", "sources.kind",
 			"items", "items.sourceId", "items.itemId", "items.kind", "items.title", "items.status",
 			"items.severity", "items.repo", "items.number", "items.ref", "count",
 		},

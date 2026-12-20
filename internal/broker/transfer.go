@@ -73,13 +73,14 @@ type LiveTransferConsent struct {
 // mutation. A future adapter must receive only the projection returned by the
 // broker and must satisfy the separate isolation and operational gates.
 type LiveTransferConfig struct {
-	Installation, ControlClient string
-	Provider, ModelPolicy       string
-	Processor                   LiveProcessorIdentity
-	Scope                       TransferScope
-	Consent                     LiveTransferConsent
-	MaxOutputBytes              int
-	MaxReleases                 int
+	Installation, ControlClient     string
+	ProfileID, CredentialGeneration string
+	Provider, ModelPolicy           string
+	Processor                       LiveProcessorIdentity
+	Scope                           TransferScope
+	Consent                         LiveTransferConsent
+	MaxOutputBytes                  int
+	MaxReleases                     int
 	// LiveTrial applies the separately authorized five-request trial ceiling,
 	// not a general product restriction.
 	LiveTrial bool
@@ -436,6 +437,13 @@ func (b *Broker) RevokeProcessor(id string) error {
 	next := *g
 	next.Revoked = true
 	notify, err := b.saveTransferLocked(next, audit.Record{Kind: "processor.revoked", Actor: b.operator.Principal}, nil)
+	if err == nil {
+		for _, wait := range b.adapterWaits {
+			if wait.grant == id {
+				wait.cancel()
+			}
+		}
+	}
 	b.mu.Unlock()
 	b.dispatch.Unlock()
 	notifyAudit(notify)
@@ -464,16 +472,18 @@ func (b *Broker) saveTransferLocked(g processorGrant, r audit.Record, checks []w
 
 // TransferSink is bound in trusted code, not from a wire processor or grant ID.
 type TransferSink struct {
-	b     *Broker
-	id    string
-	views *view.Service
+	b           *Broker
+	id          string
+	views       *view.Service
+	validate    func([]byte) error
+	correlation *audit.Record
 }
 
 func (b *Broker) TransferTo(id string, views *view.Service) TransferSink {
 	if !b.sim {
 		return TransferSink{}
 	}
-	return TransferSink{b, id, views}
+	return TransferSink{b: b, id: id, views: views}
 }
 
 func (s ProposalSink) FixtureRequests(views *view.Service, sched ItemLookup, log *audit.Log) TransferSink {
@@ -550,6 +560,9 @@ func (d *disclosure) release(ctx context.Context, payload any, deliver func([]by
 	if err != nil || ctx.Err() != nil || source.ClassificationRank(d.class) > source.ClassificationRank(d.terms.Scope.Ceiling) || !d.inspect(raw) {
 		return s.deny()
 	}
+	if s.validate != nil && s.validate(raw) != nil {
+		return s.deny()
+	}
 	op := d.terms.Scope.Operation
 	required := b.transferHooks(op)
 	destination := b.agent.Registration
@@ -588,6 +601,9 @@ func (b *Broker) transferHooks(op string) []string {
 
 func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, required []string) (func(), error) {
 	b, op := d.sink.b, d.terms.Scope.Operation
+	if d.sink.validate != nil && d.sink.validate(raw) != nil {
+		return nil, ErrTransferDenied
+	}
 	g := d.sink.currentLocked(d.workspace, op)
 	if ctx.Err() != nil || g == nil || digest("processor-terms", g.Terms) != digest("processor-terms", d.terms) ||
 		!slices.Equal(required, b.transferHooks(op)) || source.ClassificationRank(d.class) > source.ClassificationRank(g.Terms.Scope.Ceiling) {
@@ -622,6 +638,16 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 	if g.Terms.Live {
 		r.Destination = g.Terms.Provider
 		r.Decision = g.Terms.ModelPolicy
+	}
+	if correlation := d.sink.correlation; correlation != nil {
+		// Debit and unconfirmed outcome are committed before any send. A
+		// concurrently opened broker must not invent crash/completion evidence.
+		r.Outcome = "unknown"
+		r.AdapterOutcomeUnconfirmed = true
+		r.AdapterRequestID = correlation.AdapterRequestID
+		r.AdapterProfileID = correlation.AdapterProfileID
+		r.CredentialGeneration = correlation.CredentialGeneration
+		r.AdapterDeadlineMS = correlation.AdapterDeadlineMS
 	}
 	r.EffectiveDigest = digest("transfer", []any{g.Terms, d.workspace, d.query, d.sources, d.contributors, d.class, required, r.PayloadDigest})
 	return b.saveTransferLocked(next, r, checks)

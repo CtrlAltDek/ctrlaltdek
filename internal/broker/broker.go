@@ -89,6 +89,7 @@ type Broker struct {
 	versions      map[slot][sha256.Size]byte
 	fault         error
 	liveConfigErr error
+	adapterWaits  map[string]adapterWait
 	dispatch      sync.RWMutex
 	modeEpoch     uint64
 	hub           *events.Hub
