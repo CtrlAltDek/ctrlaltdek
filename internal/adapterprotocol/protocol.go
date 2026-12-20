@@ -1,5 +1,5 @@
 // Package adapterprotocol defines the bounded, provider-neutral boundary
-// between the broker-controlled worker and an isolated model provider adapter.
+// between the trusted broker and an isolated model provider adapter.
 package adapterprotocol
 
 import (
@@ -99,7 +99,7 @@ type Usage struct {
 var requestLimits = schema.Limits{MaxBytes: MaxRequestBytes, MaxDepth: 6, MaxTokens: 64}
 var responseLimits = schema.Limits{MaxBytes: MaxResponseBytes, MaxDepth: 6, MaxTokens: 64}
 
-// EncodeRequest validates and serializes a worker-to-adapter request.
+// EncodeRequest validates and serializes a broker-to-adapter request.
 func EncodeRequest(req Request, now time.Time) ([]byte, error) {
 	if err := ValidateRequest(req, now); err != nil {
 		return nil, err
