@@ -160,10 +160,27 @@ or subsequent network changes.
 bind that directory to the process or ensure limits remain unchanged. Neither
 diagnostic authorizes a handoff, even when it succeeds.
 
+`InspectApexSupervisor` adds a held pidfd, pinned proc/root/executable and
+expected cgroup descriptors. It preflights the trusted root manifest, checks
+the supervisor file hash and matches its executable and root device/inode
+against proc, then resolves the process's unified cgroup beneath the local
+cgroup-v2 mount and checks its directory identity, membership and limit files.
+It requires the caller and supervisor to share a cgroup namespace and fails
+closed if proc access, pidfds, `openat2`, or cgroup visibility are unavailable.
+`Check` repeats these snapshots while the pidfd is held; `Close` releases the
+inspection handles, not the process.
+
+These checks do not authenticate the supervisor's control socket or systemd
+unit, freeze the process, prevent exec or cgroup migration, verify every
+thread or descendant, prove the root/mount tree stayed unchanged, or eliminate
+rootfs/path and inspection-to-handoff races. The expected cgroup descriptor
+and manifest must be obtained from trusted configuration, not the service.
+They remain diagnostics and must not trigger capability handoff.
+
 Before any implementation can enable this path, it must securely create and
 own the systemd unit without sudo or ambient manager authority; authenticate
-the waiting supervisor and its executable and bind the pidfd, unit and cgroup
-identities; verify a dedicated UID, group credentials and actual user, network and mount
+the waiting supervisor and its control channel and bind the pidfd, unit and
+cgroup identities; verify a dedicated UID, group credentials and actual user, network and mount
 namespaces, all routing tables and interfaces; verify the complete curated
 mount tree and root identity, executable chain, descriptor set, seccomp
 policy and bounded volatile storage; bind effective cgroup limits to the
