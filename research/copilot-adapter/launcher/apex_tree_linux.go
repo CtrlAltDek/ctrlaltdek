@@ -45,10 +45,10 @@ func KillApexCgroupTree(ctx context.Context, group *os.File) error {
 	}
 	return killAndWaitApexTree(ctx,
 		func() error { return writeCgroupFile(fd, "cgroup.kill", "1") },
-		func() (string, error) { return readCgroupFile(fd, "cgroup.events") })
+		func() (string, error) { return readCgroupFile(fd, "cgroup.events") }, nil)
 }
 
-func killAndWaitApexTree(ctx context.Context, kill func() error, events func() (string, error)) error {
+func killAndWaitApexTree(ctx context.Context, kill func() error, events func() (string, error), removed func() bool) error {
 	if ctx == nil || kill == nil || events == nil {
 		return errors.New("cleanup operation unavailable")
 	}
@@ -66,6 +66,9 @@ func killAndWaitApexTree(ctx context.Context, kill func() error, events func() (
 		}
 		value, err := events()
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && removed != nil && removed() && ctx.Err() == nil {
+				return nil
+			}
 			return fmt.Errorf("read cgroup events: %w", err)
 		}
 		populated, err := parseApexTreePopulated(value)

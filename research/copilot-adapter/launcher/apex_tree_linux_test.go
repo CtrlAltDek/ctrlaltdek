@@ -24,7 +24,7 @@ func TestApexTreeCleanup(t *testing.T) {
 			return "populated 1\nfrozen 0\n", nil
 		}
 		return "populated 0\nfrozen 0\n", nil
-	})
+	}, nil)
 	if err != nil || reads != 2 {
 		t.Fatalf("tree cleanup: reads=%d err=%v", reads, err)
 	}
@@ -40,21 +40,22 @@ func TestApexTreeCleanupRejectsUnverifiableState(t *testing.T) {
 	if err := killAndWaitApexTree(context.Background(), func() error { return sentinel }, func() (string, error) {
 		t.Fatal("events read after failed kill")
 		return "", nil
-	}); !errors.Is(err, sentinel) {
+	}, nil); !errors.Is(err, sentinel) {
 		t.Fatalf("kill failure lost: %v", err)
 	}
 	if err := killAndWaitApexTree(context.Background(), func() error { return nil }, func() (string, error) {
 		return "", sentinel
-	}); !errors.Is(err, sentinel) {
+	}, nil); !errors.Is(err, sentinel) {
 		t.Fatalf("events failure lost: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if err := killAndWaitApexTree(ctx, func() error { return nil }, func() (string, error) {
 		return "populated 1\n", nil
-	}); !errors.Is(err, context.DeadlineExceeded) {
+	}, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("populated cgroup accepted: %v", err)
 	}
+
 	dir, err := os.Open(".")
 	if err != nil {
 		t.Fatal(err)
@@ -62,5 +63,31 @@ func TestApexTreeCleanupRejectsUnverifiableState(t *testing.T) {
 	defer dir.Close()
 	if err := KillApexCgroupTree(ctx, dir); err == nil {
 		t.Fatal("non-cgroup filesystem accepted")
+	}
+}
+
+func TestApexTreeCleanupRequiresPinnedRemovalEvidence(t *testing.T) {
+	for _, test := range []struct {
+		err     error
+		removed bool
+		wantErr bool
+	}{
+		{os.ErrNotExist, true, false},
+		{os.ErrNotExist, false, true},
+		{os.ErrPermission, true, true},
+	} {
+		err := killAndWaitApexTree(context.Background(), func() error { return nil },
+			func() (string, error) { return "", test.err }, func() bool { return test.removed })
+		if (err != nil) != test.wantErr {
+			t.Fatalf("error %v with removed=%t: %v", test.err, test.removed, err)
+		}
+	}
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if removedApexSystemdGroup(dir, "test.service") {
+		t.Fatal("non-cgroup directory accepted")
 	}
 }

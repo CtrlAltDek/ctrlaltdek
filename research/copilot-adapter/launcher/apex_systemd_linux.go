@@ -581,8 +581,7 @@ func (u *ApexSystemdUnit) KillTree(ctx context.Context) error {
 		return u.markUnknown(err)
 	}
 	u.mu.Lock()
-	// KillTree returns only after observing populated=0 on the pinned cgroup.
-	// systemd may remove that cgroup before the subsequent stop completes.
+	// KillTree verifies the pinned cgroup is empty or has been removed.
 	u.treeEmpty = true
 	u.mu.Unlock()
 	return nil
@@ -602,7 +601,23 @@ func (u *ApexSystemdUnit) killTreeThroughSystemd(ctx context.Context, group *os.
 		_, err := u.ops.run(ctx, "ctl", "--system", "--no-ask-password", "--no-pager",
 			"kill", "--kill-whom=all", "--signal=KILL", u.name)
 		return err
-	}, func() (string, error) { return readEvents(group) })
+	}, func() (string, error) { return readEvents(group) }, func() bool {
+		return removedApexSystemdGroup(group, u.name)
+	})
+}
+
+// A pinned cgroup v2 directory marked deleted by procfs cannot contain live
+// processes or child cgroups; Linux permits removal only after both are gone.
+func removedApexSystemdGroup(group *os.File, name string) bool {
+	if group == nil {
+		return false
+	}
+	var fs unix.Statfs_t
+	if unix.Fstatfs(int(group.Fd()), &fs) != nil || uint64(fs.Type) != uint64(unix.CGROUP2_SUPER_MAGIC) {
+		return false
+	}
+	target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", group.Fd()))
+	return err == nil && target == "/sys/fs/cgroup/system.slice/"+name+" (deleted)"
 }
 
 func (u *ApexSystemdUnit) Stop(ctx context.Context) error {
