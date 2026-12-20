@@ -2,9 +2,12 @@ package copilotauth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -138,6 +141,82 @@ func TestLifecycleAndProviderSeparation(t *testing.T) {
 	}
 }
 
+func TestLegacyBindingAccountRemainsReadable(t *testing.T) {
+	m, _, v, now := setup(t)
+	oldBinding := struct {
+		Profile, ClientID, Subject string
+	}{m.binding.Profile, m.binding.ClientID, m.binding.Subject}
+	rawBinding, err := json.Marshal(oldBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(rawBinding)
+	oldAccount := "copilot-oauth/" + hex.EncodeToString(sum[:])
+	oldRecord, err := json.Marshal(struct {
+		Version        int       `json:"version"`
+		Binding        any       `json:"binding"`
+		Kind           string    `json:"kind"`
+		State          string    `json:"state"`
+		Generation     string    `json:"generation"`
+		Access         []byte    `json:"access"`
+		Refresh        []byte    `json:"refresh"`
+		Expires        time.Time `json:"expires"`
+		RefreshExpires time.Time `json:"refreshExpires"`
+	}{2, oldBinding, "", "active", "0123456789abcdef0123456789abcdef",
+		[]byte("synthetic-existing"), []byte("synthetic-refresh"),
+		now.Add(8 * time.Hour), now.Add(24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Set(ctx, oldAccount, oldRecord); err != nil {
+		t.Fatal(err)
+	}
+	access(t, m, "synthetic-existing")
+}
+
+func TestLegacyLocalBindingReferenceRemainsReadable(t *testing.T) {
+	id := profile.Identity{Installation: "install-test-1234", Profile: "profile-test-1234",
+		Mode: profile.Live, Operator: profile.LocalOperator, Persistent: true}
+	local, err := vault.NewLocal(t.TempDir(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := []byte("synthetic-vault-passphrase")
+	if err := local.Initialize(ctx, pass); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Unlock(ctx, pass); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = local.Lock() })
+	now := time.Now().UTC()
+	p := &fakeProvider{now: &now}
+	binding := Binding{Profile: string(id.Profile), ClientID: "app-1", Subject: "user-1"}
+	oldBinding := struct {
+		Profile, ClientID, Subject string
+	}{binding.Profile, binding.ClientID, binding.Subject}
+	raw, err := json.Marshal(oldBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	ref := vault.Ref{Purpose: vault.PurposeConnector, Identity: "github-copilot", ID: hex.EncodeToString(sum[:])}
+	stored, err := json.Marshal(record{Version: 2, Binding: binding, State: "active",
+		Generation: "0123456789abcdef0123456789abcdef", Access: []byte("synthetic-existing"),
+		Refresh: []byte("synthetic-refresh"), Expires: now.Add(8 * time.Hour), RefreshExpires: now.Add(24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.SetScoped(ctx, ref, stored); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(local, p, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access(t, m, "synthetic-existing")
+}
+
 func TestExpiredRefreshAndCancellationFailClosed(t *testing.T) {
 	m, p, _, now := setup(t)
 	if err := m.Acquire(ctx); err != nil {
@@ -156,9 +235,26 @@ func TestExpiredRefreshAndCancellationFailClosed(t *testing.T) {
 
 func TestUnsupportedVaultAndUntrustedFixtureProvider(t *testing.T) {
 	_, p, v, _ := setup(t)
-	b := Binding{Profile: "profile", ClientID: "app", Subject: "user-1"}
+	b := Binding{Installation: "installation-test-1234", Profile: "profile", ClientID: "app", Subject: "user-1"}
 	if _, err := New(vault.NewOS(), p, b); !errors.Is(err, ErrInvalid) {
 		t.Fatal("unsafe OS timeout semantics must be rejected")
+	}
+	native, err := vault.NewLinuxCopilotOS(t.TempDir(), "installation-test-1234", b.Profile)
+	if runtime.GOOS == "linux" {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(native, p, b); err != nil {
+			t.Fatalf("explicit Linux lifecycle vault was rejected: %v", err)
+		}
+		if _, err := New(native, p, Binding{Installation: b.Installation, Profile: "other-profile", ClientID: b.ClientID, Subject: b.Subject}); !errors.Is(err, ErrInvalid) {
+			t.Fatal("Linux lifecycle vault accepted a different profile")
+		}
+		if _, err := New(native, p, Binding{Installation: "other-installation", Profile: b.Profile, ClientID: b.ClientID, Subject: b.Subject}); !errors.Is(err, ErrInvalid) {
+			t.Fatal("Linux lifecycle vault accepted a different installation")
+		}
+	} else if !errors.Is(err, vault.ErrUnavailable) {
+		t.Fatal("Linux lifecycle vault must be unavailable on other platforms")
 	}
 	if _, err := New(vault.NewEphemeral(), p, b); !errors.Is(err, ErrInvalid) {
 		t.Fatal("ephemeral vault must be rejected")

@@ -87,15 +87,15 @@ this implementation. No GitHub Enterprise Server endpoint is supported.
 
 ## Current contract and gates
 
-The manager binds a record to profile, application and verified stable subject,
-uses `vault.Local`'s connector-purpose scoped entry or the simulated fixture
-vault, and refuses ambient credentials and other backends. `vault.Local` is
-itself experimental and not approved for production. The native OS vault is
-deliberately rejected: its timed-out calls can complete asynchronously, so a
-write cannot safely serve as the lifecycle's durable transition. Fix and verify
-that behavior before supporting native custody. Fixture vaults accept only
-in-package synthetic providers. A local manager rejects a profile ID that does
-not match the vault's immutable profile.
+The manager binds a record to installation, profile, application and verified
+stable subject. An installation ID is mandatory for Linux native custody.
+It supports the experimental encrypted local vault, the synthetic fixture
+vault, and an explicitly configured Linux Secret Service lifecycle store. The
+Linux path requires an operator-initialized journal and retains the manager's
+cross-process lock across provider calls. `vault.NewOS()` alone is still not
+accepted. None of these paths is production-approved. Fixture vaults accept
+only in-package synthetic providers. The local and Linux managers reject a
+profile ID that does not match the vault's immutable profile.
 
 Active credential records carry an opaque random generation persisted alongside
 the token pair. `Prepare` refreshes if necessary and returns the generation
@@ -145,54 +145,78 @@ without an independent rollback anchor. Generation persistence alone therefore
 does not establish the required crash, ambiguous-commit or rollback guarantees;
 do not enable real credentials on this basis.
 
-### Linux native custody: blocked
+### Linux native custody: experimental implementation, not production-approved
 
-The pinned `go-keyring` API has no context parameter. Its Linux `Set` uses
-Secret Service `CreateItem` with replacement enabled; `Delete` also makes
-uncancellable D-Bus calls. `vault.OS` returns `ErrLocked` on timeout without
-waiting for those calls. A timed-out write or delete can therefore finish
-after a later transition or after a process restart; an error is not proof
-that a mutation did not happen. The pre-cancel check only avoids starting an
-already-cancelled call; cancellation racing with dispatch remains ambiguous.
-The synthetic `vault.TestOSCallTimeoutMayMutateAfterRecovery` demonstrates
-late overwrite and deletion; it does not test a real Secret Service daemon or
-prove crash durability. `copilotauth.New` continues to reject `vault.OS`.
+The pinned `go-keyring` API has no context parameter. Its Linux `Set` and
+`Delete` use uncancellable Secret Service calls, so timeout remains ambiguous.
+The Copilot-specific path therefore does not update or delete a credential
+account in place. Each write gets a fresh random account name, a durable
+`pending` journal state is committed first, and a separate keychain commit
+marker must return successfully before the new slot is published. A delayed
+write can leave only an unreachable orphan; it cannot overwrite or delete a
+newer slot. Copilot credential deletion is deliberately disabled. Orphaned
+items are retained rather than garbage-collected because a timed-out write may
+still recreate one. A private, durable authenticated commit-in-progress marker
+binds each journal publication to the affected reference and sequence; a
+leftover marker blocks reads and writes. Only explicit external-revocation
+recovery for that exact reference can clear it. An invalid, unauthenticated or
+legacy-format marker fails closed.
 
-A candidate design requires all of the following before reconsidering that
-gate:
+`vault.NewLinuxCopilotOS(runtimeDir, installationID, profileID)` explicitly
+opts into this path.
+Trusted setup must call `InitializeCredentialLifecycle` once before creating a
+manager. Initialization writes a durable marker before any keychain mutation;
+if interrupted, it cannot be retried automatically, even if delayed keychain
+writes are not yet visible. Operator reconciliation is required; do not
+remove the marker or retry until all earlier mutations are known unable to
+complete. Anchor values for a sequence are deterministic under the immutable
+journal key, so a delayed write to an anchor reused during recovery writes
+the same value. The journal
+lives in a private runtime directory, is MAC-protected by
+a random key kept in Secret Service, binds the installation, profile and
+hashed full credential reference, and uses an exclusive
+`flock` across each complete lifecycle operation, including provider calls.
+The runtime directory must be on a local filesystem with working exclusive
+`flock`, atomic rename, file sync and directory sync semantics. Every
+participating broker must use the same installation/profile pair and runtime
+directory; non-participating direct Secret Service writers are outside this
+serialization contract.
+Before each mutation, an append-only, sequence-named Secret Service anchor is
+written; startup rejects missing, corrupt, pending, or stale journal state.
+The anchor detects a rollback of the journal file **only while the newer
+Secret Service anchor items remain present**. Recovery from an uncertain item
+requires explicit operator confirmation of upstream grant revocation and
+publishes an empty revoked tombstone; it never reuses or deletes the old slot.
 
-1. Hold an OS-enforced, lifecycle-wide exclusive lock across all participating
-   processes and prevent other writers from using the same account namespace, and
-   maintain a private, durable, crash-consistent, non-secret journal bound to
-   the installation and full credential binding. Reject missing, corrupt or
-   otherwise unverifiable journal state rather than treating it as a new
-   authorization. Detect rollback or restoration with an independently
-   verified monotonic anchor, or keep use blocked when freshness cannot be
-   established. Define and test initial enrollment and recovery limits.
-2. Before every keychain mutation, durably record a pending operation and a
-   fresh, never-reused generation/account identifier. Store each credential
-   generation separately; never overwrite or delete an account that can still
-   be targeted by an older outstanding call. Only durably publish the new
-   authoritative generation after a confirmed write. Read only the published
-   generation, under the same lock, and validate its binding and state.
-3. Before any acquire, refresh or revoke provider call, durably block use of
-   the prior generation. A crash or error at any step leaves the binding
-   blocked, including when a write eventually succeeded. Do not retry an
-   uncertain upstream operation or infer success from a keychain read. Recovery
-   requires independent grant revocation and an explicit durable transition to
-   a new generation; old late writes must remain unreachable. Garbage collection
-   must not race outstanding calls or reuse their identifiers.
-4. Verify the selected Secret Service provider's item identity, replacement,
-   acknowledged-write durability, locking, restart and error behavior, and
-   test crash injection at every journal/keychain/provider boundary, delayed
-   writes and deletes, competing processes, daemon restart and rollback. A
-   process-local mutex, waiting for a timed-out goroutine, a successful probe,
-   or read-after-write alone cannot establish these properties.
+The synthetic `vault/copilot_linux_test.go` coverage exercises delayed entry,
+commit-marker and anchor writes; restart with pending state; uncertain journal
+commit recovery; file rollback against retained anchors; and same-process and
+cross-process lock contention. It also checks that a late old write cannot
+replace a newer slot. It does not exercise a real Secret Service daemon,
+power-loss durability, or a full system restore. In particular, if the Secret Service database and journal are both
+restored to an earlier consistent snapshot, the implementation has no
+independent hardware monotonic counter and cannot detect that rollback. A
+missing/lost anchor without a surviving commit marker also blocks use and
+requires operator recovery outside this code. These are explicit production
+blockers, not silently weakened checks.
 
-This is a design sketch, not an implemented journal or a claim that the
-existing Secret Service API supplies the required guarantees. The current
-experimental lifecycle remains unwired, and no real keychain or credential
-was used for this assessment.
+No live credential, keychain mutation, provider network request, or real
+Secret Service test was performed. Before production use, independently verify
+the selected daemon's item identity, acknowledged-write durability, session
+locking, restart behavior, account isolation and database restore semantics;
+test crash/power loss at each journal/keychain boundary; prove how journal and
+keychain backup/restore is handled; review the process-wide `flock` assumptions
+for every writer/profile layout; decide safe orphan cleanup; and complete
+independent security review. The feature remains unwired into the broker and
+does not enable live Copilot authentication, inference, or credential
+handoff.
+
+The Linux vault suite also includes an opt-in Secret Service integration test,
+enabled by `CAD_TEST_OS_VAULT=1` in the existing isolated keyring CI container.
+It uses only synthetic credentials, tests reopen and simulated local recovery,
+and removes its own keyring items when mutations complete without uncertainty.
+Never run it against a personal keyring. It does not test remote revocation,
+daemon restart, or power-loss durability.
 
 ### Synthetic SDK callback handoff
 

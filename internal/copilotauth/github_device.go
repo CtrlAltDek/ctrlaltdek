@@ -82,9 +82,10 @@ func AppSecretRef(clientID string) (vault.Ref, error) {
 	return vault.Ref{Purpose: vault.PurposeConnector, Identity: "github-copilot-oauth-app", ID: hex.EncodeToString(sum[:])}, nil
 }
 
-// NewGitHubDeviceProvider requires the explicitly selected Local vault. Its
-// experimental status and this package's production gates still apply.
-func NewGitHubDeviceProvider(clientID, subject string, routes GitHubRoutes, secrets *vault.Local, present func(context.Context, DevicePrompt) error) (*GitHubDeviceProvider, error) {
+// NewGitHubDeviceProvider requires the same explicitly selected scoped vault
+// used by the manager. Its experimental status and production gates still
+// apply; it does not initiate network activity during construction.
+func NewGitHubDeviceProvider(clientID, subject string, routes GitHubRoutes, secrets vault.Scoped, present func(context.Context, DevicePrompt) error) (*GitHubDeviceProvider, error) {
 	if secrets == nil {
 		return nil, ErrInvalid
 	}
@@ -415,11 +416,15 @@ func (p *GitHubDeviceProvider) identity(ctx context.Context, access Secret) (str
 // Revoke deletes the whole app grant using its separately vaulted client
 // secret. Only a documented 204 is success; all other outcomes stay pending.
 func (p *GitHubDeviceProvider) Revoke(ctx context.Context, access Secret) error {
+	return p.revokeWithVault(ctx, access, p.secrets)
+}
+
+func (p *GitHubDeviceProvider) revokeWithVault(ctx context.Context, access Secret, secrets vault.Scoped) error {
 	if !opaque(string(access), 8192) {
 		return errGitHub
 	}
 	ref, _ := AppSecretRef(p.clientID)
-	secret, err := p.secrets.GetScoped(ctx, ref)
+	secret, err := secrets.GetScoped(ctx, ref)
 	if err != nil || !opaque(string(secret), 8192) {
 		clear(secret)
 		return errGitHub
