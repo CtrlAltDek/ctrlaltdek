@@ -79,6 +79,12 @@ func defaultApexChecks() apexLifecycleChecks {
 }
 
 func runApexLifecycle(ctx context.Context, unit ApexTransientUnit, cfg ApexLifecycleConfig, checks apexLifecycleChecks) (result error) {
+	return runApexLifecycleAction(ctx, unit, cfg, checks, nil)
+}
+
+// Only the synthetic laboratory test supplies an action; production preflight
+// remains inspection-only and never passes capabilities.
+func runApexLifecycleAction(ctx context.Context, unit ApexTransientUnit, cfg ApexLifecycleConfig, checks apexLifecycleChecks, action func(context.Context, ApexUnitProcess) error) (result error) {
 	if ctx == nil || unit == nil || checks.inspect == nil || checks.peer == nil {
 		return errors.New("lifecycle context, unit and checks are required")
 	}
@@ -119,7 +125,16 @@ func runApexLifecycle(ctx context.Context, unit ApexTransientUnit, cfg ApexLifec
 	if process.PID <= 1 || process.UID == 0 || process.Control == nil || process.Cgroup == nil {
 		return errors.New("transient unit process evidence unavailable")
 	}
-	return runApexChecks(startup, process, cfg, checks)
+	if err := runApexChecks(startup, process, cfg, checks); err != nil {
+		return err
+	}
+	if action != nil {
+		if err := startup.Err(); err != nil {
+			return err
+		}
+		return action(startup, process)
+	}
+	return nil
 }
 
 func runApexChecks(ctx context.Context, process ApexUnitProcess, cfg ApexLifecycleConfig, checks apexLifecycleChecks) error {

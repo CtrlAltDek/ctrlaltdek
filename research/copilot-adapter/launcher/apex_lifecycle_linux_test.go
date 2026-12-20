@@ -156,6 +156,34 @@ func TestApexLifecycleCleansUpEveryPath(t *testing.T) {
 	}
 }
 
+func TestApexLifecycleActionRequiresSuccessfulCheck(t *testing.T) {
+	control, peer := apexTestSocketPair(t)
+	defer peer.Close()
+	group, err := os.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("check failed")
+	unit := &fakeApexUnit{process: ApexUnitProcess{
+		PID: os.Getpid(), UID: 1234, Control: control, Cgroup: group,
+	}}
+	checks := apexLifecycleChecks{
+		inspect: func(ApexUnitProcess, ApexLifecycleConfig) (apexInspection, error) {
+			return &fakeApexInspection{unit: unit, err: sentinel}, nil
+		},
+		peer: func(*net.UnixConn, apexInspection) error { return nil },
+	}
+	err = runApexLifecycleAction(context.Background(), unit, ApexLifecycleConfig{
+		StartupTimeout: time.Second, CleanupTimeout: time.Second,
+	}, checks, func(context.Context, ApexUnitProcess) error {
+		t.Error("action ran despite failed inspection")
+		return nil
+	})
+	if !errors.Is(err, sentinel) || strings.Join(unit.steps[len(unit.steps)-4:], ",") != "kill,stop,empty,wait" {
+		t.Fatalf("failed inspection or cleanup: %v %v", err, unit.steps)
+	}
+}
+
 func TestApexPartialStartWithoutHandlesStillCleansUp(t *testing.T) {
 	sentinel := errors.New("partial start")
 	unit := &fakeApexUnit{fail: map[string]error{"start": sentinel}}

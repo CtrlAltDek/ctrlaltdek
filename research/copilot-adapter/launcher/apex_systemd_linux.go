@@ -29,13 +29,14 @@ var ErrApexStartUnknown = errors.New("transient unit start or cleanup outcome is
 
 // ApexSystemdConfig contains trusted installation paths, not provider data.
 type ApexSystemdConfig struct {
-	SystemdRun string
-	Systemctl  string
-	SocketDir  string
-	Root       string
-	Manifest   []RootFile
-	Limits     Limits
-	Runtime    time.Duration
+	SystemdRun        string
+	Systemctl         string
+	SocketDir         string
+	Root              string
+	Manifest          []RootFile
+	Limits            Limits
+	Runtime           time.Duration
+	syntheticLoopback bool
 }
 
 type apexSystemdOps struct {
@@ -287,6 +288,12 @@ func readApexSystemdUID(pid int) (uint32, error) {
 
 func (u *ApexSystemdUnit) startArgs() []string {
 	l := u.cfg.Limits
+	families := "AF_UNIX"
+	stateMount := "--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=512M,mode=0755"
+	if u.cfg.syntheticLoopback {
+		families = "AF_UNIX AF_INET"
+		stateMount += " /run/ctrlaltdek:rw,nosuid,nodev,noexec,size=64M,mode=0777"
+	}
 	return []string{
 		"--system", "--quiet", "--no-ask-password", "--unit=" + u.name, "--service-type=exec",
 		"--property=Description=ctrlaltdek-apex:" + u.name,
@@ -296,12 +303,12 @@ func (u *ApexSystemdUnit) startArgs() []string {
 		"--property=PrivateDevices=yes", "--property=ProtectSystem=strict",
 		"--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
 		"--property=CapabilityBoundingSet=", "--property=AmbientCapabilities=",
-		"--property=RestrictNamespaces=yes", "--property=RestrictAddressFamilies=AF_UNIX",
+		"--property=RestrictNamespaces=yes", "--property=RestrictAddressFamilies=" + families,
 		"--property=SystemCallArchitectures=native", "--property=ProtectControlGroups=yes",
 		"--property=RestrictSUIDSGID=yes", "--property=LockPersonality=yes",
 		"--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register pidfd_getfd ptrace process_vm_readv process_vm_writev",
 		"--property=ProtectProc=invisible", "--property=ProcSubset=pid",
-		"--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=512M,mode=0755",
+		stateMount,
 		"--property=BindReadOnlyPaths=" + u.socket + ":/run/ctrlaltdek/supervisor.sock",
 		"--property=MemoryMax=" + strconv.FormatInt(l.MemoryBytes, 10),
 		"--property=MemorySwapMax=0", "--property=OOMPolicy=kill",
@@ -425,12 +432,16 @@ func (u *ApexSystemdUnit) Start(ctx context.Context) (ApexUnitProcess, error) {
 		return ApexUnitProcess{}, errors.Join(ErrApexStartUnknown, err)
 	}
 	pid, pidErr := strconv.Atoi(props["MainPID"])
+	families := "AF_UNIX"
+	if u.cfg.syntheticLoopback {
+		families = "AF_UNIX AF_INET"
+	}
 	if pidErr != nil || pid <= 1 || props["LoadState"] != "loaded" || props["ActiveState"] != "active" ||
 		props["ControlGroup"] != "/system.slice/"+u.name || props["Description"] != "ctrlaltdek-apex:"+u.name ||
 		props["RuntimeMaxUSec"] != strconv.FormatInt(int64(u.cfg.Runtime/time.Second), 10)+"s" ||
 		(props["RuntimeRandomizedExtraUSec"] != "0" && props["RuntimeRandomizedExtraUSec"] != "0s") ||
 		props["Restart"] != "no" || props["PrivateNetwork"] != "yes" ||
-		strings.TrimSpace(props["RestrictAddressFamilies"]) != "AF_UNIX" ||
+		strings.TrimSpace(props["RestrictAddressFamilies"]) != families ||
 		props["Type"] != "exec" || props["DynamicUser"] != "yes" || !emptyApexJob(props["Job"]) ||
 		!validApexInvocation(props["InvocationID"]) {
 		return ApexUnitProcess{}, errors.Join(ErrApexStartUnknown, errors.New("unit startup or expiry not confirmed"))

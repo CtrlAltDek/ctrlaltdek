@@ -110,6 +110,131 @@ invalid-token session occurs, and a passing preflight is not a no-egress
 demonstration. There is deliberately no switch to bypass that restriction.
 The preflight does not create, copy, install, or modify any artifact.
 
+## Disconnected synthetic broker/runtime test
+
+The separately gated `TestApexSystemdManagedSyntheticRuntime` uses the real
+broker's transfer authorization, audit, credential handoff and managed egress
+exchange. A build-tagged fixture manager always uses an in-memory fixture vault
+and a fixed invalid token. The store is in-memory and the sole prompt is a fixed
+synthetic string. The broker proxy permits only `example.com:443` and connects
+only to a local TLS proxy that returns 403 to every request; other destinations
+are denied before dialing. No provider traffic or real credential is allowed.
+The test rejects a completed response and requires correlated transfer,
+credential-release and unknown-outcome audit records.
+
+The test checks the same root manifest and supervisor identity as preflight and
+requires the loopback execution guard SHA-256
+`34afa9087013a0d104dcf56d86ace869a9d3f4ef3151d0052e55eb2a27746da2`.
+Its **test-only** unit setting permits AF_INET as well as AF_UNIX for the
+adapter's loopback proxy. It retains `PrivateNetwork`, the separate dynamic
+UID, zero capabilities, restricted namespaces, loopback-only interface check,
+and bounded cgroup. Its writable state is a separate size-bounded private
+tmpfs; systemd's nested mount and socket-bind behavior still need verification
+on the target. The default manager still permits only AF_UNIX. Neither
+the snapshot checks nor synthetic channels authorize a live handoff.
+
+`TestApexSyntheticBrokerAndDenyProxy` runs a fake peer against the real
+broker and explicitly observes denial. The actual-runtime test requires
+credential and unknown-outcome evidence but cannot independently attribute an
+unknown outcome to an actual CLI egress attempt: the current broker does not
+expose a test observation for denied destinations. No inference, provider
+access, signed provenance, production isolation, or live readiness follows.
+The test is implemented but has **not** been run on Apex. Its audit backend is
+memory only and intentionally does not prove durable live-profile storage.
+The broker is configured with live-shaped consent to exercise the real path;
+its nonsimulated audit flag is not evidence that the data or test were live.
+
+The unprivileged manager must also be able to follow the different-UID
+supervisor's procfs `root`, `exe`, `ns/cgroup`, and `ns/net` links, and read
+its `status`, `cgroup`, and `net/dev` evidence. Procfs DAC, dumpability,
+hidepid, or other host policy may deny these operations. In particular,
+`pidfd_open` or access to `status` does not grant permission to follow the
+other links. The systemd-only sudo option below does not perform inspection.
+If inspection is denied, the unit fails before synthetic handoff and its
+already-submitted start remains an unknown outcome during cleanup. Access to
+PID 1 alone does not establish access to the eventual supervisor.
+
+After separately approving the isolated Apex test, preparing the trusted root
+and manifest as below (including the hash-bound guard), and setting the
+preflight's `CAD_APEX_*` variables, run:
+
+```sh
+export CAD_APEX_MANAGED_SYNTHETIC_RUNTIME=1
+go test -tags cad_synthetic_apex -count=1 -v ./launcher -run '^TestApexSystemdManagedSyntheticRuntime$'
+```
+
+By default the manager invokes `systemd-run --system` and `systemctl` as the
+unprivileged operator with `--no-ask-password` and does not invoke sudo. On an
+account with password-only sudo and no authorized systemd route, the operator
+may explicitly opt into this **test-only** noninteractive management path:
+
+```sh
+sudo -v  # operator authenticates separately in this terminal
+export CAD_APEX_MANAGED_SUDO=1 CAD_APEX_MANAGED_SYNTHETIC_RUNTIME=1
+go test -tags cad_synthetic_apex -count=1 -v ./launcher -run '^TestApexSystemdManagedSyntheticRuntime$'
+```
+
+The test process remains unprivileged. The helper verifies and pins root-owned
+`/usr/bin/sudo`, then invokes it with `-n` and only the pinned, verified manager
+executables and exact bounded arguments for this synthetic unit. Sudo policy
+must authorize the `/proc/<pid>/fd/<fd>` executable paths; timestamp scope,
+terminal requirements, proc permissions or policy can prevent this. There is
+no password piping, prompt, fallback, policy change or persistent polkit rule.
+If authorization is unavailable or expires, the test fails closed. If start
+or cleanup is uncertain, retain the logged unit name and investigate rather
+than claiming teardown succeeded. This route has not been exercised on Apex;
+it does not enable production launch.
+
+### Optional privileged synthetic inspection
+
+Only with separate operator approval, a build-tagged read-only helper can run
+the existing supervisor inspection under `sudo -n`. It **runs as root with
+potentially system-wide capabilities**, including `CAP_SYS_PTRACE`; its
+operation and arguments are restricted in code, not by a per-PID kernel
+sandbox. It is not setuid. The test and broker remain unprivileged. Its only
+result is success or failure; it cannot start or manage units. Sudo policy and
+the operator's existing authorization remain the security boundary for calling
+it directly.
+
+Build locally from `research/copilot-adapter`:
+
+```sh
+mkdir -p launcher/.managed-build launcher/.managed-cache
+export TMPDIR="$PWD/launcher" GOTMPDIR="$PWD/launcher"
+export GOCACHE="$PWD/launcher/.managed-cache" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -tags cad_synthetic_apex -trimpath -buildvcs=false -o launcher/.managed-build/apex-inspect ./launcher/apex-inspect
+sha256sum launcher/.managed-build/apex-inspect
+```
+
+Separately stage the checked binary at an approved absolute path whose
+components are root-owned and not group/world writable. The binary must be
+root-owned, executable, readable, single-linked, non-setuid/non-setgid and
+have no file capabilities. Independently verify its staged SHA-256. The
+manifest must also be on a protected root-owned path. Then, with the
+preflight variables set and from an authenticated operator terminal:
+
+```sh
+sudo -v  # operator authenticates; no password is supplied to the test
+export CAD_APEX_INSPECTION_SUDO=1
+export CAD_APEX_INSPECTOR=/approved/absolute/path/apex-inspect
+export CAD_APEX_INSPECTOR_SHA256=<independently-checked-sha256>
+export CAD_APEX_MANAGED_SYNTHETIC_RUNTIME=1
+# Also set CAD_APEX_MANAGED_SUDO=1 if systemd management needs sudo.
+go test -tags cad_synthetic_apex -count=1 -v ./launcher -run '^TestApexSystemdManagedSyntheticRuntime$'
+```
+
+The manager pins and verifies the helper and sudo binaries; sudo policy must
+allow the helper's `/proc/<manager-pid>/fd/<fd>` path. The helper uses fixed
+limits and checks the specified PID/UID, root manifest, guard, cgroup and
+network isolation. The unprivileged manager retains its own pidfd and peer
+checks, verifies the unit invocation and cgroup around each helper call, and
+repeats them immediately before handoff. These remain snapshots: they cannot
+rule out subsequent exec, migration, endpoint sharing or other changes.
+The helper self-exits after 20 seconds; if sudo is interrupted, its child may
+continue until that deadline. Repeated rootfs hashing may exceed the unit's
+runtime. This route has not been exercised on Apex; failures or uncertain
+cleanup must not be interpreted as a successful runtime test.
+
 For reproducible local builds from `research/copilot-adapter`, with the
 dependencies and Go 1.27.5 already installed, the following commands build
 only into this worktree; they do not install or stage anything:
