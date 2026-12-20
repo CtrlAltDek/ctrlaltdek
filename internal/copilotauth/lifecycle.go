@@ -44,6 +44,56 @@ type Tokens struct {
 	RefreshExpires  time.Time
 }
 
+func sameInstance(a, b any) bool {
+	if isNil(a) || isNil(b) {
+		return false
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	switch va.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return va.Pointer() == vb.Pointer()
+	default:
+		return false
+	}
+}
+
+func (m *Manager) lock(ctx context.Context) error {
+	if err := m.mu.Lock(ctx); err != nil {
+		return err
+	}
+	if osVault, ok := m.v.(*vault.OS); ok {
+		tx, release, err := osVault.BeginCredentialLifecycle(ctx, m.binding.Profile)
+		if err != nil {
+			m.mu.Unlock()
+			return ErrUnavailable
+		}
+		m.tx, m.release = tx, release
+	}
+	return nil
+}
+
+func (m *Manager) unlock() {
+	if m.release != nil {
+		m.release()
+		m.release = nil
+	}
+	m.tx = nil
+	m.mu.Unlock()
+}
+
+func (m *Manager) scopedVault() vault.Scoped {
+	if m.tx != nil {
+		return m.tx
+	}
+	if scoped, ok := m.v.(vault.Scoped); ok {
+		return scoped
+	}
+	return nil
+}
+
 func (Tokens) String() string   { return "[REDACTED token response]" }
 func (Tokens) GoString() string { return "[REDACTED token response]" }
 func (Tokens) MarshalJSON() ([]byte, error) {
@@ -68,6 +118,7 @@ type fixtureProvider interface {
 // Binding is trusted configuration, never taken from an agent or view.
 // Exactly one manager may operate on a binding across all processes.
 type Binding struct {
+	Installation               string `json:",omitempty"`
 	Profile, ClientID, Subject string
 }
 
@@ -90,10 +141,13 @@ func (record) Format(f fmt.State, _ rune) {
 }
 
 // Manager is broker-owned. Managers with the same binding serialize operations
-// in this process; vault.Vault does not provide cross-process CAS.
+// in this process. Native Linux custody additionally acquires its durable
+// profile lock before any lifecycle read, provider call, or write.
 type Manager struct {
 	mu       *managerMutex
 	v        vault.Vault
+	tx       vault.CopilotScoped
+	release  func()
 	provider Provider
 	binding  Binding
 	kind     string
@@ -140,18 +194,18 @@ func (m *managerMutex) Unlock() { m.token <- struct{}{} }
 
 var managerLocks [64]managerMutex
 
-// New requires an explicitly selected existing vault. Local uses its scoped
-// connector namespace; fixture uses a Copilot-only account name. OS custody is
-// disabled because timed-out vault writes can still complete asynchronously.
-// This is not a production enablement or a policy/consent boundary.
+// New requires an explicitly selected existing vault. Native Linux custody
+// must be configured for this exact profile and explicitly initialized.
 func New(v vault.Vault, p Provider, b Binding) (*Manager, error) {
 	if isNil(v) || isNil(p) ||
 		!validPart(b.Profile) || !validPart(b.ClientID) || !validPart(b.Subject) {
 		return nil, ErrInvalid
 	}
+	if b.Installation != "" && !validPart(b.Installation) {
+		return nil, ErrInvalid
+	}
 	if gh, ok := p.(*GitHubDeviceProvider); ok {
-		local, isLocal := v.(*vault.Local)
-		if !isLocal || gh.secrets != local || gh.clientID != b.ClientID || gh.subject != b.Subject {
+		if !sameInstance(gh.secrets, v) || gh.clientID != b.ClientID || gh.subject != b.Subject {
 			return nil, ErrInvalid
 		}
 	}
@@ -165,6 +219,12 @@ func New(v vault.Vault, p Provider, b Binding) (*Manager, error) {
 			return nil, ErrInvalid
 		}
 		if _, ok := p.(fixtureProvider); !ok {
+			return nil, ErrInvalid
+		}
+	case *vault.OS:
+		if x == nil || !validPart(b.Installation) ||
+			x.CredentialLifecycleInstallation() != b.Installation ||
+			x.CredentialLifecycleProfile() != b.Profile {
 			return nil, ErrInvalid
 		}
 	default:
@@ -212,7 +272,7 @@ func (m *Manager) get(ctx context.Context) (record, error) {
 	}
 	var data []byte
 	var err error
-	if scoped, ok := m.v.(vault.Scoped); ok {
+	if scoped := m.scopedVault(); scoped != nil {
 		data, err = scoped.GetScoped(ctx, m.ref)
 	} else {
 		data, err = m.v.Get(ctx, m.account)
@@ -244,7 +304,7 @@ func (m *Manager) put(ctx context.Context, r record) error {
 		return ErrUnavailable
 	}
 	defer clear(data)
-	if scoped, ok := m.v.(vault.Scoped); ok {
+	if scoped := m.scopedVault(); scoped != nil {
 		err = scoped.SetScoped(ctx, m.ref, data)
 	} else {
 		err = m.v.Set(ctx, m.account, data)
@@ -297,10 +357,10 @@ func (m *Manager) saveTokens(ctx context.Context, t Tokens) (string, error) {
 // Acquire starts fresh explicit authorization only when no active or
 // unresolved authorization exists. The provider verifies the user identity.
 func (m *Manager) Acquire(ctx context.Context) error {
-	if err := m.mu.Lock(ctx); err != nil {
+	if err := m.lock(ctx); err != nil {
 		return err
 	}
-	defer m.mu.Unlock()
+	defer m.unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if err != nil && !errors.Is(err, vault.ErrNotFound) {
@@ -348,10 +408,10 @@ func (m *Manager) Prepare(ctx context.Context) (string, time.Time, error) {
 }
 
 func (m *Manager) withCurrent(ctx context.Context, use func(record) error) error {
-	if err := m.mu.Lock(ctx); err != nil {
+	if err := m.lock(ctx); err != nil {
 		return err
 	}
-	defer m.mu.Unlock()
+	defer m.unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if err != nil {
@@ -397,10 +457,10 @@ func (m *Manager) WithBoundAccess(ctx context.Context, generation string, use fu
 	if ctx == nil || !validGeneration(generation) || use == nil {
 		return ErrInvalid
 	}
-	if err := m.mu.Lock(ctx); err != nil {
+	if err := m.lock(ctx); err != nil {
 		return err
 	}
-	defer m.mu.Unlock()
+	defer m.unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if err != nil || r.State != "active" || r.Generation != generation ||
@@ -418,10 +478,10 @@ func (m *Manager) WithBoundAccess(ctx context.Context, generation string, use fu
 // remote call leaves a persistent retryable revoking state, not a success.
 // An uncertain refresh may require independent operator-side revocation.
 func (m *Manager) Revoke(ctx context.Context) error {
-	if err := m.mu.Lock(ctx); err != nil {
+	if err := m.lock(ctx); err != nil {
 		return err
 	}
-	defer m.mu.Unlock()
+	defer m.unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if err != nil {
@@ -439,7 +499,13 @@ func (m *Manager) Revoke(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := m.provider.Revoke(ctx, Secret(r.Access)); err != nil {
+	var revokeErr error
+	if github, ok := m.provider.(*GitHubDeviceProvider); ok {
+		revokeErr = github.revokeWithVault(ctx, Secret(r.Access), m.scopedVault())
+	} else {
+		revokeErr = m.provider.Revoke(ctx, Secret(r.Access))
+	}
+	if revokeErr != nil {
 		return ErrProvider
 	}
 	return m.put(ctx, record{State: "revoked"})
@@ -449,13 +515,26 @@ func (m *Manager) Revoke(ctx context.Context) error {
 // the entire upstream grant was independently revoked. This method does not
 // contact GitHub or verify that confirmation.
 func (m *Manager) AcknowledgeExternalRevocation(ctx context.Context) error {
-	if err := m.mu.Lock(ctx); err != nil {
+	if err := m.lock(ctx); err != nil {
 		return err
 	}
-	defer m.mu.Unlock()
+	defer m.unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if err != nil {
+		if recovery, ok := m.tx.(interface {
+			RecoverScoped(context.Context, vault.Ref, []byte) error
+		}); ok {
+			data, marshalErr := json.Marshal(record{State: "revoked"})
+			if marshalErr != nil {
+				return ErrUnavailable
+			}
+			defer clear(data)
+			if recoverErr := recovery.RecoverScoped(ctx, m.ref, data); recoverErr != nil {
+				return ErrUnavailable
+			}
+			return nil
+		}
 		return ErrUnavailable
 	}
 	if r.State != "uncertain" && r.State != "revoking" {
@@ -466,10 +545,10 @@ func (m *Manager) AcknowledgeExternalRevocation(ctx context.Context) error {
 
 // State reports no credential, provider response, identity or vault details.
 func (m *Manager) State(ctx context.Context) (string, error) {
-	if err := m.mu.Lock(ctx); err != nil {
+	if err := m.lock(ctx); err != nil {
 		return "", err
 	}
-	defer m.mu.Unlock()
+	defer m.unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if errors.Is(err, vault.ErrNotFound) {
