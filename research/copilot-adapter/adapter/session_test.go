@@ -83,6 +83,20 @@ func (c *fakeSessionClient) create(ctx context.Context, options *copilot.CreateS
 
 func (c *fakeSessionClient) forceStop() { c.stops++ }
 
+func TestSDKSessionReportsRuntimeStartFailure(t *testing.T) {
+	options, err := baseClientOptions("/no-such-cad-runtime", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := copilot.NewClient(options)
+	defer client.ForceStop()
+	var stage string
+	wrapped := sdkSessionClient{client: client, report: func(value string) { stage = value }}
+	if _, err := wrapped.create(t.Context(), autoSessionOptions(SyntheticTokenProvider)); err == nil || stage != "runtime" {
+		t.Fatalf("runtime startup failure not reported: stage=%q err=%v", stage, err)
+	}
+}
+
 func TestRunAutoSessionConfiguresOneTurnAndStops(t *testing.T) {
 	req := turnRequest()
 	session := &fakeTurnSession{send: func(_ context.Context, options copilot.MessageOptions) (*copilot.SessionEvent, error) {

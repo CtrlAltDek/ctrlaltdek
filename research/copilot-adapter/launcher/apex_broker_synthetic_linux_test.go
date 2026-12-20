@@ -316,6 +316,8 @@ func logSyntheticSupervisorStatus(t *testing.T, control *net.UnixConn) {
 		adapterprotocol.SupervisorStatusChannels:  "adapter-channels",
 		adapterprotocol.SupervisorStatusProxy:     "adapter-proxy-setup",
 		adapterprotocol.SupervisorStatusExchange:  "adapter-exchange",
+		adapterprotocol.SupervisorStatusRuntime:   "runtime-start",
+		adapterprotocol.SupervisorStatusSession:   "session-create",
 		adapterprotocol.SupervisorStatusOther:     "adapter-other",
 		adapterprotocol.SupervisorStatusExited:    "adapter-exited",
 	}

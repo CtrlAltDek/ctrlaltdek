@@ -31,6 +31,8 @@ var (
 	errManagedChannels = errors.New("managed capability setup failed")
 	errManagedProxy    = errors.New("managed proxy setup failed")
 	errManagedExchange = errors.New("managed exchange failed")
+	errManagedRuntime  = errors.New("managed runtime startup failed")
+	errManagedSession  = errors.New("managed session startup failed")
 )
 
 type denyTransport struct{}
@@ -130,7 +132,7 @@ func run(ctx context.Context) error {
 			return nil, err
 		}
 		return copilot.NewClient(options), nil
-	})
+	}, nil)
 }
 
 func configureRuntime(options *copilot.ClientOptions) error {
@@ -186,6 +188,7 @@ func runManaged(ctx context.Context) (resultErr error) {
 		default:
 		}
 	}()
+	var failureStage string
 	err = adapter.ServeBoundOne(sessionCtx, request, credential, func() (*copilot.Client, error) {
 		options, err := adapter.ManagedClientOptions(runtimePath, stateDir, proxy)
 		if err != nil {
@@ -195,9 +198,15 @@ func runManaged(ctx context.Context) (resultErr error) {
 			return nil, err
 		}
 		return copilot.NewClient(options), nil
-	})
+	}, func(stage string) { failureStage = stage })
 	if err != nil {
 		return errManagedExchange
+	}
+	switch failureStage {
+	case "runtime":
+		return errManagedRuntime
+	case "session":
+		return errManagedSession
 	}
 	return nil
 }
@@ -223,6 +232,10 @@ func main() {
 			os.Exit(adapterprotocol.AdapterExitProxy)
 		case errors.Is(err, errManagedExchange):
 			os.Exit(adapterprotocol.AdapterExitExchange)
+		case errors.Is(err, errManagedRuntime):
+			os.Exit(adapterprotocol.AdapterExitRuntime)
+		case errors.Is(err, errManagedSession):
+			os.Exit(adapterprotocol.AdapterExitSession)
 		default:
 			os.Exit(1)
 		}

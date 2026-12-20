@@ -20,7 +20,7 @@ func RunAutoSession(ctx context.Context, client *copilot.Client, tokenProvider c
 	if client == nil {
 		return adapterprotocol.Response{}, errors.New("provider client unavailable")
 	}
-	return runAutoSession(ctx, sdkSessionClient{client}, tokenProvider, req)
+	return runAutoSession(ctx, sdkSessionClient{client: client}, tokenProvider, req)
 }
 
 // RunSyntheticAutoSession obtains only the fixed synthetic token over a
@@ -32,7 +32,7 @@ func RunSyntheticAutoSession(ctx context.Context, client *copilot.Client, creden
 		}
 		return adapterprotocol.Response{}, errors.New("provider client unavailable")
 	}
-	return runSyntheticAutoSession(ctx, sdkSessionClient{client}, credential, req)
+	return runSyntheticAutoSession(ctx, sdkSessionClient{client: client}, credential, req)
 }
 
 func runSyntheticAutoSession(ctx context.Context, client sessionClient, credential net.Conn, req adapterprotocol.Request) (adapterprotocol.Response, error) {
@@ -48,7 +48,7 @@ func RunBoundAutoSession(ctx context.Context, client *copilot.Client, credential
 		}
 		return adapterprotocol.Response{}, errors.New("provider client unavailable")
 	}
-	return runCredentialAutoSession(ctx, sdkSessionClient{client}, credential, req, false)
+	return runCredentialAutoSession(ctx, sdkSessionClient{client: client}, credential, req, false)
 }
 
 func runCredentialAutoSession(ctx context.Context, client sessionClient, credential net.Conn, req adapterprotocol.Request, syntheticOnly bool) (adapterprotocol.Response, error) {
@@ -93,11 +93,23 @@ type sessionClient interface {
 	forceStop()
 }
 
-type sdkSessionClient struct{ client *copilot.Client }
+type sdkSessionClient struct {
+	client *copilot.Client
+	report func(string)
+}
 
 func (c sdkSessionClient) create(ctx context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
+	if err := c.client.Start(ctx); err != nil {
+		if c.report != nil {
+			c.report("runtime")
+		}
+		return nil, err
+	}
 	s, err := c.client.CreateSession(ctx, options)
 	if err != nil {
+		if c.report != nil {
+			c.report("session")
+		}
 		return nil, err
 	}
 	if s == nil {

@@ -22,12 +22,16 @@ const (
 	SupervisorStatusChannels  byte = 'C'
 	SupervisorStatusProxy     byte = 'P'
 	SupervisorStatusExchange  byte = 'E'
+	SupervisorStatusRuntime   byte = 'R'
+	SupervisorStatusSession   byte = 'T'
 	SupervisorStatusOther     byte = 'X'
 	SupervisorStatusExited    byte = 'O'
 
 	AdapterExitChannels = 10
 	AdapterExitProxy    = 11
 	AdapterExitExchange = 12
+	AdapterExitRuntime  = 13
+	AdapterExitSession  = 14
 )
 
 // SendCapabilities transfers the request, credential and managed-egress

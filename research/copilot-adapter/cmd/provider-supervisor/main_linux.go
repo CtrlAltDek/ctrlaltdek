@@ -68,6 +68,10 @@ func adapterExitStatus(err error) byte {
 			return adapterprotocol.SupervisorStatusProxy
 		case adapterprotocol.AdapterExitExchange:
 			return adapterprotocol.SupervisorStatusExchange
+		case adapterprotocol.AdapterExitRuntime:
+			return adapterprotocol.SupervisorStatusRuntime
+		case adapterprotocol.AdapterExitSession:
+			return adapterprotocol.SupervisorStatusSession
 		}
 	}
 	return adapterprotocol.SupervisorStatusOther
