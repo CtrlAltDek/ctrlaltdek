@@ -1,0 +1,79 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
+	"golang.org/x/sys/unix"
+)
+
+func TestSupervisorChild(t *testing.T) {
+	if os.Args[len(os.Args)-1] != "supervisor-test-child" {
+		t.Skip("helper process")
+	}
+	for fd := 3; fd <= 5; fd++ {
+		if _, err := unix.Write(fd, []byte{byte(fd)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSupervisorPassesSeparateCapabilitiesAndClosesCopies(t *testing.T) {
+	control, controlFile, err := adapterprotocol.NewPrivateSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	sandbox, err := net.FileConn(controlFile)
+	_ = controlFile.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files [3]*os.File
+	var peers [3]net.Conn
+	for i := range files {
+		peers[i], files[i], err = adapterprotocol.NewPrivateSocketPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peers[i].Close()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- supervise(ctx, sandbox.(*net.UnixConn), os.Args[0],
+			"-test.run=^TestSupervisorChild$", "--", "supervisor-test-child")
+	}()
+	if err := adapterprotocol.SendCapabilities(ctx, control.(*net.UnixConn), files); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		_ = file.Close()
+	}
+	for i, peer := range peers {
+		if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != byte(i+3) {
+			t.Fatalf("child did not receive capability %d: %v", i, err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range peers {
+		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("supervisor retained capability after child exit: %v", err)
+		}
+	}
+}
