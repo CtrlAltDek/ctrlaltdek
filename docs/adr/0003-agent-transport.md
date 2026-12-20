@@ -234,6 +234,14 @@ an automatic fallback from Copilot Auto.
 
 ## Synthetic evidence and blockers
 
+The following research snapshot, operation matrix and proposed experiment
+sequence retain the earlier operation-mediation design as historical evidence.
+Where they require inspection or denial of opaque native operations, the
+[accepted target boundary](#accepted-provider-neutral-target-boundary)
+supersedes those requirements with explicit informed trust and independently
+enforced destination controls, unless a deployment requires stronger
+operation-level policy. The snapshot is not a current implementation status.
+
 The reproducible test-only module is
 [`research/copilot-adapter`](../../research/copilot-adapter/README.md). It
 constructs inert SDK configuration and exercises only local synthetic
@@ -319,6 +327,9 @@ L1 and L5 on Gaia. The full runtime has not been started; all live gates remain
 open and the production runner remains disabled.
 
 ## Proposed outbound boundary
+
+This earlier proposed boundary is historical and is superseded where it
+conflicts with the accepted trusted provider-adapter decision above.
 
 Evaluate [BYOK](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/docs/auth/byok.md)
 as a separate opt-in candidate, not an automatic fallback. Prefer the smallest
