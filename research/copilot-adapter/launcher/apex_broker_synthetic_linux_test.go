@@ -385,6 +385,14 @@ func TestApexSystemdManagedSyntheticRuntime(t *testing.T) {
 		return nil
 	})
 	if err != nil {
+		var transfer, credentialReleased, outcomeUnknown bool
+		for _, record := range log.List(100) {
+			transfer = transfer || record.Kind == "model.transfer"
+			credentialReleased = credentialReleased || (record.Kind == "model.credential.outcome" && record.Outcome == "released")
+			outcomeUnknown = outcomeUnknown || (record.Kind == "model.adapter.outcome" && record.Outcome == "unknown")
+		}
+		t.Logf("synthetic audit indicators (not correlation proof): transfer=%t credential-released=%t adapter-unknown=%t",
+			transfer, credentialReleased, outcomeUnknown)
 		t.Fatalf("synthetic runtime or cleanup failed: %v", err)
 	}
 	checkSyntheticAudit(t, log)
