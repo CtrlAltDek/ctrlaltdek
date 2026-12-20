@@ -203,9 +203,10 @@ endpoint ownership, serialization of delivery against revocation, secure
 custody, and further concurrency, crash and cross-process tests. The SDK
 runtime receives the token and may retain it; Go cannot ensure erasure. The
 synthetic channel and launcher probe do not establish OS isolation or authorize
-live use. No adapter entrypoint currently converts fd 4 into a close-on-exec
-connection and closes the original descriptor before starting the SDK child;
-that ownership and descendant-inheritance boundary remains unverified.
+live use. The experimental adapter entrypoint converts fd 4 into a close-on-exec
+connection and closes the original descriptor before starting the SDK child.
+A synthetic child-process test checks descriptor inheritance, but the
+actual SDK/CLI process boundary remains unverified.
 
 The trusted provider must verify subject and actual scopes on each returned
 token pair. The current experimental contract accepts only an explicitly
