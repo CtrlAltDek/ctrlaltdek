@@ -13,7 +13,7 @@ const FineGrainedClientID = "fine-grained-pat"
 
 // GitHubFineGrainedProvider accepts an explicitly provisioned token. GitHub's
 // identity endpoint does not verify its permissions or its asserted expiry.
-// The operator must select a dedicated token without repository write access.
+// The operator must select a dedicated token without GitHub write permissions.
 type GitHubFineGrainedProvider struct {
 	subject  string
 	identity http.RoundTripper
