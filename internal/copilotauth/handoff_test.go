@@ -52,17 +52,23 @@ func TestBoundHandoffRechecksAuthorityAndGeneration(t *testing.T) {
 	var attempts int
 	go func() {
 		done <- ServeBoundHandoff(t.Context(), broker, req, manager,
-			func(_ context.Context, a adapterprotocol.CredentialAttempt, release func() error) error {
-				attempts++
-				if a.CredentialGeneration != generation || a.RequestID != req.RequestID ||
-					a.ProfileID != req.ProfileID || a.ProcessorID != req.ProcessorID ||
-					a.ExpiresUnixMS <= time.Now().Add(time.Hour).UnixMilli() {
-					t.Error("authorization binding is incorrect")
+			func(context.Context, adapterprotocol.CredentialAttempt) (CredentialSendGuard, error) {
+				if _, err := manager.State(t.Context()); err != nil {
+					t.Error("preflight could not reenter manager")
+					return nil, err
 				}
-				if attempts == 2 {
-					return ErrUnavailable
-				}
-				return release()
+				return func(_ context.Context, a adapterprotocol.CredentialAttempt, release func() error) error {
+					attempts++
+					if a.CredentialGeneration != generation || a.RequestID != req.RequestID ||
+						a.ProfileID != req.ProfileID || a.ProcessorID != req.ProcessorID ||
+						a.ExpiresUnixMS <= time.Now().Add(time.Hour).UnixMilli() {
+						t.Error("authorization binding is incorrect")
+					}
+					if attempts == 2 {
+						return ErrUnavailable
+					}
+					return release()
+				}, nil
 			})
 	}()
 	client, err := adapterprotocol.NewCredentialClient(t.Context(), peer, req)
@@ -81,7 +87,7 @@ func TestBoundHandoffRechecksAuthorityAndGeneration(t *testing.T) {
 	}
 }
 
-func TestBoundHandoffRejectsStaleGeneration(t *testing.T) {
+func TestBoundHandoffRejectsGenerationChangedDuringPreflight(t *testing.T) {
 	manager, _, _, now := setup(t)
 	*now = time.Now().UTC()
 	if err := manager.Acquire(t.Context()); err != nil {
@@ -90,11 +96,6 @@ func TestBoundHandoffRejectsStaleGeneration(t *testing.T) {
 	generation, _, err := manager.Prepare(t.Context())
 	if err != nil {
 		t.Fatal(err)
-	}
-	*now = now.Add(7 * time.Hour)
-	next, _, err := manager.Prepare(t.Context())
-	if err != nil || next == generation {
-		t.Fatal("credential was not refreshed")
 	}
 	req := adapterprotocol.Request{Version: adapterprotocol.Version, RequestID: "request-12345678",
 		ProfileID: manager.binding.Profile, ProcessorID: "processor-123", CredentialGeneration: generation,
@@ -105,9 +106,17 @@ func TestBoundHandoffRejectsStaleGeneration(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- ServeBoundHandoff(t.Context(), broker, req, manager,
-			func(context.Context, adapterprotocol.CredentialAttempt, func() error) error {
-				t.Error("stale generation reached authorization")
-				return nil
+			func(context.Context, adapterprotocol.CredentialAttempt) (CredentialSendGuard, error) {
+				*now = now.Add(7 * time.Hour)
+				next, _, err := manager.Prepare(t.Context())
+				if err != nil || next == generation {
+					t.Error("credential was not refreshed during preflight")
+					return nil, ErrUnavailable
+				}
+				return func(context.Context, adapterprotocol.CredentialAttempt, func() error) error {
+					t.Error("stale generation reached serialized send")
+					return nil
+				}, nil
 			})
 	}()
 	client, err := adapterprotocol.NewCredentialClient(t.Context(), peer, req)

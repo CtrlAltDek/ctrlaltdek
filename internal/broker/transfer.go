@@ -66,6 +66,7 @@ type LiveTransferConsent struct {
 	ApprovedAt                                     time.Time
 	AllowUnknownDownstream                         bool
 	AcceptOpaqueNativeTraffic                      bool
+	AllowCredentialHandoff                         bool
 }
 
 // LiveTransferConfig is an explicit, trusted opt-in for one bounded Copilot
@@ -92,20 +93,21 @@ func (c LiveTransferConfig) clone() LiveTransferConfig {
 }
 
 type processorTerms struct {
-	Scope               TransferScope
-	Binding             Binding
-	PolicyVersion       int
-	PolicyDigest        string
-	ConsentID           string `json:"ConsentID,omitempty"`
-	Purpose             string `json:"Purpose,omitempty"`
-	Provider            string `json:"Provider,omitempty"`
-	ModelPolicy         string `json:"ModelPolicy,omitempty"`
-	UnknownDownstream   bool   `json:"UnknownDownstream,omitempty"`
-	OpaqueNativeTraffic bool   `json:"OpaqueNativeTraffic,omitempty"`
-	MaxOutputBytes      int    `json:"MaxOutputBytes,omitempty"`
-	MaxReleases         int    `json:"MaxReleases,omitempty"`
-	Live                bool   `json:"Live,omitempty"`
-	IssuedAt, ExpiresAt time.Time
+	Scope                  TransferScope
+	Binding                Binding
+	PolicyVersion          int
+	PolicyDigest           string
+	ConsentID              string `json:"ConsentID,omitempty"`
+	Purpose                string `json:"Purpose,omitempty"`
+	Provider               string `json:"Provider,omitempty"`
+	ModelPolicy            string `json:"ModelPolicy,omitempty"`
+	UnknownDownstream      bool   `json:"UnknownDownstream,omitempty"`
+	OpaqueNativeTraffic    bool   `json:"OpaqueNativeTraffic,omitempty"`
+	AllowCredentialHandoff bool   `json:"AllowCredentialHandoff,omitempty"`
+	MaxOutputBytes         int    `json:"MaxOutputBytes,omitempty"`
+	MaxReleases            int    `json:"MaxReleases,omitempty"`
+	Live                   bool   `json:"Live,omitempty"`
+	IssuedAt, ExpiresAt    time.Time
 }
 
 // The ledger keeps consent terms and opaque disclosure fingerprints, not
@@ -273,9 +275,10 @@ func (b *Broker) liveTerms() processorTerms {
 		Scope: cfg.Scope.clone(), Binding: b.agent, PolicyVersion: b.org.Version,
 		PolicyDigest: b.transferPolicyDigest(), ConsentID: cfg.Consent.ID, Purpose: cfg.Consent.Purpose,
 		Provider: cfg.Provider, ModelPolicy: cfg.ModelPolicy,
-		UnknownDownstream:   cfg.Consent.AllowUnknownDownstream,
-		OpaqueNativeTraffic: cfg.Consent.AcceptOpaqueNativeTraffic,
-		MaxOutputBytes:      cfg.MaxOutputBytes, MaxReleases: cfg.MaxReleases,
+		UnknownDownstream:      cfg.Consent.AllowUnknownDownstream,
+		OpaqueNativeTraffic:    cfg.Consent.AcceptOpaqueNativeTraffic,
+		AllowCredentialHandoff: cfg.Consent.AllowCredentialHandoff,
+		MaxOutputBytes:         cfg.MaxOutputBytes, MaxReleases: cfg.MaxReleases,
 		Live: true, IssuedAt: cfg.Consent.ApprovedAt.UTC(),
 		ExpiresAt: cfg.Consent.ApprovedAt.UTC().Add(cfg.Scope.TTL),
 	}
@@ -437,11 +440,11 @@ func (b *Broker) RevokeProcessor(id string) error {
 	next := *g
 	next.Revoked = true
 	notify, err := b.saveTransferLocked(next, audit.Record{Kind: "processor.revoked", Actor: b.operator.Principal}, nil)
-	if err == nil {
-		for _, wait := range b.adapterWaits {
-			if wait.grant == id {
-				wait.cancel()
-			}
+	// A failed durable revocation faults the broker; cancellation must still
+	// stop in-flight delivery rather than depend on successful persistence.
+	for _, wait := range b.adapterWaits {
+		if err != nil || wait.grant == id {
+			wait.cancel()
 		}
 	}
 	b.mu.Unlock()

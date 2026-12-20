@@ -77,9 +77,10 @@ type Hook struct {
 
 // Registry holds hooks.
 type Registry struct {
-	mu      sync.Mutex
-	hooks   map[string]*Hook
-	Timeout time.Duration
+	mu         sync.Mutex
+	hooks      map[string]*Hook
+	generation uint64
+	Timeout    time.Duration
 }
 
 // NewRegistry returns an empty registry.
@@ -92,10 +93,12 @@ func (r *Registry) Add(h Hook, check Checker) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	h.check = check
+	h.Operations = append([]string(nil), h.Operations...)
 	if h.Observed == "" {
 		h.Observed = "not yet observed"
 	}
 	r.hooks[h.ID] = &h
+	r.generation++
 }
 
 // List returns hooks sorted by ID.
@@ -126,6 +129,7 @@ func (r *Registry) SetMode(id, mode string) error {
 		return errors.New("only simulated fixture hooks can be switched")
 	}
 	h.Mode = mode
+	r.generation++
 	return nil
 }
 

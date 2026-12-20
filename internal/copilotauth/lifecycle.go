@@ -92,7 +92,7 @@ func (record) Format(f fmt.State, _ rune) {
 // Manager is broker-owned. Managers with the same binding serialize operations
 // in this process; vault.Vault does not provide cross-process CAS.
 type Manager struct {
-	mu       *sync.Mutex
+	mu       *managerMutex
 	v        vault.Vault
 	provider Provider
 	binding  Binding
@@ -111,7 +111,34 @@ func (*Manager) MarshalJSON() ([]byte, error) {
 	return []byte(`"[REDACTED credential manager]"`), nil
 }
 
-var managerLocks [64]sync.Mutex
+type managerMutex struct {
+	once  sync.Once
+	token chan struct{}
+}
+
+func (m *managerMutex) Lock(ctx context.Context) error {
+	if ctx == nil || ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	m.once.Do(func() {
+		m.token = make(chan struct{}, 1)
+		m.token <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return ErrUnavailable
+	case <-m.token:
+		if ctx.Err() != nil {
+			m.Unlock()
+			return ErrUnavailable
+		}
+		return nil
+	}
+}
+
+func (m *managerMutex) Unlock() { m.token <- struct{}{} }
+
+var managerLocks [64]managerMutex
 
 // New requires an explicitly selected existing vault. Local uses its scoped
 // connector namespace; fixture uses a Copilot-only account name. OS custody is
@@ -270,7 +297,9 @@ func (m *Manager) saveTokens(ctx context.Context, t Tokens) (string, error) {
 // Acquire starts fresh explicit authorization only when no active or
 // unresolved authorization exists. The provider verifies the user identity.
 func (m *Manager) Acquire(ctx context.Context) error {
-	m.mu.Lock()
+	if err := m.mu.Lock(ctx); err != nil {
+		return err
+	}
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
@@ -319,7 +348,9 @@ func (m *Manager) Prepare(ctx context.Context) (string, time.Time, error) {
 }
 
 func (m *Manager) withCurrent(ctx context.Context, use func(record) error) error {
-	m.mu.Lock()
+	if err := m.mu.Lock(ctx); err != nil {
+		return err
+	}
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
@@ -366,7 +397,9 @@ func (m *Manager) WithBoundAccess(ctx context.Context, generation string, use fu
 	if ctx == nil || !validGeneration(generation) || use == nil {
 		return ErrInvalid
 	}
-	m.mu.Lock()
+	if err := m.mu.Lock(ctx); err != nil {
+		return err
+	}
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
@@ -385,7 +418,9 @@ func (m *Manager) WithBoundAccess(ctx context.Context, generation string, use fu
 // remote call leaves a persistent retryable revoking state, not a success.
 // An uncertain refresh may require independent operator-side revocation.
 func (m *Manager) Revoke(ctx context.Context) error {
-	m.mu.Lock()
+	if err := m.mu.Lock(ctx); err != nil {
+		return err
+	}
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
@@ -414,7 +449,9 @@ func (m *Manager) Revoke(ctx context.Context) error {
 // the entire upstream grant was independently revoked. This method does not
 // contact GitHub or verify that confirmation.
 func (m *Manager) AcknowledgeExternalRevocation(ctx context.Context) error {
-	m.mu.Lock()
+	if err := m.mu.Lock(ctx); err != nil {
+		return err
+	}
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
@@ -429,7 +466,9 @@ func (m *Manager) AcknowledgeExternalRevocation(ctx context.Context) error {
 
 // State reports no credential, provider response, identity or vault details.
 func (m *Manager) State(ctx context.Context) (string, error) {
-	m.mu.Lock()
+	if err := m.mu.Lock(ctx); err != nil {
+		return "", err
+	}
 	defer m.mu.Unlock()
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
