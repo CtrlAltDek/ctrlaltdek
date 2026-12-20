@@ -77,3 +77,20 @@ func TestSupervisorPassesSeparateCapabilitiesAndClosesCopies(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForCleanupPreservesChildOutcome(t *testing.T) {
+	for _, childErr := range []error{nil, errors.New("adapter failed")} {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- waitForCleanup(ctx, childErr) }()
+		select {
+		case <-done:
+			t.Fatal("supervisor exited before cleanup")
+		default:
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, childErr) {
+			t.Fatalf("child outcome changed: %v", err)
+		}
+	}
+}

@@ -50,6 +50,14 @@ func supervise(ctx context.Context, control *net.UnixConn, path string, args ...
 	return nil
 }
 
+func waitForCleanup(ctx context.Context, err error) error {
+	// Keep the verified cgroup present until its manager terminates the unit.
+	if ctx != nil {
+		<-ctx.Done()
+	}
+	return err
+}
+
 func main() {
 	os.Clearenv()
 	if len(os.Args) != 1 {
@@ -68,7 +76,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	if supervise(ctx, control, adapterPath, "--managed-egress") != nil {
+	if waitForCleanup(ctx, supervise(ctx, control, adapterPath, "--managed-egress")) != nil {
 		os.Exit(1)
 	}
 }
