@@ -3,6 +3,7 @@ package providerproxy
 import (
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,97 @@ import (
 )
 
 const testDestination = "api.provider.com:443"
+
+func TestHTTPSProxyBasicAuthentication(t *testing.T) {
+	const encoded = "Basic " + "b3BlcmF0b3I6c3ludGhldGlj"
+	seen := make(chan string, 1)
+	server := startProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Proxy-Authorization")
+		echoTunnel(w)
+	})
+	cfg := testConfig(server, testDestination)
+	credential := []byte(encoded)
+	cfg.ProxyAuthorization = func(context.Context) ([]byte, error) { return credential, nil }
+	broker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	ready := make(chan struct{})
+	go func() {
+		done <- broker.ServeWithReady(ctx, stream, testDestination, func(context.Context) error {
+			close(ready)
+			return nil
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("authenticated CONNECT failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("authenticated CONNECT timed out")
+	}
+	if got := <-seen; got != encoded {
+		t.Fatalf("proxy authorization was not transmitted correctly")
+	}
+	for _, b := range credential {
+		if b != 0 {
+			t.Fatal("authorization buffer was retained after CONNECT")
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled tunnel returned %v", err)
+	}
+}
+
+func TestHTTPSProxyRejectsInvalidOrUnavailableCredentials(t *testing.T) {
+	seen := make(chan struct{}, 1)
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		seen <- struct{}{}
+		http.Error(w, "unexpected CONNECT", http.StatusBadRequest)
+	})
+	for _, tc := range []struct {
+		name  string
+		value []byte
+		err   error
+	}{
+		{"missing", nil, nil},
+		{"wrong scheme", []byte("Bearer secret"), nil},
+		{"injected header", []byte("Basic b3BlcmF0b3I6c3ludGhldGlj\r\nX-Injected: yes"), nil},
+		{"base64 newline", []byte("Basic b3BlcmF0b3I6\r\nc3ludGhldGlj"), nil},
+		{"no username", []byte("Basic " + base64.StdEncoding.EncodeToString([]byte(":secret"))), nil},
+		{"control in decoded value", []byte("Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret\n"))), nil},
+		{"custody error", []byte("sensitive"), errors.New("secret custody detail")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(server, testDestination)
+			cfg.ProxyAuthorization = func(context.Context) ([]byte, error) { return tc.value, tc.err }
+			broker, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, peer := net.Pipe()
+			defer peer.Close()
+			if err := broker.Serve(context.Background(), stream, testDestination); !errors.Is(err, ErrProxyRejected) || err.Error() != ErrProxyRejected.Error() {
+				t.Fatalf("invalid authorization returned %v", err)
+			}
+			for _, b := range tc.value {
+				if b != 0 {
+					t.Fatal("rejected authorization buffer was not cleared")
+				}
+			}
+		})
+	}
+	select {
+	case <-seen:
+		t.Fatal("invalid credentials reached proxy")
+	default:
+	}
+}
 
 func TestServeAllowsOnlyConfiguredDestinationAndPreservesBytes(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")

@@ -22,6 +22,11 @@ Neither piece establishes that confinement. The caller must protect the
 control socket, configure and verify the external proxy, and record decisions
 and outcomes without logging secrets or payloads.
 
-Only HTTPS proxies without proxy authentication are currently implemented.
-HTTP proxy, authenticated enterprise proxy, DNS policy verification, actual
+An optional broker-owned callback can provide a preemptive Basic
+`Proxy-Authorization` value for the HTTPS proxy. The caller must obtain it
+from an approved credential store, honor cancellation and transfer ownership
+of its buffer; the broker clears that buffer after sending or rejecting it.
+This does not establish production credential custody, and the callback is not
+wired into the application. Plain HTTP proxies and challenge-based schemes
+such as NTLM and Negotiate are unsupported. DNS policy verification, actual
 Copilot endpoint compatibility and real-runtime bypass tests remain open.

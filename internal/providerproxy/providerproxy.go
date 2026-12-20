@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -62,6 +63,11 @@ type Config struct {
 	ProxyRoots                      *x509.CertPool
 	AllowedDestinations             []string
 	ProxyEnforcesPublicDestinations bool
+	// ProxyAuthorization supplies a broker-owned Basic authorization value
+	// for the HTTPS proxy. It must honor ctx and never log or retain secrets.
+	// Ownership of the returned buffer transfers to the broker; it is cleared
+	// immediately after the CONNECT is sent or rejected.
+	ProxyAuthorization func(context.Context) ([]byte, error)
 
 	MaxConnections       int
 	MaxBytesPerDirection int64
@@ -75,6 +81,7 @@ type Broker struct {
 	proxyPort      string
 	proxyAddresses []netip.Addr
 	roots          *x509.CertPool
+	proxyAuth      func(context.Context) ([]byte, error)
 	destinations   map[string]struct{}
 	maxBytes       int64
 	timeout        time.Duration
@@ -149,6 +156,7 @@ func New(cfg Config) (*Broker, error) {
 		proxyPort:      proxyPort,
 		proxyAddresses: addresses,
 		roots:          cfg.ProxyRoots.Clone(),
+		proxyAuth:      cfg.ProxyAuthorization,
 		destinations:   destinations,
 		maxBytes:       cfg.MaxBytesPerDirection,
 		timeout:        cfg.Timeout,
@@ -231,7 +239,20 @@ func (b *Broker) ServeWithReady(ctx context.Context, stream net.Conn, destinatio
 		return ErrProxyTLS
 	}
 
-	if err := writeConnect(proxyTLS, canonical); err != nil {
+	var authorization []byte
+	if b.proxyAuth != nil {
+		authorization, err = b.proxyAuth(tunnelCtx)
+		defer clear(authorization)
+		if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil || !validBasicAuthorization(authorization) {
+			return ErrProxyRejected
+		}
+	}
+	err = writeConnect(proxyTLS, canonical, authorization)
+	clear(authorization)
+	if err != nil {
 		if ctxErr := contextError(tunnelCtx); ctxErr != nil {
 			return ctxErr
 		}
@@ -351,17 +372,51 @@ func canonicalDestination(destination string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-func writeConnect(w io.Writer, destination string) error {
-	request := "CONNECT " + destination + " HTTP/1.1\r\nHost: " + destination + "\r\n\r\n"
-	for len(request) > 0 {
-		n, err := io.WriteString(w, request)
-		if err != nil {
-			return err
+func validBasicAuthorization(value []byte) bool {
+	if len(value) < len("Basic ")+4 || len(value) > 4096 || string(value[:6]) != "Basic " {
+		return false
+	}
+	for _, b := range value[6:] {
+		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+			(b >= '0' && b <= '9') || b == '+' || b == '/' || b == '=') {
+			return false
 		}
-		if n == 0 || n > len(request) {
-			return io.ErrShortWrite
+	}
+	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(value)-6))
+	n, err := base64.StdEncoding.Strict().Decode(decoded, value[6:])
+	defer clear(decoded)
+	if err != nil || n == 0 {
+		return false
+	}
+	colon := -1
+	for i, b := range decoded[:n] {
+		if b < 0x20 || b == 0x7f {
+			return false
 		}
-		request = request[n:]
+		if b == ':' && colon < 0 {
+			colon = i
+		}
+	}
+	return colon > 0
+}
+
+func writeConnect(w io.Writer, destination string, authorization []byte) error {
+	parts := [][]byte{[]byte("CONNECT " + destination + " HTTP/1.1\r\nHost: " + destination + "\r\n")}
+	if len(authorization) != 0 {
+		parts = append(parts, []byte("Proxy-Authorization: "), authorization, []byte("\r\n"))
+	}
+	parts = append(parts, []byte("\r\n"))
+	for _, part := range parts {
+		for len(part) > 0 {
+			n, err := w.Write(part)
+			if err != nil {
+				return err
+			}
+			if n <= 0 || n > len(part) {
+				return io.ErrShortWrite
+			}
+			part = part[n:]
+		}
 	}
 	return nil
 }
