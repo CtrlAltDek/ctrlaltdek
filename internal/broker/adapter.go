@@ -5,14 +5,18 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/copilotauth"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
 )
 
 type adapterWait struct {
@@ -32,7 +36,7 @@ func newAdapterRequestID(random io.Reader) (string, error) {
 // This is trusted wiring only: no application runner or credential API is
 // installed. ResultJSON and attribution remain untrusted, not view authority.
 func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn net.Conn) (adapterprotocol.Response, error) {
-	return a.exchange(ctx, prompt, conn, nil, nil)
+	return a.exchange(ctx, prompt, conn, nil, nil, nil)
 }
 
 func (a CopilotAutoAdapter) selectView(workspace, viewID string, base int64) (CopilotAutoAdapter, error) {
@@ -78,6 +82,19 @@ func (a CopilotAutoAdapter) ExchangeSelectedWithCredentials(ctx context.Context,
 	return selected.ExchangeWithCredentials(ctx, prompt, conn, credentials, manager)
 }
 
+// ExchangeSelectedWithManagedEgress combines selected-view disclosure with
+// the same trusted-only managed egress boundary.
+func (a CopilotAutoAdapter) ExchangeSelectedWithManagedEgress(ctx context.Context, prompt, workspace, viewID string, base int64, conn, credentials, control net.Conn, manager *copilotauth.Manager, proxy *providerproxy.Broker) (adapterprotocol.Response, error) {
+	selected, err := a.selectView(workspace, viewID, base)
+	if err != nil {
+		for _, channel := range []net.Conn{conn, credentials, control} {
+			closeManagedChannel(channel)
+		}
+		return adapterprotocol.Response{}, err
+	}
+	return selected.ExchangeWithManagedEgress(ctx, prompt, conn, credentials, control, manager, proxy)
+}
+
 // ExchangeWithCredentials is experimental trusted wiring, never a worker API.
 // It owns two independently authenticated private channels and a preprovisioned
 // manager. It neither acquires/refreshes credentials nor enables live transport.
@@ -92,10 +109,52 @@ func (a CopilotAutoAdapter) ExchangeWithCredentials(ctx context.Context, prompt 
 		return adapterprotocol.Response{}, ErrTransferDenied
 	}
 	defer credentials.Close()
-	return a.exchange(ctx, prompt, conn, credentials, manager)
+	return a.exchange(ctx, prompt, conn, credentials, manager, nil)
 }
 
-func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, credentials net.Conn, manager *copilotauth.Manager) (adapterprotocol.Response, error) {
+type managedEgress struct {
+	control net.Conn
+	proxy   *providerproxy.Broker
+}
+
+func nilManagedChannel(conn net.Conn) bool {
+	if conn == nil {
+		return true
+	}
+	value := reflect.ValueOf(conn)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	}
+	return false
+}
+
+func closeManagedChannel(conn net.Conn) {
+	if nilManagedChannel(conn) {
+		return
+	}
+	_ = conn.Close()
+}
+
+// ExchangeWithManagedEgress is trusted-only, experimental wiring. It owns
+// three distinct private channels and a previously configured managed proxy.
+// It does not configure an adapter, authorize a route, or launch a process.
+func (a CopilotAutoAdapter) ExchangeWithManagedEgress(ctx context.Context, prompt string, conn, credentials, control net.Conn, manager *copilotauth.Manager, proxy *providerproxy.Broker) (adapterprotocol.Response, error) {
+	defer func() {
+		closeManagedChannel(conn)
+		closeManagedChannel(credentials)
+		closeManagedChannel(control)
+	}()
+	unixControl, ok := control.(*net.UnixConn)
+	if manager == nil || proxy == nil || !ok || unixControl == nil ||
+		nilManagedChannel(conn) || nilManagedChannel(credentials) ||
+		!distinctAdapterSockets(conn, credentials, control) {
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	return a.exchange(ctx, prompt, conn, credentials, manager, &managedEgress{control: control, proxy: proxy})
+}
+
+func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, credentials net.Conn, manager *copilotauth.Manager, egress *managedEgress) (adapterprotocol.Response, error) {
 	if conn == nil {
 		return adapterprotocol.Response{}, ErrTransferDenied
 	}
@@ -160,6 +219,32 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 	}); err != nil {
 		return adapterprotocol.Response{}, err
 	}
+	var proxyDone chan struct{}
+	var proxyCancel context.CancelFunc
+	var proxyFailed atomic.Bool
+	if egress != nil && sendErr == nil && ctx.Err() == nil {
+		proxyCtx, stopProxy := context.WithCancel(ctx)
+		proxyCancel = stopProxy
+		proxyDone = make(chan struct{})
+		go func() {
+			defer close(proxyDone)
+			fail := func(err error) {
+				if err == nil || proxyCtx.Err() != nil &&
+					(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+					return
+				}
+				proxyFailed.Store(true)
+				cancel()
+			}
+			err := serveManagedEgress(proxyCtx, egress.proxy, egress.control, fail)
+			if err != nil {
+				fail(err)
+			} else {
+				proxyFailed.Store(true)
+				cancel()
+			}
+		}()
+	}
 	var credentialDone chan error
 	if credentials != nil && sendErr == nil {
 		credentialDone = make(chan error, 1)
@@ -175,6 +260,18 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 	err = sendErr
 	if err == nil {
 		resp, err = pending.Await(ctx)
+	}
+	if proxyDone != nil {
+		if !managedControlIdle(egress.control) {
+			proxyFailed.Store(true)
+		}
+		proxyCancel()
+		_ = egress.control.Close()
+		<-proxyDone
+		if proxyFailed.Load() {
+			resp = adapterprotocol.Response{}
+			err = adapterprotocol.ErrOutcomeUnknown
+		}
 	}
 	b.mu.Lock()
 	g := b.transfers[cfg.Scope.ID]

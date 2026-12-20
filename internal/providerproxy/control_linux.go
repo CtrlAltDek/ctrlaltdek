@@ -42,12 +42,15 @@ func (b *Broker) ServeControl(ctx context.Context, control *net.UnixConn, report
 	defer stop()
 	for {
 		var header [2]byte
-		if _, err := io.ReadFull(control, header[:]); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		if n, err := io.ReadFull(control, header[:]); err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
+			}
+			if n != 0 || errors.Is(err, io.ErrUnexpectedEOF) {
+				return ErrTunnelFailed
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			return ErrTunnelFailed
 		}

@@ -82,8 +82,7 @@ type LiveTransferConfig struct {
 	Consent                         LiveTransferConsent
 	MaxOutputBytes                  int
 	MaxReleases                     int
-	// LiveTrial applies the separately authorized five-request trial ceiling,
-	// not a general product restriction.
+	// LiveTrial requires the separately bound NewLiveTrial entrypoint.
 	LiveTrial bool
 }
 
@@ -528,6 +527,9 @@ func (s TransferSink) currentLocked(ws, op string) *processorGrant {
 	if t.MaxReleases > 0 && g.Releases >= t.MaxReleases {
 		return nil
 	}
+	if t.Live && b.trial != nil && b.trial.Submissions >= maxTrialSubmissions {
+		return nil
+	}
 	return g
 }
 
@@ -708,7 +710,27 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 		r.AdapterDeadlineMS = correlation.AdapterDeadlineMS
 	}
 	r.EffectiveDigest = digest("transfer", []any{g.Terms, d.workspace, d.query, d.sources, d.contributors, d.class, required, r.PayloadDigest})
-	return b.saveTransferLocked(next, r, checks)
+	var trialNext *trialBudget
+	if g.Terms.Live {
+		if b.trial != nil {
+			if b.trial.Submissions >= maxTrialSubmissions {
+				return nil, ErrTransferDenied
+			}
+			t := *b.trial
+			t.Submissions++
+			trialNext = &t
+			r.TrialState = digest("trial-budget", t)
+			r.TrialSubmission = t.Submissions
+			checks = append(checks, write{trialSlot, t})
+		} else {
+			checks = append(checks, write{trialSlot, nil})
+		}
+	}
+	notify, err := b.saveTransferLocked(next, r, checks)
+	if err == nil && trialNext != nil {
+		b.trial = trialNext
+	}
+	return notify, err
 }
 
 func union(prior []string, added map[string]bool) []string {

@@ -34,6 +34,8 @@ type Record struct {
 	ProcessorDigest           string    `json:"processorDigest,omitempty"`
 	GrantDigest               string    `json:"grantDigest,omitempty"`
 	TransferState             string    `json:"transferState,omitempty"`
+	TrialState                string    `json:"trialState,omitempty"`
+	TrialSubmission           int       `json:"trialSubmission,omitempty"`
 	Classification            string    `json:"classification,omitempty"`
 	DistinctItems             int       `json:"distinctItems,omitempty"`
 	DistinctFields            int       `json:"distinctFields,omitempty"`

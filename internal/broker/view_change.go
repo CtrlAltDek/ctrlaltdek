@@ -8,10 +8,12 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/modeloutput"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
@@ -56,6 +58,42 @@ type viewClaim struct {
 // LiveViewOperator is trusted operator wiring only, never a model capability.
 // It accepts no saved consent and cannot acquire a proposal after restart.
 type LiveViewOperator struct{ b *Broker }
+
+// UsesViews verifies the exact service and backing store bound to this
+// trusted operator. Another service over the same store is not equivalent.
+func (o LiveViewOperator) UsesViews(service *view.Service) bool {
+	if o.b == nil || service == nil || o.b.liveViews != service {
+		return false
+	}
+	_, ok := o.b.LiveViewChanges()
+	return ok
+}
+
+// Pending returns independent snapshots for trusted operator presentation.
+// Listing does not authorize or reserve a proposal; Decide rechecks authority.
+func (o LiveViewOperator) Pending() []ViewPatchProposal {
+	if o.b == nil {
+		return nil
+	}
+	b := o.b
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sim || b.fault != nil || b.liveViews == nil || b.liveTransfer == nil {
+		return nil
+	}
+	var result []ViewPatchProposal
+	for _, pending := range b.viewProposals {
+		if pending == nil || !b.now().Before(pending.ExpiresAt) {
+			continue
+		}
+		if _, consumed := b.viewClaims[pending.ModelRequestID]; consumed {
+			continue
+		}
+		result = append(result, cloneViewProposal(pending.ViewPatchProposal))
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	return result
+}
 
 func (b *Broker) LiveViewChanges() (LiveViewOperator, bool) {
 	if b == nil || b.sim || b.liveViews == nil {
@@ -178,6 +216,13 @@ func (b *Broker) viewSourceScopeLocked(descriptors []source.Descriptor, grantID 
 	return true
 }
 
+type scopedViewSources map[string]struct{}
+
+func (s scopedViewSources) Known(id string) bool {
+	_, ok := s[id]
+	return ok
+}
+
 // Propose binds a retained, successfully audited response to a trusted selected
 // view. Operations are decoded from that response, never supplied by a caller.
 func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, viewID string, base int64) (ViewPatchProposal, error) {
@@ -200,22 +245,21 @@ func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, vie
 			return ViewPatchProposal{}, ErrNotPending
 		}
 	}
-	var output struct {
-		Message string `json:"message"`
-		Patch   *struct {
-			Summary string    `json:"summary,omitempty"`
-			Ops     []view.Op `json:"ops"`
-		} `json:"patch,omitempty"`
-	}
-	if schema.UnmarshalStrict([]byte(receipt.Result), schema.Limits{MaxBytes: 32768, MaxDepth: 16, MaxTokens: 10000}, &output) != nil ||
-		output.Patch == nil || hooks.ContainsSecret(receipt.Result) ||
-		schema.MultilineText("message", output.Message, 1, 2000) != nil ||
-		schema.Ident("view", viewID) != nil || schema.Ident("workspace", workspace) != nil || base < 1 ||
-		schema.MultilineText("summary", output.Patch.Summary, 0, 200) != nil {
+	grant := b.transfers[receipt.GrantID]
+	if grant == nil || hooks.ContainsSecret(receipt.Result) {
 		b.mu.Unlock()
 		return ViewPatchProposal{}, ErrTransferDenied
 	}
-	for _, op := range output.Patch.Ops {
+	sources := make(scopedViewSources, len(grant.Terms.Scope.Sources))
+	for _, id := range grant.Terms.Scope.Sources {
+		sources[id] = struct{}{}
+	}
+	_, patch, err := modeloutput.Decode([]byte(receipt.Result), workspace, receipt.SelectedSnapshot, sources, b.now())
+	if err != nil || patch == nil {
+		b.mu.Unlock()
+		return ViewPatchProposal{}, ErrTransferDenied
+	}
+	for _, op := range patch.Ops {
 		if op.Op != "setTitle" {
 			b.mu.Unlock()
 			return ViewPatchProposal{}, ErrTransferDenied
@@ -227,8 +271,7 @@ func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, vie
 		return ViewPatchProposal{}, ErrTransferDenied
 	}
 	p := ViewPatchProposal{ID: id, ModelRequestID: requestID, GrantID: receipt.GrantID,
-		Patch: view.PatchRequest{WorkspaceID: workspace, ViewID: viewID, BaseRevision: base,
-			Summary: output.Patch.Summary, Ops: output.Patch.Ops},
+		Patch:    *patch,
 		Operator: b.operator, PolicyDigest: b.transferPolicyDigest(), TermsDigest: receipt.TermsDigest,
 		SelectedSnapshotDigest: digest("selected-view", receipt.SelectedSnapshot),
 		RequiredHooks:          b.hooks.RequiredFor(ViewPatchOp, b.org.RequireHooks[ViewPatchOp]), ExpiresAt: receipt.ExpiresAt}

@@ -42,7 +42,17 @@ func adapterSocketIdentity(conn net.Conn) (uint64, bool) {
 // SO_COOKIE identifies the socket, not its descriptor or Go wrapper, so
 // duplicated descriptors cannot masquerade as separate capability channels.
 func distinctAdapterChannels(request, credentials net.Conn) bool {
-	requestID, requestOK := adapterSocketIdentity(request)
-	credentialID, credentialOK := adapterSocketIdentity(credentials)
-	return requestOK && credentialOK && requestID != credentialID
+	return distinctAdapterSockets(request, credentials)
+}
+
+func distinctAdapterSockets(conns ...net.Conn) bool {
+	seen := make(map[uint64]bool, len(conns))
+	for _, conn := range conns {
+		id, ok := adapterSocketIdentity(conn)
+		if !ok || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
 }

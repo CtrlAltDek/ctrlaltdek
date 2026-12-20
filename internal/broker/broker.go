@@ -15,6 +15,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/crypt"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/events"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -82,6 +83,7 @@ type Broker struct {
 	actions       map[string]*Action
 	grants        map[string]*Grant
 	transfers     map[string]*processorGrant
+	trial         *trialBudget
 	liveTransfer  *LiveTransferConfig
 	hooks         *hooks.Registry
 	vault         vault.Vault
@@ -108,6 +110,30 @@ type Broker struct {
 
 // New creates a broker and loads persisted state.
 func New(cfg Config) (*Broker, error) {
+	return newBroker(cfg, nil)
+}
+
+// NewLiveTrial binds this trusted entrypoint to one explicitly selected,
+// persistent live profile. It does not configure or launch a worker.
+func NewLiveTrial(cfg Config, selected profile.Identity) (*Broker, error) {
+	store, ok := cfg.Persist.(interface{ Profile() profile.Identity })
+	if !ok || cfg.Audit == nil || !cfg.Audit.Uses(cfg.Persist) ||
+		selected.Validate() != nil || selected.Mode != profile.Live ||
+		selected.Operator != profile.LocalOperator || !selected.Persistent ||
+		store.Profile() != selected || cfg.Simulated || cfg.LiveTransfer == nil ||
+		!cfg.LiveTransfer.LiveTrial || cfg.LiveTransfer.Installation != string(selected.Installation) ||
+		cfg.LiveTransfer.ProfileID != string(selected.Profile) {
+		return nil, ErrReadOnly
+	}
+	return newBroker(cfg, &selected)
+}
+
+func newBroker(cfg Config, selected *profile.Identity) (*Broker, error) {
+	if cfg.LiveTransfer != nil && cfg.LiveTransfer.LiveTrial {
+		if selected == nil {
+			return nil, ErrReadOnly
+		}
+	}
 	if !cfg.Audit.Uses(cfg.Persist) {
 		return nil, errors.New("broker: policy and audit require the same transactional store")
 	}
@@ -140,6 +166,12 @@ func New(cfg Config) (*Broker, error) {
 		if err := b.bindLiveTransfer(cfg.LiveTransfer); err != nil {
 			b.liveConfigErr = err
 		}
+	}
+	if b.liveConfigErr != nil && selected != nil {
+		return nil, b.liveConfigErr
+	}
+	if err := b.loadTrialBudget(selected); err != nil {
+		return nil, err
 	}
 	if err := b.load(); err != nil {
 		return nil, err

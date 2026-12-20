@@ -566,7 +566,7 @@ func liveTransferConfig(items *liveSourceItems) broker.Config {
 			ModelPolicy: broker.ModelPolicyAuto, Purpose: "synthetic broker contract test",
 			ApprovedAt: time.Now().UTC(), AllowUnknownDownstream: true, AcceptOpaqueNativeTraffic: true,
 		},
-		MaxOutputBytes: 4096, MaxReleases: 1, LiveTrial: true,
+		MaxOutputBytes: 4096, MaxReleases: 1,
 	}
 	return cfg
 }
@@ -699,6 +699,40 @@ func TestCopilotAutoFailsClosedWithoutConsentOrOnPolicyDenial(t *testing.T) {
 	}
 }
 
+func TestLiveTrialDisabledWithoutMutatingExistingGrants(t *testing.T) {
+	cfg := liveTransferConfig(liveItems())
+	_ = newLiveBroker(t, cfg)
+	before, err := cfg.Persist.LoadPolicy("processor-grant")
+	if err != nil || len(before) != 1 {
+		t.Fatal("expected existing processor grant")
+	}
+	auditBefore := len(liveAudit(t, cfg).List(100))
+	const attempts = 8
+	results := make(chan error, attempts)
+	for i := 0; i < attempts; i++ {
+		go func(i int) {
+			local := cfg
+			trial := *cfg.LiveTransfer
+			trial.Scope = cfg.LiveTransfer.Scope
+			trial.Scope.ID = fmt.Sprintf("replacement-%d", i)
+			trial.LiveTrial = true
+			local.LiveTransfer = &trial
+			_, err := broker.New(local)
+			results <- err
+		}(i)
+	}
+	for i := 0; i < attempts; i++ {
+		if err := <-results; !errors.Is(err, broker.ErrReadOnly) {
+			t.Fatalf("disabled trial accepted: %v", err)
+		}
+	}
+	after, err := cfg.Persist.LoadPolicy("processor-grant")
+	if err != nil || len(after) != 1 || !bytes.Equal(before[0], after[0]) ||
+		len(liveAudit(t, cfg).List(100)) != auditBefore {
+		t.Fatal("rejected trial changed existing grant or audit state")
+	}
+}
+
 func TestCopilotAutoRequiresUnknownProcessorConsentAndCompleteProjection(t *testing.T) {
 	for name, change := range map[string]func(*broker.Config){
 		"unknown downstream": func(c *broker.Config) { c.LiveTransfer.Consent.AllowUnknownDownstream = false },
@@ -706,7 +740,7 @@ func TestCopilotAutoRequiresUnknownProcessorConsentAndCompleteProjection(t *test
 		"provider mismatch":  func(c *broker.Config) { c.LiveTransfer.Consent.Provider = "other-provider" },
 		"policy mismatch":    func(c *broker.Config) { c.LiveTransfer.ModelPolicy = "fixed-model" },
 		"unknown identity":   func(c *broker.Config) { c.LiveTransfer.Processor.Evidence = "unknown" },
-		"trial limit":        func(c *broker.Config) { c.LiveTransfer.MaxReleases = 6 },
+		"trial entrypoint":   func(c *broker.Config) { c.LiveTransfer.LiveTrial = true },
 		"product limit":      func(c *broker.Config) { c.LiveTransfer.LiveTrial = false; c.LiveTransfer.MaxReleases = 10001 },
 	} {
 		t.Run(name, func(t *testing.T) {

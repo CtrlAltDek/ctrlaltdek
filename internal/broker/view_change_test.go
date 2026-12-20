@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
@@ -58,6 +59,10 @@ func (s *viewFaultStore) AppendViewRevision(r view.Revision) error {
 }
 
 func liveViewEnvironment(t *testing.T, bound bool, configure ...func(broker.Config, *broker.Broker)) (broker.Config, *viewFaultStore, *broker.Broker, broker.LiveViewOperator, broker.ViewPatchProposal) {
+	return liveViewEnvironmentOutput(t, bound, `{"message":"A proposal","patch":{"summary":"Rename selected","ops":[{"op":"setTitle","title":"Approved title"}]}}`, false, configure...)
+}
+
+func liveViewEnvironmentOutput(t *testing.T, bound bool, output string, expectDenied bool, configure ...func(broker.Config, *broker.Broker)) (broker.Config, *viewFaultStore, *broker.Broker, broker.LiveViewOperator, broker.ViewPatchProposal) {
 	t.Helper()
 	cfg := adapterConfig()
 	cfg.Hub = events.NewHub(64, 16)
@@ -113,7 +118,7 @@ func liveViewEnvironment(t *testing.T, bound bool, configure ...func(broker.Conf
 				t.Error("selected metadata/closed operation example missing from exact request")
 			}
 			response := correlated(req)
-			response.ResultJSON = `{"message":"A proposal","patch":{"summary":"Rename selected","ops":[{"op":"setTitle","title":"Approved title"}]}}`
+			response.ResultJSON = output
 			return response, nil
 		})
 	}()
@@ -144,9 +149,9 @@ func liveViewEnvironment(t *testing.T, bound bool, configure ...func(broker.Conf
 		t.Fatal("missing explicitly configured operator path")
 	}
 	proposal, err := operator.Propose(t.Context(), response.RequestID, "live-workspace", "selected", 1)
-	if !bound {
+	if !bound || expectDenied {
 		if !errors.Is(err, broker.ErrTransferDenied) {
-			t.Fatal("unbound model output authorized a selected view")
+			t.Fatalf("unbound or invalid model output authorized a selected view: %v", err)
 		}
 		return cfg, storage, b, operator, proposal
 	}
@@ -158,6 +163,79 @@ func liveViewEnvironment(t *testing.T, bound bool, configure ...func(broker.Conf
 		t.Fatal("model/proposal automatically modified the view")
 	}
 	return cfg, storage, b, operator, proposal
+}
+
+func TestLiveViewProposeRejectsUnsupportedAndUntrustedOutput(t *testing.T) {
+	for _, output := range []string{
+		`{"message":"x","patch":{"ops":[{"op":"setLifetime","lifetime":"persistent"}]}}`,
+		`{"message":"x","patch":{"ops":[{"op":"setTitle","title":"ok"}]},"tools":[]}`,
+		`{"message":"x"}`,
+		`{"message":"x","patch":{"ops":[{"op":"setTitle","title":""}]}}`,
+	} {
+		t.Run(output, func(t *testing.T) {
+			_, _, _, operator, _ := liveViewEnvironmentOutput(t, true, output, true)
+			if len(operator.Pending()) != 0 {
+				t.Fatal("invalid output created a pending proposal")
+			}
+		})
+	}
+}
+
+func TestLiveViewOperatorPendingAndExactService(t *testing.T) {
+	cfg, storage, _, operator, proposal := liveViewEnvironment(t, true)
+	if !operator.UsesViews(cfg.LiveViews) || operator.UsesViews(nil) || (broker.LiveViewOperator{}).UsesViews(cfg.LiveViews) {
+		t.Fatal("operator did not verify its bound view service")
+	}
+	other, err := view.NewService(storage, liveViewSources{}, []string{"live-workspace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operator.UsesViews(other) {
+		t.Fatal("different service over the same store was accepted")
+	}
+	otherStore, err := store.Open(t.Context(), store.Config{Mode: store.Memory, Vault: vault.NewFixture(),
+		Profile: profile.Identity{Installation: profile.InstallationID(cfg.LiveTransfer.Installation),
+			Profile: profile.ProfileID(cfg.LiveTransfer.ProfileID), Mode: profile.Live, Operator: profile.LocalOperator}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otherStore.Close() })
+	differentStore := &viewFaultStore{Store: otherStore}
+	other, err = view.NewService(differentStore, liveViewSources{}, []string{"live-workspace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operator.UsesViews(other) {
+		t.Fatal("service over a different store was accepted")
+	}
+	pending := operator.Pending()
+	if len(pending) != 1 || pending[0].ID != proposal.ID || len(pending[0].Patch.Ops) != 1 ||
+		pending[0].Patch.Ops[0].Title == nil {
+		t.Fatal("expected broker-owned pending proposal")
+	}
+	*pending[0].Patch.Ops[0].Title = "untrusted mutation"
+	pending[0].Patch.Ops[0].Op = "removeColumn"
+	pending[0].ID = "untrusted"
+	again := operator.Pending()
+	if len(again) != 1 || again[0].ID != proposal.ID ||
+		again[0].Patch.Ops[0].Op != "setTitle" || *again[0].Patch.Ops[0].Title != "Approved title" {
+		t.Fatal("mutating a pending snapshot changed broker authority")
+	}
+	result, err := operator.Decide(t.Context(), broker.ViewPatchDecision{ProposalID: proposal.ID, Digest: proposal.Digest, Approve: true})
+	if err != nil || result.Title != "Approved title" {
+		t.Fatalf("snapshot mutation affected broker decision: %v", err)
+	}
+	if len(operator.Pending()) != 0 || len((broker.LiveViewOperator{}).Pending()) != 0 {
+		t.Fatal("consumed or unbound proposal was listed")
+	}
+}
+
+func TestLiveViewOperatorPendingExcludesExpired(t *testing.T) {
+	_, _, b, operator, proposal := liveViewEnvironment(t, true)
+	b.SetClock(func() time.Time { return proposal.ExpiresAt })
+	if len(operator.Pending()) != 0 {
+		t.Fatal("expired proposal was listed")
+	}
 }
 
 func TestLiveViewOneShotIntentFailuresAndReinitialization(t *testing.T) {
