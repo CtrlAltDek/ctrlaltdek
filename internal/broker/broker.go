@@ -18,6 +18,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 )
 
 // Errors.
@@ -55,6 +56,7 @@ type ItemLookup interface {
 type Config struct {
 	Identity     FixtureIdentity
 	LiveTransfer *LiveTransferConfig
+	LiveViews    *view.Service
 	Connections  []Connection
 	Org          OrgPolicy
 	Handlers     []Handler
@@ -90,7 +92,12 @@ type Broker struct {
 	fault         error
 	liveConfigErr error
 	adapterWaits  map[string]adapterWait
-	dispatch      sync.RWMutex
+	liveViews     *view.Service
+	modelReceipts map[string]modelReceipt
+	viewProposals map[string]*viewProposal
+	viewClaims    map[string]viewClaim
+	dispatch      *sync.RWMutex
+	initializing  bool
 	modeEpoch     uint64
 	hub           *events.Hub
 	now           func() time.Time
@@ -107,6 +114,11 @@ func New(cfg Config) (*Broker, error) {
 	b := &Broker{handlers: map[string]Handler{}, conns: map[string]*Connection{}, org: cfg.Org.clone(), actions: map[string]*Action{}, grants: map[string]*Grant{},
 		hooks: cfg.Hooks, vault: cfg.Vault, items: cfg.Items, audit: cfg.Audit, persist: cfg.Persist, hub: cfg.Hub, now: time.Now, sim: cfg.Simulated, ExecTimeout: 10 * time.Second}
 	b.versions = make(map[slot][sha256.Size]byte)
+	b.dispatch = brokerAuthorityLock(cfg)
+	b.initializing = true
+	b.liveViews = cfg.LiveViews
+	b.modelReceipts = make(map[string]modelReceipt)
+	b.viewProposals = make(map[string]*viewProposal)
 	if err := b.bind(cfg); err != nil {
 		return nil, err
 	}
@@ -132,6 +144,9 @@ func New(cfg Config) (*Broker, error) {
 	if err := b.load(); err != nil {
 		return nil, err
 	}
+	if err := b.loadViewClaims(); err != nil {
+		return nil, err
+	}
 	if b.liveConfigErr != nil {
 		return nil, b.liveConfigErr
 	}
@@ -141,6 +156,7 @@ func New(cfg Config) (*Broker, error) {
 	if err := b.bindLiveTransferConsent(); err != nil {
 		return nil, err
 	}
+	b.initializing = false
 	return b, nil
 }
 

@@ -454,6 +454,10 @@ func (b *Broker) RevokeProcessor(id string) error {
 }
 
 func (b *Broker) saveTransferLocked(g processorGrant, r audit.Record, checks []write) (func(), error) {
+	if b.initializing && g.Terms.Live {
+		b.dispatch.Lock()
+		defer b.dispatch.Unlock()
+	}
 	t := g.Terms
 	r.GrantID, r.Operation, r.Simulated = t.Scope.ID, t.Scope.Operation, !t.Live
 	r.Registration, r.ProcessorDigest, r.PolicyVersion = t.Binding.Registration, t.Binding.ProcessorDigest, t.PolicyVersion
@@ -475,6 +479,7 @@ func (b *Broker) saveTransferLocked(g processorGrant, r audit.Record, checks []w
 
 // TransferSink is bound in trusted code, not from a wire processor or grant ID.
 type TransferSink struct {
+	selected    *view.View
 	b           *Broker
 	id          string
 	views       *view.Service
@@ -572,7 +577,16 @@ func (d *disclosure) release(ctx context.Context, payload any, deliver func([]by
 	if d.terms.Live {
 		destination = d.terms.Provider
 	}
-	if ok, _ := b.hooks.EvaluateRequired(ctx, required, hooks.Request{Operation: op, Family: string(FamilyInference), Destination: destination, Payload: string(raw)}); !ok {
+	hookRequest := hooks.Request{Operation: op, Family: string(FamilyInference), Destination: destination, Payload: string(raw)}
+	guarded := d.terms.Live && s.validate != nil
+	var snapshot hooks.Snapshot
+	if guarded {
+		var err error
+		snapshot, err = b.hooks.CheckSnapshot(ctx, required, hookRequest)
+		if err != nil {
+			return s.deny()
+		}
+	} else if ok, _ := b.hooks.EvaluateRequired(ctx, required, hookRequest); !ok {
 		return s.deny()
 	}
 	// The scheduler can consult ReadAllowed while holding its own lock.
@@ -583,9 +597,48 @@ func (d *disclosure) release(ctx context.Context, payload any, deliver func([]by
 			return s.deny()
 		}
 	}
-	b.dispatch.RLock()
-	b.mu.Lock()
-	notify, err := d.commitReleaseLocked(ctx, raw, required)
+	if guarded {
+		if err := lockCredentialAuthority(ctx, b.dispatch.TryRLock); err != nil {
+			return s.deny()
+		}
+		if err := lockCredentialAuthority(ctx, b.mu.TryLock); err != nil {
+			b.dispatch.RUnlock()
+			return s.deny()
+		}
+	} else {
+		b.dispatch.RLock()
+		b.mu.Lock()
+	}
+	if guarded {
+		held := true
+		var notify func()
+		var err error
+		if !slices.Equal(required, b.transferHooks(op)) {
+			err = ErrTransferDenied
+		} else {
+			err = snapshot.GuardSend(ctx, hookRequest, func() error {
+				var commitErr error
+				notify, commitErr = d.commitReleaseLocked(ctx, raw, required, true)
+				b.mu.Unlock()
+				held = false
+				if commitErr != nil {
+					return commitErr
+				}
+				deliver(raw)
+				return nil
+			})
+		}
+		if held {
+			b.mu.Unlock()
+		}
+		b.dispatch.RUnlock()
+		notifyAudit(notify)
+		if err != nil {
+			return s.deny()
+		}
+		return nil
+	}
+	notify, err := d.commitReleaseLocked(ctx, raw, required, false)
 	b.mu.Unlock()
 	if err != nil {
 		b.dispatch.RUnlock()
@@ -602,19 +655,21 @@ func (b *Broker) transferHooks(op string) []string {
 	return b.hooks.RequiredFor(op, append(common, b.org.RequireHooks[op]...))
 }
 
-func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, required []string) (func(), error) {
+func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, required []string, registryGuarded bool) (func(), error) {
 	b, op := d.sink.b, d.terms.Scope.Operation
 	if d.sink.validate != nil && d.sink.validate(raw) != nil {
 		return nil, ErrTransferDenied
 	}
 	g := d.sink.currentLocked(d.workspace, op)
 	if ctx.Err() != nil || g == nil || digest("processor-terms", g.Terms) != digest("processor-terms", d.terms) ||
-		!slices.Equal(required, b.transferHooks(op)) || source.ClassificationRank(d.class) > source.ClassificationRank(g.Terms.Scope.Ceiling) {
+		!registryGuarded && !slices.Equal(required, b.transferHooks(op)) || source.ClassificationRank(d.class) > source.ClassificationRank(g.Terms.Scope.Ceiling) {
 		return nil, ErrTransferDenied
 	}
-	for _, h := range b.hooks.List() {
-		if contains(required, h.ID) && (!h.Approved || (h.Mode != "" && h.Mode != hooks.Pass)) {
-			return nil, ErrTransferDenied
+	if !registryGuarded {
+		for _, h := range b.hooks.List() {
+			if contains(required, h.ID) && (!h.Approved || (h.Mode != "" && h.Mode != hooks.Pass)) {
+				return nil, ErrTransferDenied
+			}
 		}
 	}
 	var checks []write

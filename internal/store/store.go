@@ -73,16 +73,21 @@ const (
 
 // Store is the encrypted persistence layer.
 type Store struct {
-	mu          sync.Mutex
-	installID   string
-	runtime     *sql.DB
-	policy      *sql.DB
-	policyFault error
-	keys        map[string]*crypt.Key
-	unlock      func()
-	profile     profile.Identity
-	Dir         string
-	Mode        Mode
+	brokerAuthority sync.RWMutex
+	mu              sync.Mutex
+	installID       string
+	runtime         *sql.DB
+	policy          *sql.DB
+	policyFault     error
+	viewFault       error
+	viewHeads       map[viewKey]viewHead
+	viewSequence    int64
+	viewDataVersion int64
+	keys            map[string]*crypt.Key
+	unlock          func()
+	profile         profile.Identity
+	Dir             string
+	Mode            Mode
 }
 
 // installMeta is the store's own record of which profile it belongs to. Its
@@ -315,6 +320,10 @@ func (s *Store) InstallID() string { return s.installID }
 // Profile returns the identity this store belongs to.
 func (s *Store) Profile() profile.Identity { return s.profile }
 
+// BrokerAuthorityLock serializes trusted dispatch and revocation across
+// brokers sharing this store, including transparent store decorators.
+func (s *Store) BrokerAuthorityLock() *sync.RWMutex { return &s.brokerAuthority }
+
 // Close releases resources.
 func (s *Store) Close() error {
 	var errs []error
@@ -353,39 +362,14 @@ func (s *Store) open(part string, blob []byte, v any, aad ...string) error {
 func (s *Store) AppendViewRevision(r view.Revision) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var seq int64
-	if err := s.runtime.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM view_revisions`).Scan(&seq); err != nil {
-		return err
-	}
-	blob, err := s.seal(partViews, r, "view_revisions", strconv.FormatInt(seq, 10), "1")
-	if err != nil {
-		return err
-	}
-	_, err = s.runtime.Exec(`INSERT INTO view_revisions(seq, blob) VALUES(?,?)`, seq, blob)
-	return err
+	return s.appendIndexedViewRevisionLocked(r)
 }
 
 // LoadViewRevisions implements view.Store.
 func (s *Store) LoadViewRevisions() ([]view.Revision, error) {
-	rows, err := s.runtime.Query(`SELECT seq, blob FROM view_revisions ORDER BY seq`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []view.Revision
-	for rows.Next() {
-		var seq int64
-		var blob []byte
-		if err := rows.Scan(&seq, &blob); err != nil {
-			return nil, err
-		}
-		var r view.Revision
-		if err := s.open(partViews, blob, &r, "view_revisions", strconv.FormatInt(seq, 10), "1"); err != nil {
-			return nil, fmt.Errorf("view revision %d: %w", seq, err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadIndexedViewHistoryLocked()
 }
 
 // PutObservations stores an encrypted snapshot for one source.

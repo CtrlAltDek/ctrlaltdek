@@ -138,12 +138,12 @@ func (s *Store) CommitPolicy(r audit.Record, changes []audit.Change) (err error)
 		return err
 	}
 	for _, c := range changes {
-		if !slices.Contains([]string{"action", "grant", "connection-mode", "dispatch-claim", "processor-grant"}, c.Kind) || c.ID == "" {
+		if !slices.Contains([]string{"action", "grant", "connection-mode", "dispatch-claim", "processor-grant", "view-claim"}, c.Kind) || c.ID == "" {
 			return errors.New("store: invalid policy slot")
 		}
 		key := s.keys[partPolicy].Blind(c.Kind, c.ID)
 		if c.After == nil {
-			if c.Kind != "connection-mode" {
+			if c.Kind != "connection-mode" && c.Kind != "processor-grant" && c.Kind != "view-claim" {
 				return errConflict
 			}
 			if err := s.checkVersion(tx, c.Kind, key, c.Before); err != nil {
@@ -161,7 +161,7 @@ func (s *Store) CommitPolicy(r audit.Record, changes []audit.Change) (err error)
 			}
 			continue
 		}
-		if c.Kind == "dispatch-claim" {
+		if c.Kind == "dispatch-claim" || c.Kind == "view-claim" {
 			return errConflict
 		}
 		if err := s.checkVersion(tx, c.Kind, key, c.Before); err != nil {
