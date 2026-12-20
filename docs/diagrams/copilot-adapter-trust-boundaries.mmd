@@ -3,8 +3,10 @@ flowchart TB
         SRC["Authorized source projection"]
         POLICY["Policy, consent, transfer budgets"]
         VAULT["Vault: app secret + refresh token"]
-        WORKER["Agent worker: no network or credentials"]
         VALIDATOR["Result validation and audit"]
+    end
+    subgraph TWORKER["Untrusted zero-egress worker boundary"]
+        WORKER["Agent worker: no network or credentials"]
     end
     subgraph TADAPTER["Separate credential-bearing adapter boundary"]
         IPC["Provider-neutral typed IPC"]
@@ -17,12 +19,13 @@ flowchart TB
     end
     DOWNSTREAM["Auto-selected downstream processor"]
 
-    SRC --> POLICY --> WORKER
-    WORKER <-->|"bounded request / response"| IPC
+    SRC --> POLICY
+    WORKER -->|"untrusted job proposal"| POLICY
+    POLICY -->|"broker-authorized projection"| IPC
     IPC <--> SDK
     VAULT -->|"access token only; raw token enters adapter"| SDK
     SDK --> TMP
-    SDK -->|"only permitted socket"| GUARD
-    GUARD -->|"approved operation and destination"| COPILOT
+    SDK -->|"native auth/discovery/inference/telemetry"| GUARD
+    GUARD -->|"named destination; operations may be opaque"| COPILOT
     COPILOT -. "service may route after transfer" .-> DOWNSTREAM
     SDK -->|"untrusted result and optional attribution"| VALIDATOR

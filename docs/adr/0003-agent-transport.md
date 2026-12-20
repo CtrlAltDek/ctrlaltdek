@@ -1,9 +1,14 @@
 # ADR 0003 — Agent transport and the Copilot adapter
 
 Status: **accepted for the simulated adapter only** (December 2026).
-**Proposed isolated provider-adapter research**, 19 December 2026. Live transport
-remains disabled. This does not approve real credentials, an OAuth application,
-billing, deployment changes or live tests.
+**Accepted target decision: trusted, isolated provider adapter**, 20 December
+2026. Experimental protocol, launcher, channel and OAuth pieces exist, but the
+production target is not integrated or enabled and live transport remains
+disabled. The existing hash-bound Apex live-use acceptance authorizes only the
+previously described trial of at most five synthetic, non-sensitive live
+requests after applicable gates; it does not approve those gates or any broader
+live test now. This does not approve real credentials, an OAuth application,
+billing, deployment changes or redistribution beyond that historical acceptance.
 
 ## Context
 
@@ -140,7 +145,7 @@ owned buffers where possible, and treat memory erasure as unproven in Go and
 the runtime. A compromised adapter can use or disclose the token until
 revocation/expiry, subject to GitHub's actual token permissions.
 
-## Proposed provider-neutral boundary
+## Accepted provider-neutral target boundary
 
 Do not turn the existing zero-egress agent worker into the provider runtime.
 The broker authorizes and projects the complete transfer; a zero-egress worker
@@ -159,8 +164,10 @@ flowchart LR
     subgraph B["Trusted broker boundary"]
         P["Policy, consent, classification"]
         V["Vault and token lifecycle"]
-        W["Agent worker: zero egress, no credentials"]
         R["Result validation and audit"]
+    end
+    subgraph W["Untrusted zero-egress agent worker"]
+        J["Typed job proposal / bounded orchestration"]
     end
     subgraph A["Credential-bearing provider-adapter boundary"]
         S["Provider-neutral typed IPC"]
@@ -170,13 +177,13 @@ flowchart LR
     E["Broker-controlled egress enforcement"]
     G["GitHub Copilot services"]
     M["Auto-selected downstream processor (may be unknown)"]
-    P -->|"authorized projection"| W
-    W <-->|"bounded request / response"| S
+    J -->|"untrusted job proposal"| P
+    P -->|"broker-authorized projection"| S
     S <--> C
     V -->|"session token callback; raw token crosses boundary"| C
     C --> F
     C -->|"all sockets must be kernel-confined to this path"| E
-    E -->|"operation and destination policy"| G
+    E -->|"named destinations only; native operations may be opaque"| G
     G -. "possible downstream processing" .-> M
     C -->|"untrusted result + optional usage/attribution"| R
     R --> P
@@ -189,9 +196,27 @@ CONNECT can establish destination reachability but cannot identify encrypted
 HTTP operations or inspect transferred data. Inference callbacks can inspect
 their own request bodies; they do not prove that authentication, catalog,
 telemetry or other traffic follows the same data policy. If required operation
-or data-transfer controls cannot be enforced without TLS inspection, deny the
-route or obtain explicit policy approval for that limitation—do not claim
-complete mediation.
+or data-transfer controls are part of a deployment's requirement, lack of TLS
+inspection or callback coverage must block that operation. Separately, the
+accepted destination-only decision may rely on disclosed opaque native traffic
+plus explicit informed trust; it must not describe destination confinement as
+operation-level mediation.
+
+The accepted boundary is deliberately asymmetric. The broker is trusted
+authority for custody and policy. The zero-egress worker is not a provider
+credential holder and must never receive the session token or network. The
+credential-bearing adapter is a trusted runtime boundary: compromise can use
+the delivered token until expiration or revocation and can send or disclose
+opaque native authentication, refresh, discovery, inference or telemetry traffic
+to permitted destinations. Destination-only egress is weaker than operation
+mediation: it can prevent arbitrary destinations, but it cannot by itself prove
+that an allowed provider call was a permitted operation or that encrypted native
+traffic carried only approved data. Auto/downstream processor routing is
+provider-side and unknown unless a specific verified grant permits it.
+The target accepts destination-level controls and explicit informed trust for
+disclosed opaque native traffic. It does not make operation-semantic mediation
+a prerequisite for every opaque native path; the operator must see and accept
+the remaining limitation and downstream unknowns.
 
 Separate source diagrams are maintained in
 [architecture](../diagrams/copilot-adapter-architecture.mmd) and
@@ -307,7 +332,17 @@ documented bounded API that meets the contract. For an SDK-based candidate:
 
 ## Consequences
 
-An unsupported worker disables only that profile. Apply the
+A broker compromise subverts credentials, policy, transfer authority and audit.
+A worker compromise is contained by zero egress and absence of credentials, but
+it can still alter or withhold authorized messages. An adapter compromise is
+more severe: it holds the raw short-lived token and SDK/CLI state, can reuse
+that token or disclose it through allowed destinations, and can make native
+opaque traffic or runtime persistence outside broker policy. Destination
+confinement limits destinations, not adapter or provider behavior inside an
+approved destination. Downstream provider processing, retention and recall
+remain outside broker control.
+
+An unsupported or unapproved target disables only that profile. Apply the
 [capability gates](../THREAT-MODEL.md#capability-gates) before any live claim.
 The [personalised Dek](../../ROADMAP.md) needs one verified agent route, not
 Copilot, a model key or a specific operating system.
