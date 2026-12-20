@@ -5,8 +5,8 @@ Status: **accepted for the simulated adapter only** (December 2026).
 2026. Experimental protocol, launcher, channel and OAuth pieces exist, but the
 production target is not integrated or enabled and live transport remains
 disabled. The existing hash-bound Apex live-use acceptance authorizes only the
-previously described trial of at most five synthetic, non-sensitive live
-requests after applicable gates; it does not approve those gates or any broader
+previously described trial of at most five broker-authorized inference
+submissions with synthetic, non-sensitive data after applicable gates; it does not approve those gates or any broader
 live test now. This does not approve real credentials, an OAuth application,
 billing, deployment changes or redistribution beyond that historical acceptance.
 
@@ -77,8 +77,10 @@ hash-bound executable on Apex. This permits live use only after the applicable
 security and operational gates are satisfied; it does not establish signed
 source-to-binary provenance, approve redistribution, or waive containment,
 credential custody, transfer authorization or audit requirements. The
-previously authorized live test remains limited to at most five requests
-using synthetic, non-sensitive data.
+previously authorized live test remains limited to at most five broker-authorized
+inference submissions using synthetic, non-sensitive data. Native provider
+retries and other API calls are not counted as separate broker submissions;
+the ceiling does not bound provider calls or charges.
 
 The SDK offers `ModeEmpty`, session-scoped `GitHubTokenProvider`, experimental
 `NetworkConfig` callbacks with `NetworkScopeRuntime`, and a
@@ -308,7 +310,43 @@ execute the CLI, or connect this executor to the application.
    user authentication, a real inference request, source transfer or spending.
    Before that gate, the live Copilot runner stays disabled.
 
-### Proposed live subscription integration plan and release gates
+### Current milestone: Apex live trial
+
+The following distinguishes the limited trial from general release. It does
+not authorize a live test or describe currently completed integration.
+
+- **Every live submission:** broker-controlled source selection, consent,
+  exact transfer authorization and durable pre-dispatch audit; a separately
+  isolated unprivileged adapter with bounded resources, no ambient credentials
+  or unauthorized host access, independently enforced provider-specific
+  managed egress without direct fallback, disabled tools and actions, and
+  bounded cleanup. Outputs remain untrusted. Opaque native traffic is a
+  documented provider trust assumption, not operation-level visibility.
+- **Apex trial:** use only the accepted hash-bound executable and synthetic,
+  non-sensitive inputs, with at most five broker-authorized submissions.
+  Complete a disconnected actual-runtime integration test and independently
+  verify the Apex containment and cleanup used for the trial. Obtain remaining
+  operator approvals for credentials, privileged host operations, provider
+  traffic and possible charges. Gaia is not a prerequisite for Apex.
+- **General availability and enterprise use:** independently assess supported
+  platforms, native credential recovery and rollback, crashes, endpoint
+  compatibility, proxy authentication, security review and operational
+  support before claiming production readiness. An enterprise requirement
+  for operation-level inspection needs its own enforcement; destination
+  restrictions alone do not provide it.
+
+The existing explicitly unlocked local vault encrypts its contents, but cannot
+prove freshness after rollback or an ambiguous write across restart. More
+fundamentally, the repository currently requires OS-keychain custody for native
+brokers; local-file credential custody is not an approved substitute for this
+trial. The experimental native lifecycle is available for integration, subject
+to the actual host and broker authorization checks.
+
+### Historical proposed live subscription gates
+
+The following earlier proposal is retained as research evidence. Its ordering
+and operation-level mediation assumptions do not supersede the current
+milestone above or the accepted trusted-adapter boundary.
 
 | Gate | Required evidence before proceeding | Deny/stop condition |
 |---|---|---|
