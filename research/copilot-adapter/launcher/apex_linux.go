@@ -98,6 +98,13 @@ func InspectApexProcess(pid int, uid uint32) error {
 	}
 	defer unix.Close(pidfd)
 	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	return inspectApexProcess(proc, uid, pidfd)
+}
+
+func inspectApexProcess(proc string, uid uint32, pidfd int) error {
+	if err := apexProcessAlive(pidfd); err != nil {
+		return err
+	}
 	status, err := readApexProc(filepath.Join(proc, "status"))
 	if err != nil {
 		return err
@@ -123,11 +130,7 @@ func InspectApexProcess(pid int, uid uint32) error {
 	if err := validateApexInterfaces(devices); err != nil {
 		return err
 	}
-	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
-	if n, err := unix.Poll(fds, 0); err != nil || n != 0 {
-		return errors.New("process exited or its identity could not be verified")
-	}
-	return nil
+	return apexProcessAlive(pidfd)
 }
 
 func readApexProc(path string) (string, error) {
