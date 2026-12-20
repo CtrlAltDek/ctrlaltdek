@@ -67,6 +67,14 @@ does not establish signed source-to-binary provenance or approve production,
 redistribution, live inference, real credentials or network access. All
 independently enforced sandbox and resource requirements remain mandatory.
 
+On 20 December 2026 the operator subsequently accepted live use of this same
+hash-bound executable on Apex. This permits live use only after the applicable
+security and operational gates are satisfied; it does not establish signed
+source-to-binary provenance, approve redistribution, or waive containment,
+credential custody, transfer authorization or audit requirements. The
+previously authorized live test remains limited to at most five requests
+using synthetic, non-sensitive data.
+
 The SDK offers `ModeEmpty`, session-scoped `GitHubTokenProvider`, experimental
 `NetworkConfig` callbacks with `NetworkScopeRuntime`, and a
 `CopilotRequestHandler` for inference HTTP/SSE/WebSocket. Auto is selected with
