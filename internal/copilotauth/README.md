@@ -5,6 +5,23 @@ device-flow transport but provides no agent adapter, policy, consent, UI, app
 registration or entitlement verification. Tests use synthetic in-memory HTTP
 routes only and cannot establish upstream compatibility.
 
+## Fine-grained token trial path
+
+The credential manager also accepts an explicitly provisioned fine-grained
+personal access token, without creating an OAuth app. The broker verifies the
+numeric GitHub subject through its fixed identity route and stores the token
+in the selected vault. The operator supplies its expiry; GitHub's identity
+response does not verify that expiry or the token's complete permissions.
+The operator must explicitly accept this limitation and use a dedicated
+expiring token without repository write permissions. A compromised trusted
+adapter can use the token at approved destinations until expiry or revocation.
+
+This credential cannot refresh. The manager refuses it when an hour or less
+remains; replacement requires independent revocation and a fresh acquisition.
+Revocation must be performed in GitHub and then acknowledged locally. The
+terminal provisioning flow, broker route, durable consent disclosure and
+live application are not yet wired; no token has been collected or tested.
+
 ## Documented upstream behavior
 
 - The [Copilot SDK authentication guide](https://github.com/microsoft/copilot-sdk/blob/main/docs/auth/authenticate.md)

@@ -390,7 +390,11 @@ func (p *GitHubDeviceProvider) tokens(ctx context.Context, m map[string]json.Raw
 }
 
 func (p *GitHubDeviceProvider) identity(ctx context.Context, access Secret) (string, error) {
-	status, body, err := request(ctx, p.routes.Identity, http.MethodGet, identityURL, "", nil, func(r *http.Request) {
+	return githubIdentity(ctx, p.routes.Identity, access)
+}
+
+func githubIdentity(ctx context.Context, route http.RoundTripper, access Secret) (string, error) {
+	status, body, err := request(ctx, route, http.MethodGet, identityURL, "", nil, func(r *http.Request) {
 		r.Header.Set("Authorization", "Bearer "+string(access))
 		r.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	})

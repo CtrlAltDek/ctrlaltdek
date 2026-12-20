@@ -1,7 +1,9 @@
 package providerproxy
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
@@ -12,11 +14,154 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
 )
 
 const testDestination = "api.provider.com:443"
+
+func TestApexDirectGitHubTLS(t *testing.T) {
+	if os.Getenv("CAD_TEST_APEX_DIRECT") != "1" {
+		t.Skip("explicit Apex direct-route check only")
+	}
+	b, err := New(Config{Direct: true, AllowedDestinations: []string{"api.github.com:443"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	stream, peer := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- b.Serve(ctx, stream, "api.github.com:443") }()
+	conn := tls.Client(peer, &tls.Config{ServerName: "api.github.com", MinVersion: tls.VersionTLS12})
+	if err := conn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		t.Fatalf("direct TLS handshake: %v", err)
+	}
+	if _, err := fmt.Fprint(conn, "HEAD /user HTTP/1.1\r\nHost: api.github.com\r\nUser-Agent: CtrlAltDek\r\nConnection: close\r\n\r\n"); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodHead})
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	conn.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("verified TLS to api.github.com; unauthenticated HEAD status %d", resp.StatusCode)
+}
+
+func clearProxyEnvironment(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(name, "")
+	}
+}
+
+func TestDirectRouteRequiresExplicitSafeConfiguration(t *testing.T) {
+	clearProxyEnvironment(t)
+	for _, cfg := range []Config{
+		{},
+		{Direct: true},
+		{Direct: true, AllowedDestinations: []string{"api.provider.com:80"}},
+		{Direct: true, AllowedDestinations: []string{"8.8.8.8:443"}},
+		{Direct: true, AllowedDestinations: []string{testDestination}, ProxyURL: "https://proxy.provider.com:443"},
+	} {
+		if _, err := New(cfg); err == nil {
+			t.Fatalf("accepted unsafe direct configuration: %+v", cfg)
+		}
+	}
+	t.Setenv("HTTPS_PROXY", "http://proxy.provider.com:8080")
+	if _, err := New(Config{Direct: true, AllowedDestinations: []string{testDestination}}); !errors.Is(err, netguard.ErrProxyConfigured) {
+		t.Fatalf("direct route bypassed configured proxy: %v", err)
+	}
+}
+
+func TestDirectRouteAllowsOnlyRegisteredDestination(t *testing.T) {
+	clearProxyEnvironment(t)
+	b, err := New(Config{Direct: true, AllowedDestinations: []string{testDestination}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connected := make(chan string, 1)
+	b.directDial = func(_ context.Context, destination string) (net.Conn, error) {
+		connected <- destination
+		conn, upstream := net.Pipe()
+		go func() {
+			defer upstream.Close()
+			_, _ = io.Copy(upstream, upstream)
+		}()
+		return conn, nil
+	}
+	denied, deniedPeer := net.Pipe()
+	defer deniedPeer.Close()
+	if err := b.Serve(context.Background(), denied, "other.provider.com:443"); !errors.Is(err, ErrDestinationDenied) {
+		t.Fatalf("unregistered destination: %v", err)
+	}
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- b.ServeWithReady(ctx, stream, testDestination, func(context.Context) error {
+			close(ready)
+			return nil
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("direct tunnel failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("direct tunnel timed out")
+	}
+	if destination := <-connected; destination != testDestination {
+		t.Fatalf("unexpected destination %q", destination)
+	}
+	if _, err := peer.Write([]byte("synthetic")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len("synthetic"))
+	if _, err := io.ReadFull(peer, got); err != nil || string(got) != "synthetic" {
+		t.Fatalf("tunnel bytes: %q, %v", got, err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled tunnel: %v", err)
+	}
+}
+
+func TestDirectRouteBlocksPrivateAddressesAndNewProxy(t *testing.T) {
+	clearProxyEnvironment(t)
+	b, err := New(Config{Direct: true, AllowedDestinations: []string{testDestination}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"127.0.0.1:443", "169.254.169.254:443", "[::1]:443"} {
+		conn, err := b.dialDirect(context.Background(), addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(err, ErrPrivateAddress) {
+			t.Fatalf("private address %s: %v", addr, err)
+		}
+	}
+	t.Setenv("ALL_PROXY", "http://proxy.provider.com:8080")
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	if err := b.Serve(context.Background(), stream, testDestination); !errors.Is(err, netguard.ErrProxyConfigured) {
+		t.Fatalf("direct route bypassed new proxy: %v", err)
+	}
+}
 
 func TestHTTPSProxyBasicAuthentication(t *testing.T) {
 	const encoded = "Basic " + "b3BlcmF0b3I6c3ludGhldGlj"

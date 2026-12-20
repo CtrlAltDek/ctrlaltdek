@@ -35,7 +35,8 @@ func (Secret) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTED]"`), nil
 func (Secret) Format(f fmt.State, _ rune)   { _, _ = io.WriteString(f, "[REDACTED]") }
 
 // Tokens are issued by trusted broker code. Subject is the stable GitHub user
-// ID verified using the issued access token; Scopes are actually granted.
+// ID verified using the access token. Scopes are verified for OAuth; nil means
+// the fine-grained token's permissions are not independently verified.
 type Tokens struct {
 	Access, Refresh Secret
 	Subject         string
@@ -209,9 +210,15 @@ func New(v vault.Vault, p Provider, b Binding) (*Manager, error) {
 			return nil, ErrInvalid
 		}
 	}
+	if gh, ok := p.(*GitHubFineGrainedProvider); ok {
+		if b.ClientID != FineGrainedClientID || gh.subject != b.Subject {
+			return nil, ErrInvalid
+		}
+	}
 	switch x := v.(type) {
 	case *vault.Local:
-		if x == nil || string(x.ProfileID()) != b.Profile {
+		if _, nonRefreshable := p.(interface{ nonRefreshable() }); nonRefreshable ||
+			x == nil || string(x.ProfileID()) != b.Profile {
 			return nil, ErrInvalid
 		}
 	case *vault.Fixture:
@@ -317,10 +324,20 @@ func (m *Manager) put(ctx context.Context, r record) error {
 
 func (m *Manager) valid(t Tokens) bool {
 	now := m.now()
-	return t.Subject == m.binding.Subject && t.Scopes != nil && len(t.Scopes) == 0 &&
-		len(t.Access) > 0 && len(t.Access) <= 8192 && len(t.Refresh) > 0 && len(t.Refresh) <= 8192 &&
-		!t.Expires.IsZero() && t.Expires.After(now.Add(time.Hour)) &&
-		!t.RefreshExpires.IsZero() && t.RefreshExpires.After(now)
+	if t.Subject != m.binding.Subject || len(t.Access) == 0 || len(t.Access) > 8192 ||
+		t.Expires.IsZero() || !t.Expires.After(now.Add(time.Hour)) {
+		return false
+	}
+	if m.nonRefreshable() {
+		return t.Scopes == nil && len(t.Refresh) == 0 && t.RefreshExpires.IsZero()
+	}
+	return t.Scopes != nil && len(t.Scopes) == 0 && len(t.Refresh) > 0 &&
+		len(t.Refresh) <= 8192 && !t.RefreshExpires.IsZero() && t.RefreshExpires.After(now)
+}
+
+func (m *Manager) nonRefreshable() bool {
+	_, ok := m.provider.(interface{ nonRefreshable() })
+	return ok
 }
 
 func zero(t *Tokens)        { clear(t.Access); clear(t.Refresh) }
@@ -417,7 +434,22 @@ func (m *Manager) withCurrent(ctx context.Context, use func(record) error) error
 	if err != nil {
 		return ErrUnavailable
 	}
-	if r.State != "active" || len(r.Access) == 0 || len(r.Refresh) == 0 || !r.RefreshExpires.After(m.now()) {
+	if r.State != "active" || len(r.Access) == 0 {
+		return ErrUnavailable
+	}
+	if m.nonRefreshable() {
+		if len(r.Refresh) != 0 || !r.RefreshExpires.IsZero() || !r.Expires.After(m.now().Add(time.Hour)) {
+			return ErrUnavailable
+		}
+		if ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		if err := use(r); err != nil {
+			return ErrProvider
+		}
+		return nil
+	}
+	if len(r.Refresh) == 0 || !r.RefreshExpires.After(m.now()) {
 		return ErrUnavailable
 	}
 	if !r.Expires.After(m.now().Add(time.Hour)) {
@@ -464,8 +496,11 @@ func (m *Manager) WithBoundAccess(ctx context.Context, generation string, use fu
 	r, err := m.get(ctx)
 	defer clearRecord(&r)
 	if err != nil || r.State != "active" || r.Generation != generation ||
-		len(r.Access) == 0 || len(r.Refresh) == 0 || ctx.Err() != nil ||
-		!r.Expires.After(m.now().Add(time.Hour)) || !r.RefreshExpires.After(m.now()) {
+		len(r.Access) == 0 || ctx.Err() != nil || !r.Expires.After(m.now().Add(time.Hour)) {
+		return ErrUnavailable
+	}
+	if m.nonRefreshable() && (len(r.Refresh) != 0 || !r.RefreshExpires.IsZero()) ||
+		!m.nonRefreshable() && (len(r.Refresh) == 0 || !r.RefreshExpires.After(m.now())) {
 		return ErrUnavailable
 	}
 	if err := use(Secret(r.Access), r.Expires); err != nil {

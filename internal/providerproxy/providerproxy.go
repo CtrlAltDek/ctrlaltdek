@@ -1,7 +1,6 @@
-// Package providerproxy carries an already-established private adapter stream
-// through one explicitly configured HTTPS CONNECT proxy. The adapter does not
-// choose the destination: Serve receives a trusted, registered host:port from
-// broker code and forwards the stream without inspecting or terminating its TLS.
+// Package providerproxy carries a private adapter stream through a broker-owned
+// direct route or an explicitly configured HTTPS CONNECT proxy. It forwards
+// traffic only to registered destinations without terminating its TLS.
 package providerproxy
 
 import (
@@ -17,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
@@ -41,6 +41,7 @@ var (
 	ErrPrivateAddress    = errors.New("providerproxy: private destination is not allowed")
 	ErrCapacity          = errors.New("providerproxy: connection capacity reached")
 	ErrProxyUnavailable  = errors.New("providerproxy: configured proxy is unavailable")
+	ErrDirectUnavailable = errors.New("providerproxy: direct destination is unavailable")
 	ErrProxyTLS          = errors.New("providerproxy: proxy TLS verification failed")
 	ErrMalformedCONNECT  = errors.New("providerproxy: malformed CONNECT response")
 	ErrProxyRejected     = errors.New("providerproxy: proxy rejected CONNECT")
@@ -48,9 +49,13 @@ var (
 	ErrTunnelFailed      = errors.New("providerproxy: tunnel failed")
 )
 
-// Config is broker-owned configuration. ProxyAddresses are literal addresses
-// for ProxyURL's host and avoid all runtime DNS. ProxyRoots must be an explicitly
-// supplied trust pool; no default roots or environment proxy settings are used.
+// Config is broker-owned configuration. Direct explicitly selects a personal
+// broker-mediated direct route. It cannot be combined with proxy settings and
+// refuses to bypass an environment proxy. Direct destinations must be named
+// hosts on port 443; each resolved address is checked at dial time.
+//
+// Otherwise ProxyAddresses are literal addresses for ProxyURL's host and avoid
+// runtime DNS. ProxyRoots must be an explicitly supplied trust pool.
 //
 // AllowedDestinations contains exact canonical host:port values. Hostnames are
 // sent only in CONNECT requests to the configured proxy. The proxy must itself
@@ -58,6 +63,7 @@ var (
 // only after that policy has been verified. This package cannot validate DNS
 // performed by the proxy.
 type Config struct {
+	Direct                          bool
 	ProxyURL                        string
 	ProxyAddresses                  []netip.Addr
 	ProxyRoots                      *x509.CertPool
@@ -77,6 +83,8 @@ type Config struct {
 
 // Broker owns the immutable trusted route and its bounded connection capacity.
 type Broker struct {
+	direct         bool
+	directDial     func(context.Context, string) (net.Conn, error)
 	proxyURL       *url.URL
 	proxyPort      string
 	proxyAddresses []netip.Addr
@@ -89,14 +97,28 @@ type Broker struct {
 	active         chan struct{}
 }
 
-// New validates trusted proxy routing and exact destination configuration.
-// Direct provider connections are intentionally not supported.
+// New validates an explicitly selected route and exact destination configuration.
 func New(cfg Config) (*Broker, error) {
-	proxyURL, proxyPort, err := parseProxyURL(cfg.ProxyURL)
-	if err != nil || cfg.ProxyRoots == nil || cfg.ProxyRoots.Equal(x509.NewCertPool()) ||
-		!cfg.ProxyEnforcesPublicDestinations || len(cfg.ProxyAddresses) == 0 ||
-		len(cfg.ProxyAddresses) > maxProxyAddresses || len(cfg.AllowedDestinations) == 0 ||
-		len(cfg.AllowedDestinations) > 256 {
+	var proxyURL *url.URL
+	var proxyPort string
+	if cfg.Direct {
+		if cfg.ProxyURL != "" || len(cfg.ProxyAddresses) != 0 || cfg.ProxyRoots != nil ||
+			cfg.ProxyEnforcesPublicDestinations || cfg.ProxyAuthorization != nil {
+			return nil, ErrInvalidConfig
+		}
+		if netguard.ProxyConfigured() {
+			return nil, netguard.ErrProxyConfigured
+		}
+	} else {
+		var err error
+		proxyURL, proxyPort, err = parseProxyURL(cfg.ProxyURL)
+		if err != nil || cfg.ProxyRoots == nil || cfg.ProxyRoots.Equal(x509.NewCertPool()) ||
+			!cfg.ProxyEnforcesPublicDestinations || len(cfg.ProxyAddresses) == 0 ||
+			len(cfg.ProxyAddresses) > maxProxyAddresses {
+			return nil, ErrInvalidConfig
+		}
+	}
+	if len(cfg.AllowedDestinations) == 0 || len(cfg.AllowedDestinations) > 256 {
 		return nil, ErrInvalidConfig
 	}
 
@@ -145,36 +167,49 @@ func New(cfg Config) (*Broker, error) {
 		if err != nil {
 			return nil, err
 		}
+		if cfg.Direct {
+			host, port, _ := net.SplitHostPort(canonical)
+			if port != "443" {
+				return nil, ErrInvalidConfig
+			}
+			if _, err := netip.ParseAddr(host); err == nil {
+				return nil, ErrInvalidConfig
+			}
+		}
 		if _, exists := destinations[canonical]; exists {
 			return nil, ErrInvalidConfig
 		}
 		destinations[canonical] = struct{}{}
 	}
 
-	return &Broker{
+	b := &Broker{
+		direct:         cfg.Direct,
 		proxyURL:       proxyURL,
 		proxyPort:      proxyPort,
 		proxyAddresses: addresses,
-		roots:          cfg.ProxyRoots.Clone(),
 		proxyAuth:      cfg.ProxyAuthorization,
 		destinations:   destinations,
 		maxBytes:       cfg.MaxBytesPerDirection,
 		timeout:        cfg.Timeout,
 		dialTimeout:    cfg.DialTimeout,
 		active:         make(chan struct{}, cfg.MaxConnections),
-	}, nil
+	}
+	if cfg.Direct {
+		b.directDial = b.dialDirect
+	} else {
+		b.roots = cfg.ProxyRoots.Clone()
+	}
+	return b, nil
 }
 
-// Serve carries stream bytes through an HTTPS CONNECT tunnel to destination.
-// destination must be selected by trusted broker code, never read from adapter
-// input. The private stream is closed on return. No TLS on that stream is
-// inspected or decrypted.
+// Serve carries stream bytes to an exact broker-registered destination.
+// The private stream is closed on return. TLS on the stream is not inspected.
 func (b *Broker) Serve(ctx context.Context, stream net.Conn, destination string) error {
 	return b.ServeWithReady(ctx, stream, destination, nil)
 }
 
-// ServeWithReady is Serve with a broker-side notification after the proxy has
-// accepted CONNECT and before stream bytes begin flowing. A private relay may
+// ServeWithReady notifies broker code after the route is established and
+// before stream bytes begin flowing. A private relay may
 // use ready to acknowledge its own client-side CONNECT. The callback is trusted
 // broker code and must honor ctx; it is not invoked for rejected tunnels.
 func (b *Broker) ServeWithReady(ctx context.Context, stream net.Conn, destination string, ready func(context.Context) error) error {
@@ -209,6 +244,37 @@ func (b *Broker) ServeWithReady(ctx context.Context, stream net.Conn, destinatio
 	}
 	stopClose := context.AfterFunc(tunnelCtx, func() { _ = stream.Close() })
 	defer stopClose()
+
+	if b.direct {
+		if netguard.ProxyConfigured() {
+			return netguard.ErrProxyConfigured
+		}
+		conn, err := b.directDial(tunnelCtx, canonical)
+		if err != nil {
+			if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+				return ctxErr
+			}
+			return ErrDirectUnavailable
+		}
+		defer conn.Close()
+		stopCloseDirect := context.AfterFunc(tunnelCtx, func() {
+			_ = stream.Close()
+			_ = conn.Close()
+		})
+		defer stopCloseDirect()
+		if ok {
+			_ = conn.SetDeadline(deadline)
+		}
+		if ready != nil {
+			if err := ready(tunnelCtx); err != nil {
+				if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+					return ctxErr
+				}
+				return ErrTunnelFailed
+			}
+		}
+		return bridge(tunnelCtx, stream, conn, b.maxBytes)
+	}
 
 	proxyConn, err := b.dialProxy(tunnelCtx)
 	if err != nil {
@@ -280,6 +346,20 @@ func (b *Broker) ServeWithReady(ctx context.Context, stream net.Conn, destinatio
 
 	tunnel := &bufferedConn{Conn: proxyTLS, reader: reader}
 	return bridge(tunnelCtx, stream, tunnel, b.maxBytes)
+}
+
+func (b *Broker) dialDirect(ctx context.Context, destination string) (net.Conn, error) {
+	dialer := net.Dialer{
+		Timeout: b.dialTimeout,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			peer, err := netip.ParseAddrPort(address)
+			if err != nil || !netguard.PublicAddr(peer.Addr()) {
+				return ErrPrivateAddress
+			}
+			return nil
+		},
+	}
+	return dialer.DialContext(ctx, "tcp", destination)
 }
 
 func contextError(ctx context.Context) error {

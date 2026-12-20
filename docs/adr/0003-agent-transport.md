@@ -312,6 +312,27 @@ execute the CLI, or connect this executor to the application.
 
 ### Current milestone: Apex live trial
 
+**Personal direct route, 20 December 2026:** The operator authorized
+broker-mediated direct provider egress for personal deployments without an
+external CONNECT proxy. The broker may use the explicitly selected direct
+route only for exact approved provider hostnames on port 443, with public-only
+dial-time address checks and no fallback when an environment proxy is
+configured. The worker remains zero-egress and the isolated provider adapter
+must use the broker relay. Enterprise deployments may select the existing
+managed HTTPS CONNECT proxy; a proxy failure must never fall back to direct.
+This destination-only route does not itself verify the tunneled TLS, HTTP
+operation, payload or final virtual host. The direct transport component is
+implemented but is not yet wired to live inference.
+
+**Personal credential choice:** The operator selected a dedicated expiring
+fine-grained GitHub token instead of registering an OAuth application, and
+accepted that the broker cannot independently verify its complete permissions
+or asserted expiry from the identity response. The token must have no
+repository write permissions. The trusted adapter receives the token and may
+use it for opaque traffic at approved destinations until expiry or revocation.
+The credential-manager support is not yet wired to an operator provisioning
+flow or live application; subscription compatibility has not been tested.
+
 The following distinguishes the limited trial from general release. It does
 not authorize a live test or describe currently completed integration.
 
