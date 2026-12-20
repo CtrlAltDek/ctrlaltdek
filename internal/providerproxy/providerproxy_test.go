@@ -109,6 +109,35 @@ func TestHTTPSProxyRejectsInvalidOrUnavailableCredentials(t *testing.T) {
 	}
 }
 
+func TestHTTPSProxyRejectsAuthenticationWithoutFallback(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="synthetic"`)
+		http.Error(w, "untrusted proxy detail", http.StatusProxyAuthRequired)
+	})
+	cfg := testConfig(server, testDestination)
+	credential := []byte("Basic b3BlcmF0b3I6c3ludGhldGlj")
+	cfg.ProxyAuthorization = func(context.Context) ([]byte, error) { return credential, nil }
+	broker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	ready := false
+	err = broker.ServeWithReady(context.Background(), stream, testDestination, func(context.Context) error {
+		ready = true
+		return nil
+	})
+	if !errors.Is(err, ErrProxyRejected) || ready {
+		t.Fatalf("rejected authentication enabled a tunnel: %v", err)
+	}
+	for _, b := range credential {
+		if b != 0 {
+			t.Fatal("proxy credential retained after rejection")
+		}
+	}
+}
+
 func TestServeAllowsOnlyConfiguredDestinationAndPreservesBytes(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")

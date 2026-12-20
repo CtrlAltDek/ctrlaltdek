@@ -434,6 +434,11 @@ func readConnectResponse(r *bufio.Reader) (int, error) {
 		return 0, ErrMalformedCONNECT
 	}
 	status, _ := strconv.Atoi(parts[1])
+	// A rejected CONNECT is never forwarded or retried. Do not interpret its
+	// body or headers as an established tunnel.
+	if status != 200 {
+		return status, nil
+	}
 	contentLength := ""
 	for {
 		line, err := readHeaderLine(r, &total)
