@@ -1,0 +1,393 @@
+package providerproxy
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+const testDestination = "api.provider.com:443"
+
+func TestServeAllowsOnlyConfiguredDestinationAndPreservesBytes(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+	seen := make(chan string, 1)
+	server := startProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Host
+		echoTunnel(w)
+	})
+	broker := newBroker(t, server, testDestination)
+
+	deniedStream, deniedPeer := net.Pipe()
+	if err := broker.Serve(context.Background(), deniedStream, "other.provider.com:443"); !errors.Is(err, ErrDestinationDenied) {
+		t.Fatalf("unconfigured destination: got %v", err)
+	}
+	_ = deniedPeer.Close()
+
+	stream, peer := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	ready := make(chan struct{})
+	go func() {
+		done <- broker.ServeWithReady(ctx, stream, testDestination, func(context.Context) error {
+			close(ready)
+			return nil
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("tunnel ended before ready callback: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy did not establish tunnel")
+	}
+	if got := <-seen; got != testDestination {
+		t.Fatalf("proxy CONNECT target = %q, want %q", got, testDestination)
+	}
+	payload := []byte{0x16, 0x03, 0x03, 0x00, 0x05, 0x01, 0xfe, 0x00, 0x7f}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := peer.Write(payload)
+		writeDone <- err
+	}()
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(peer, got); err != nil {
+		t.Fatalf("read opaque tunnel bytes: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write opaque tunnel bytes: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("tunnel changed bytes: got %x, want %x", got, payload)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled tunnel returned %v", err)
+	}
+	_ = peer.Close()
+}
+
+func TestPrivateDestinationsAreRejected(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) { echoTunnel(w) })
+	broker := newBroker(t, server, testDestination)
+	for _, destination := range []string{
+		"127.0.0.1:443",
+		"10.2.3.4:443",
+		"[::1]:443",
+		"localhost:443",
+		"metadata.internal:443",
+	} {
+		stream, peer := net.Pipe()
+		err := broker.Serve(context.Background(), stream, destination)
+		_ = peer.Close()
+		if !errors.Is(err, ErrPrivateAddress) {
+			t.Errorf("%s: got %v, want private-address denial", destination, err)
+		}
+	}
+	if _, err := New(testConfig(server, "192.168.1.5:443")); !errors.Is(err, ErrPrivateAddress) {
+		t.Fatalf("private configured address: got %v", err)
+	}
+}
+
+func TestProxyFailureDoesNotFallBack(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) { echoTunnel(w) })
+	cfg := testConfig(server, testDestination)
+	server.Close()
+
+	broker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	err = broker.Serve(context.Background(), stream, testDestination)
+	if !errors.Is(err, ErrProxyUnavailable) {
+		t.Fatalf("failed proxy returned %v, want no-route failure", err)
+	}
+}
+
+func TestMalformedCONNECTIsRejected(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(rw, "not an HTTP response\r\n\r\n")
+		_ = rw.Flush()
+	})
+	broker := newBroker(t, server, testDestination)
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	err := broker.Serve(context.Background(), stream, testDestination)
+	if !errors.Is(err, ErrMalformedCONNECT) {
+		t.Fatalf("malformed CONNECT response returned %v", err)
+	}
+}
+
+func TestCancellationClosesTunnel(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		if rw.Flush() != nil {
+			return
+		}
+		entered <- struct{}{}
+		_, _ = io.Copy(io.Discard, rw.Reader)
+	})
+	broker := newBroker(t, server, testDestination)
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- broker.Serve(ctx, stream, testDestination) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("proxy did not establish CONNECT")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled tunnel returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled tunnel did not stop")
+	}
+}
+
+func TestCancellationWhileWaitingForCONNECT(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		entered <- struct{}{}
+		_, _ = io.Copy(io.Discard, rw.Reader)
+	})
+	broker := newBroker(t, server, testDestination)
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- broker.Serve(ctx, stream, testDestination) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("proxy did not receive CONNECT")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled CONNECT returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled CONNECT did not stop")
+	}
+}
+
+func TestConfiguredDurationLimit(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, rw.Reader)
+	})
+	cfg := testConfig(server, testDestination)
+	cfg.Timeout = 100 * time.Millisecond
+	broker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	err = broker.Serve(context.Background(), stream, testDestination)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("duration limit returned %v", err)
+	}
+}
+
+func TestByteAndConnectionLimits(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	received := make(chan []byte, 1)
+	server := startProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		if rw.Flush() != nil {
+			return
+		}
+		entered <- struct{}{}
+		data, _ := io.ReadAll(rw.Reader)
+		received <- data
+	})
+	cfg := testConfig(server, testDestination)
+	cfg.MaxConnections = 1
+	cfg.MaxBytesPerDirection = 4
+	broker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stream, peer := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- broker.Serve(ctx, stream, testDestination) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy did not establish CONNECT")
+	}
+
+	secondStream, secondPeer := net.Pipe()
+	if err := broker.Serve(context.Background(), secondStream, testDestination); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("over-capacity connection returned %v", err)
+	}
+	_ = secondPeer.Close()
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := peer.Write([]byte("12345"))
+		writeDone <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrByteLimit) {
+			t.Fatalf("byte limit returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("byte limit did not stop tunnel")
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write oversized payload: %v", err)
+	}
+	select {
+	case got := <-received:
+		if string(got) != "1234" {
+			t.Fatalf("proxy received %q, want first four bytes", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy did not observe bounded payload")
+	}
+	_ = peer.Close()
+}
+
+func TestConfigurationRequiresExplicitTrustAndProxyPolicy(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) { echoTunnel(w) })
+	cfg := testConfig(server, testDestination)
+	cfg.ProxyEnforcesPublicDestinations = false
+	if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("missing proxy destination policy returned %v", err)
+	}
+	cfg = testConfig(server, testDestination)
+	cfg.ProxyRoots = x509.NewCertPool()
+	if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("empty explicit roots returned %v", err)
+	}
+}
+
+func TestProxyTLSVerifiesConfiguredHost(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) { echoTunnel(w) })
+	cfg := testConfig(server, testDestination)
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ProxyURL = fmt.Sprintf("https://proxy.provider.example:%s", port)
+	broker, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, peer := net.Pipe()
+	defer peer.Close()
+	if err := broker.Serve(context.Background(), stream, testDestination); !errors.Is(err, ErrProxyTLS) {
+		t.Fatalf("untrusted proxy certificate returned %v", err)
+	}
+}
+
+func startProxy(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newBroker(t *testing.T, server *httptest.Server, destinations ...string) *Broker {
+	t.Helper()
+	broker, err := New(testConfig(server, destinations...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return broker
+}
+
+func testConfig(server *httptest.Server, destinations ...string) Config {
+	certPool := x509.NewCertPool()
+	certPool.AddCert(server.Certificate())
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	return Config{
+		ProxyURL:                        fmt.Sprintf("https://127.0.0.1:%s", port),
+		ProxyAddresses:                  []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		ProxyRoots:                      certPool,
+		AllowedDestinations:             destinations,
+		ProxyEnforcesPublicDestinations: true,
+	}
+}
+
+func echoTunnel(w http.ResponseWriter) {
+	conn, rw, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	if rw.Flush() != nil {
+		return
+	}
+	_, _ = io.Copy(conn, rw.Reader)
+}
+
+func TestDestinationMatchingIsExact(t *testing.T) {
+	server := startProxy(t, func(w http.ResponseWriter, _ *http.Request) { echoTunnel(w) })
+	broker := newBroker(t, server, testDestination)
+	for _, destination := range []string{
+		"api.provider.com:444",
+		"API.provider.com:443",
+		"api.provider.com:443/path",
+		"api.provider.com:0443",
+	} {
+		stream, peer := net.Pipe()
+		err := broker.Serve(context.Background(), stream, destination)
+		_ = peer.Close()
+		if !errors.Is(err, ErrDestinationDenied) && !errors.Is(err, ErrPrivateAddress) {
+			t.Errorf("%q was not rejected by local exact-match validation: %v", destination, err)
+		}
+	}
+}

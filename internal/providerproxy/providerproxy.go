@@ -1,0 +1,522 @@
+// Package providerproxy carries an already-established private adapter stream
+// through one explicitly configured HTTPS CONNECT proxy. The adapter does not
+// choose the destination: Serve receives a trusted, registered host:port from
+// broker code and forwards the stream without inspecting or terminating its TLS.
+package providerproxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
+)
+
+const (
+	defaultConnections       = 16
+	maxConnections           = 128
+	defaultBytesPerDirection = 8 << 20
+	maxBytesPerDirection     = 64 << 20
+	defaultTimeout           = 2 * time.Minute
+	maxTimeout               = 10 * time.Minute
+	defaultDialTimeout       = 5 * time.Second
+	maxDialTimeout           = 30 * time.Second
+	maxProxyAddresses        = 8
+	maxConnectHeaderBytes    = 16 << 10
+)
+
+var (
+	ErrInvalidConfig     = errors.New("providerproxy: invalid trusted configuration")
+	ErrDestinationDenied = errors.New("providerproxy: destination is not allowed")
+	ErrPrivateAddress    = errors.New("providerproxy: private destination is not allowed")
+	ErrCapacity          = errors.New("providerproxy: connection capacity reached")
+	ErrProxyUnavailable  = errors.New("providerproxy: configured proxy is unavailable")
+	ErrProxyTLS          = errors.New("providerproxy: proxy TLS verification failed")
+	ErrMalformedCONNECT  = errors.New("providerproxy: malformed CONNECT response")
+	ErrProxyRejected     = errors.New("providerproxy: proxy rejected CONNECT")
+	ErrByteLimit         = errors.New("providerproxy: byte limit exceeded")
+	ErrTunnelFailed      = errors.New("providerproxy: tunnel failed")
+)
+
+// Config is broker-owned configuration. ProxyAddresses are literal addresses
+// for ProxyURL's host and avoid all runtime DNS. ProxyRoots must be an explicit
+// trust pool; the system pool and environment proxy settings are never used.
+//
+// AllowedDestinations contains exact canonical host:port values. Hostnames are
+// sent only in CONNECT requests to the configured proxy. The proxy must itself
+// enforce public-only destination policy; set ProxyEnforcesPublicDestinations
+// only after that policy has been verified. This package cannot validate DNS
+// performed by the proxy.
+type Config struct {
+	ProxyURL                        string
+	ProxyAddresses                  []netip.Addr
+	ProxyRoots                      *x509.CertPool
+	AllowedDestinations             []string
+	ProxyEnforcesPublicDestinations bool
+
+	MaxConnections       int
+	MaxBytesPerDirection int64
+	Timeout              time.Duration
+	DialTimeout          time.Duration
+}
+
+// Broker owns the immutable trusted route and its bounded connection capacity.
+type Broker struct {
+	proxyURL       *url.URL
+	proxyPort      string
+	proxyAddresses []netip.Addr
+	roots          *x509.CertPool
+	destinations   map[string]struct{}
+	maxBytes       int64
+	timeout        time.Duration
+	dialTimeout    time.Duration
+	active         chan struct{}
+}
+
+// New validates trusted proxy routing and exact destination configuration.
+// Direct provider connections are intentionally not supported.
+func New(cfg Config) (*Broker, error) {
+	proxyURL, proxyPort, err := parseProxyURL(cfg.ProxyURL)
+	if err != nil || cfg.ProxyRoots == nil || len(cfg.ProxyRoots.Subjects()) == 0 ||
+		!cfg.ProxyEnforcesPublicDestinations || len(cfg.ProxyAddresses) == 0 ||
+		len(cfg.ProxyAddresses) > maxProxyAddresses || len(cfg.AllowedDestinations) == 0 ||
+		len(cfg.AllowedDestinations) > 256 {
+		return nil, ErrInvalidConfig
+	}
+
+	if cfg.MaxConnections == 0 {
+		cfg.MaxConnections = defaultConnections
+	}
+	if cfg.MaxConnections < 1 || cfg.MaxConnections > maxConnections {
+		return nil, ErrInvalidConfig
+	}
+	if cfg.MaxBytesPerDirection == 0 {
+		cfg.MaxBytesPerDirection = defaultBytesPerDirection
+	}
+	if cfg.MaxBytesPerDirection < 1 || cfg.MaxBytesPerDirection > maxBytesPerDirection {
+		return nil, ErrInvalidConfig
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = defaultTimeout
+	}
+	if cfg.Timeout <= 0 || cfg.Timeout > maxTimeout {
+		return nil, ErrInvalidConfig
+	}
+	if cfg.DialTimeout == 0 {
+		cfg.DialTimeout = defaultDialTimeout
+	}
+	if cfg.DialTimeout <= 0 || cfg.DialTimeout > maxDialTimeout {
+		return nil, ErrInvalidConfig
+	}
+
+	addresses := make([]netip.Addr, 0, len(cfg.ProxyAddresses))
+	seenAddresses := make(map[netip.Addr]struct{}, len(cfg.ProxyAddresses))
+	for _, address := range cfg.ProxyAddresses {
+		if !address.IsValid() || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
+			return nil, ErrInvalidConfig
+		}
+		address = address.Unmap()
+		if _, exists := seenAddresses[address]; exists {
+			return nil, ErrInvalidConfig
+		}
+		seenAddresses[address] = struct{}{}
+		addresses = append(addresses, address)
+	}
+
+	destinations := make(map[string]struct{}, len(cfg.AllowedDestinations))
+	for _, destination := range cfg.AllowedDestinations {
+		canonical, err := canonicalDestination(destination)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := destinations[canonical]; exists {
+			return nil, ErrInvalidConfig
+		}
+		destinations[canonical] = struct{}{}
+	}
+
+	return &Broker{
+		proxyURL:       proxyURL,
+		proxyPort:      proxyPort,
+		proxyAddresses: addresses,
+		roots:          cfg.ProxyRoots.Clone(),
+		destinations:   destinations,
+		maxBytes:       cfg.MaxBytesPerDirection,
+		timeout:        cfg.Timeout,
+		dialTimeout:    cfg.DialTimeout,
+		active:         make(chan struct{}, cfg.MaxConnections),
+	}, nil
+}
+
+// Serve carries stream bytes through an HTTPS CONNECT tunnel to destination.
+// destination must be selected by trusted broker code, never read from adapter
+// input. The private stream is closed on return. No TLS on that stream is
+// inspected or decrypted.
+func (b *Broker) Serve(ctx context.Context, stream net.Conn, destination string) error {
+	return b.ServeWithReady(ctx, stream, destination, nil)
+}
+
+// ServeWithReady is Serve with a broker-side notification after the proxy has
+// accepted CONNECT and before stream bytes begin flowing. A private relay may
+// use ready to acknowledge its own client-side CONNECT. The callback is trusted
+// broker code and must honor ctx; it is not invoked for rejected tunnels.
+func (b *Broker) ServeWithReady(ctx context.Context, stream net.Conn, destination string, ready func(context.Context) error) error {
+	if stream == nil {
+		return ErrDestinationDenied
+	}
+	defer stream.Close()
+	if b == nil || ctx == nil || ctx.Err() != nil {
+		return ErrDestinationDenied
+	}
+	canonical, err := canonicalDestination(destination)
+	if err != nil {
+		return err
+	}
+	if _, ok := b.destinations[canonical]; !ok {
+		return ErrDestinationDenied
+	}
+	select {
+	case b.active <- struct{}{}:
+		defer func() { <-b.active }()
+	default:
+		return ErrCapacity
+	}
+
+	tunnelCtx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+	deadline, ok := tunnelCtx.Deadline()
+	if ok {
+		if err := stream.SetDeadline(deadline); err != nil {
+			return ErrTunnelFailed
+		}
+	}
+	stopClose := context.AfterFunc(tunnelCtx, func() { _ = stream.Close() })
+	defer stopClose()
+
+	proxyConn, err := b.dialProxy(tunnelCtx)
+	if err != nil {
+		if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+			return ctxErr
+		}
+		return ErrProxyUnavailable
+	}
+	defer proxyConn.Close()
+	stopClose()
+	stopCloseProxy := context.AfterFunc(tunnelCtx, func() {
+		_ = stream.Close()
+		_ = proxyConn.Close()
+	})
+	defer stopCloseProxy()
+	if ok {
+		_ = proxyConn.SetDeadline(deadline)
+	}
+	proxyTLS := tls.Client(proxyConn, &tls.Config{
+		RootCAs:    b.roots.Clone(),
+		ServerName: b.proxyURL.Hostname(),
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := proxyTLS.HandshakeContext(tunnelCtx); err != nil {
+		if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+			return ctxErr
+		}
+		return ErrProxyTLS
+	}
+
+	if err := writeConnect(proxyTLS, canonical); err != nil {
+		if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+			return ctxErr
+		}
+		return ErrProxyUnavailable
+	}
+	reader := bufio.NewReaderSize(proxyTLS, 4096)
+	status, err := readConnectResponse(reader)
+	if err != nil {
+		if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+			return ctxErr
+		}
+		return ErrMalformedCONNECT
+	}
+	if status != 200 {
+		return ErrProxyRejected
+	}
+	if ready != nil {
+		if err := ready(tunnelCtx); err != nil {
+			if ctxErr := contextError(tunnelCtx); ctxErr != nil {
+				return ctxErr
+			}
+			return ErrTunnelFailed
+		}
+	}
+
+	tunnel := &bufferedConn{Conn: proxyTLS, reader: reader}
+	return bridge(tunnelCtx, stream, tunnel, b.maxBytes)
+}
+
+func contextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (b *Broker) dialProxy(ctx context.Context) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: b.dialTimeout}
+	var lastErr error
+	for _, address := range b.proxyAddresses {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address.String(), b.proxyPort))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
+func parseProxyURL(raw string) (*url.URL, string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Scheme != "https" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
+		u.Opaque != "" || u.Host == "" {
+		return nil, "", ErrInvalidConfig
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return nil, "", ErrInvalidConfig
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 || strconv.Itoa(portNumber) != port {
+		return nil, "", ErrInvalidConfig
+	}
+	return u, port, nil
+}
+
+func canonicalDestination(destination string) (string, error) {
+	if strings.TrimSpace(destination) != destination || destination == "" {
+		return "", ErrDestinationDenied
+	}
+	host, port, err := net.SplitHostPort(destination)
+	if err != nil || host == "" {
+		return "", ErrDestinationDenied
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 || strconv.Itoa(portNumber) != port {
+		return "", ErrDestinationDenied
+	}
+	if address, err := netip.ParseAddr(host); err == nil {
+		if !netguard.PublicAddr(address) {
+			return "", ErrPrivateAddress
+		}
+		return net.JoinHostPort(address.String(), port), nil
+	}
+	if host != strings.ToLower(host) || strings.HasSuffix(host, ".") || len(host) > 253 {
+		return "", ErrDestinationDenied
+	}
+	if host == "localhost" || !strings.Contains(host, ".") ||
+		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".home.arpa") || strings.HasSuffix(host, ".test") ||
+		strings.HasSuffix(host, ".example") || strings.HasSuffix(host, ".invalid") ||
+		strings.HasSuffix(host, ".onion") {
+		return "", ErrPrivateAddress
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", ErrDestinationDenied
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '-' {
+				return "", ErrDestinationDenied
+			}
+		}
+	}
+	lastLabel := host[strings.LastIndexByte(host, '.')+1:]
+	if !strings.ContainsAny(lastLabel, "abcdefghijklmnopqrstuvwxyz") {
+		return "", ErrPrivateAddress
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+func writeConnect(w io.Writer, destination string) error {
+	request := "CONNECT " + destination + " HTTP/1.1\r\nHost: " + destination + "\r\n\r\n"
+	for len(request) > 0 {
+		n, err := io.WriteString(w, request)
+		if err != nil {
+			return err
+		}
+		if n == 0 || n > len(request) {
+			return io.ErrShortWrite
+		}
+		request = request[n:]
+	}
+	return nil
+}
+
+func readConnectResponse(r *bufio.Reader) (int, error) {
+	total := 0
+	statusLine, err := readHeaderLine(r, &total)
+	if err != nil {
+		return 0, err
+	}
+	parts := strings.SplitN(statusLine, " ", 3)
+	if len(parts) < 2 || (parts[0] != "HTTP/1.0" && parts[0] != "HTTP/1.1") ||
+		len(parts[1]) != 3 || parts[1][0] < '0' || parts[1][0] > '9' ||
+		parts[1][1] < '0' || parts[1][1] > '9' || parts[1][2] < '0' || parts[1][2] > '9' {
+		return 0, ErrMalformedCONNECT
+	}
+	status, _ := strconv.Atoi(parts[1])
+	contentLength := ""
+	for {
+		line, err := readHeaderLine(r, &total)
+		if err != nil {
+			return 0, err
+		}
+		if line == "" {
+			break
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			return 0, ErrMalformedCONNECT
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return 0, ErrMalformedCONNECT
+		}
+		name := line[:colon]
+		for i := 0; i < len(name); i++ {
+			if !isTokenByte(name[i]) {
+				return 0, ErrMalformedCONNECT
+			}
+		}
+		value := strings.TrimSpace(line[colon+1:])
+		for _, c := range value {
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				return 0, ErrMalformedCONNECT
+			}
+		}
+		switch strings.ToLower(name) {
+		case "transfer-encoding":
+			return 0, ErrMalformedCONNECT
+		case "content-length":
+			if contentLength != "" || value != "0" {
+				return 0, ErrMalformedCONNECT
+			}
+			contentLength = value
+		}
+	}
+	return status, nil
+}
+
+func readHeaderLine(r *bufio.Reader, total *int) (string, error) {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		return "", ErrMalformedCONNECT
+	}
+	*total += len(line)
+	if *total > maxConnectHeaderBytes || len(line) < 2 ||
+		line[len(line)-2] != '\r' || line[len(line)-1] != '\n' {
+		return "", ErrMalformedCONNECT
+	}
+	for _, c := range line[:len(line)-2] {
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			return "", ErrMalformedCONNECT
+		}
+	}
+	return string(line[:len(line)-2]), nil
+}
+
+func isTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func bridge(ctx context.Context, left, right net.Conn, maxBytes int64) error {
+	results := make(chan error, 2)
+	go func() { results <- copyBounded(right, left, maxBytes) }()
+	go func() { results <- copyBounded(left, right, maxBytes) }()
+
+	first := <-results
+	// CONNECT over TLS cannot safely propagate a TCP half-close while keeping
+	// the opposite direction alive; terminate this one-shot tunnel instead.
+	_ = left.Close()
+	_ = right.Close()
+	second := <-results
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(first, ErrByteLimit) || errors.Is(second, ErrByteLimit) {
+		return ErrByteLimit
+	}
+	if first == nil {
+		return nil
+	}
+	return ErrTunnelFailed
+}
+
+func copyBounded(dst, src net.Conn, limit int64) error {
+	buf := make([]byte, 32<<10)
+	var copied int64
+	emptyReads := 0
+	for {
+		readSize := len(buf)
+		remaining := limit - copied
+		if remaining < int64(readSize) {
+			readSize = int(remaining) + 1
+		}
+		n, readErr := src.Read(buf[:readSize])
+		if n > 0 {
+			emptyReads = 0
+			toWrite := n
+			overflow := int64(n) > remaining
+			if overflow {
+				toWrite = int(remaining)
+			}
+			written := 0
+			for written < toWrite {
+				m, err := dst.Write(buf[written:toWrite])
+				if err != nil {
+					return err
+				}
+				if m <= 0 || m > toWrite-written {
+					return io.ErrShortWrite
+				}
+				written += m
+			}
+			copied += int64(written)
+			if overflow {
+				return ErrByteLimit
+			}
+		} else if readErr == nil {
+			emptyReads++
+			if emptyReads >= 100 {
+				return io.ErrNoProgress
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
+}

@@ -40,6 +40,9 @@ Assets: connector and model credentials, encryption keys, source records, privat
   auth, discovery, inference or telemetry. Destination rules cannot prove
   HTTPS operation semantics or provider/downstream routing; disclose that
   limitation and obtain explicit informed trust instead of claiming mediation.
+  An allowed CONNECT name also cannot prove the final virtual host or recipient
+  behind shared provider infrastructure; domain fronting or provider-side
+  forwarding remains part of the adapter/provider trust assumption.
 - A provider runtime uses its raw Copilot token, sends authorized content to an unapproved endpoint, bypasses the selected proxy through direct/loopback/IPv6/explicit-proxy paths, or leaks through telemetry, logs or session state. Keep the agent worker zero-egress and credential-free; isolate the provider adapter from first instruction, restrict sockets at OS level, use no inherited env/config and no tools/extensions/MCP/skills, validate typed messages and output, and independently capture network/filesystem/process effects. Treat SDK `ModeEmpty`, callbacks and tool settings as defense in depth only.
 - An Auto route chooses an unknown downstream model provider after the broker has released data. Model-resolution and usage events may be optional or post-dispatch. Deny Auto unless the processor grant explicitly allows unknown downstream processors; do not infer authorization from a later event or usage record.
 - PR changes after approval, account/channel changes, consent revocation, duplicate/replayed request, race or ambiguous remote response. Bind resource revision and destination, check current grant, atomic consumption for once-only consent, idempotency and explicit unknown outcome. Test concurrent requests and cancellation.
