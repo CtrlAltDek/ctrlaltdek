@@ -418,6 +418,77 @@ func TestApexSystemdPermissionFallbackVerifiesEmpty(t *testing.T) {
 	}
 }
 
+func TestApexSystemdReapsAfterVerifiedCgroupRemoval(t *testing.T) {
+	for _, state := range []string{"inactive", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			u := testApexSystemdUnit()
+			u.issued = true
+			u.invocation = "11111111111111111111111111111111"
+			dir := t.TempDir()
+			group, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.group = group
+			defer u.Close()
+			killed := false
+			u.ops = apexSystemdOps{
+				run: func(_ context.Context, _ string, args ...string) (string, error) {
+					command := strings.Join(args, " ")
+					switch {
+					case strings.Contains(command, " kill "):
+						killed = true
+						return "", nil
+					case strings.Contains(command, "ActiveState"):
+						return fmt.Sprintf("LoadState=loaded\nActiveState=%s\nMainPID=0\nControlGroup=\nRestart=no\nJob=\nDescription=ctrlaltdek-apex:%s\nInvocationID=%s\n", state, u.name, u.invocation), nil
+					default:
+						return fmt.Sprintf("LoadState=loaded\nDescription=ctrlaltdek-apex:%s\nControlGroup=/system.slice/%s\nInvocationID=%s\n", u.name, u.name, u.invocation), nil
+					}
+				},
+				killTree: func(context.Context, *os.File) error { return unix.EPERM },
+				events: func(*os.File) (string, error) {
+					if !killed {
+						t.Fatal("cgroup read before kill")
+					}
+					return "populated 0\n", nil
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := u.KillTree(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.WaitEmpty(ctx); err != nil {
+				t.Fatalf("lost verified empty evidence: %v", err)
+			}
+			if err := u.Wait(ctx); err != nil {
+				t.Fatalf("verified terminal unit not reaped: %v", err)
+			}
+		})
+	}
+}
+
+func TestApexSystemdDoesNotInferEmptyFromRemovedCgroup(t *testing.T) {
+	u := testApexSystemdUnit()
+	u.issued = true
+	dir := t.TempDir()
+	group, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.group = group
+	defer u.Close()
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(u.WaitEmpty(context.Background()), ErrApexStartUnknown) {
+		t.Fatal("removed cgroup without prior empty evidence was accepted")
+	}
+}
+
 func TestApexSystemdDoesNotReturnChannelBeforeChecks(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("test requires an unprivileged user")
@@ -489,10 +560,33 @@ func TestApexSystemdDoesNotReapDifferentInvocation(t *testing.T) {
 	u.issued = true
 	u.invocation = "11111111111111111111111111111111"
 	u.ops.run = func(context.Context, string, ...string) (string, error) {
-		return fmt.Sprintf("LoadState=loaded\nActiveState=inactive\nJob=\nDescription=ctrlaltdek-apex:%s\nInvocationID=22222222222222222222222222222222\n", u.name), nil
+		return fmt.Sprintf("LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nRestart=no\nJob=\nDescription=ctrlaltdek-apex:%s\nInvocationID=22222222222222222222222222222222\n", u.name), nil
 	}
 	if err := u.Wait(context.Background()); err == nil {
 		t.Fatal("different unit invocation declared reaped")
+	}
+}
+
+func TestApexSystemdReapRequiresTerminalIdentity(t *testing.T) {
+	for _, test := range []struct{ old, replacement string }{
+		{"ActiveState=failed", "ActiveState=active"},
+		{"MainPID=0", "MainPID=42"},
+		{"ControlGroup=", "ControlGroup=/system.slice/another.service"},
+		{"Restart=no", "Restart=always"},
+		{"Job=", "Job=42/start"},
+	} {
+		t.Run(test.old, func(t *testing.T) {
+			u := testApexSystemdUnit()
+			u.issued, u.treeEmpty = true, true
+			u.invocation = "11111111111111111111111111111111"
+			u.ops.run = func(context.Context, string, ...string) (string, error) {
+				show := fmt.Sprintf("LoadState=loaded\nActiveState=failed\nMainPID=0\nControlGroup=\nRestart=no\nJob=\nDescription=ctrlaltdek-apex:%s\nInvocationID=%s\n", u.name, u.invocation)
+				return strings.Replace(show, test.old, test.replacement, 1), nil
+			}
+			if !errors.Is(u.Wait(t.Context()), ErrApexStartUnknown) {
+				t.Fatal("unsafe unit state accepted")
+			}
+		})
 	}
 }
 

@@ -64,6 +64,7 @@ type ApexSystemdUnit struct {
 	issued     bool
 	uncertain  bool
 	attempted  bool
+	treeEmpty  bool
 }
 
 // Name identifies the reserved unit for operator investigation after an
@@ -517,6 +518,7 @@ func (u *ApexSystemdUnit) cleanupState() (bool, bool, *os.File) {
 func (u *ApexSystemdUnit) markUnknown(err error) error {
 	u.mu.Lock()
 	u.uncertain = true
+	u.treeEmpty = false
 	u.mu.Unlock()
 	return errors.Join(ErrApexStartUnknown, err)
 }
@@ -578,7 +580,12 @@ func (u *ApexSystemdUnit) KillTree(ctx context.Context) error {
 	if uncertain || err != nil {
 		return u.markUnknown(err)
 	}
-	return err
+	u.mu.Lock()
+	// KillTree returns only after observing populated=0 on the pinned cgroup.
+	// systemd may remove that cgroup before the subsequent stop completes.
+	u.treeEmpty = true
+	u.mu.Unlock()
+	return nil
 }
 
 func (u *ApexSystemdUnit) killTreeThroughSystemd(ctx context.Context, group *os.File) error {
@@ -650,6 +657,12 @@ func (u *ApexSystemdUnit) WaitEmpty(ctx context.Context) error {
 	if uncertain || group == nil {
 		return ErrApexStartUnknown
 	}
+	u.mu.Lock()
+	empty := u.treeEmpty
+	u.mu.Unlock()
+	if empty {
+		return nil
+	}
 	events, err := readCgroupFile(int(group.Fd()), "cgroup.events")
 	if err != nil {
 		return u.markUnknown(err)
@@ -673,17 +686,20 @@ func (u *ApexSystemdUnit) Wait(ctx context.Context) error {
 		return ErrApexStartUnknown
 	}
 	show, err := u.ops.run(ctx, "ctl", "--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,
-		"--property=LoadState,ActiveState,Job,Description,InvocationID")
+		"--property=LoadState,ActiveState,MainPID,ControlGroup,Restart,Job,Description,InvocationID")
 	if err != nil {
 		return u.markUnknown(err)
 	}
-	props, err := parseApexSystemdProperties(show, "LoadState", "ActiveState", "Job", "Description", "InvocationID")
+	props, err := parseApexSystemdProperties(show, "LoadState", "ActiveState", "MainPID", "ControlGroup", "Restart", "Job", "Description", "InvocationID")
 	u.mu.Lock()
 	invocation := u.invocation
 	u.mu.Unlock()
 	if err != nil || props["LoadState"] != "loaded" || props["Description"] != "ctrlaltdek-apex:"+u.name ||
 		!validApexInvocation(invocation) || props["InvocationID"] != invocation ||
-		props["ActiveState"] != "inactive" || !emptyApexJob(props["Job"]) || ctx.Err() != nil {
+		(props["ActiveState"] != "inactive" && props["ActiveState"] != "failed") ||
+		props["MainPID"] != "0" || props["Restart"] != "no" ||
+		(props["ControlGroup"] != "" && props["ControlGroup"] != "/system.slice/"+u.name) ||
+		!emptyApexJob(props["Job"]) || ctx.Err() != nil {
 		return u.markUnknown(errors.Join(errors.New("systemd unit not verified stopped"), err, ctx.Err()))
 	}
 	return u.WaitEmpty(ctx)
