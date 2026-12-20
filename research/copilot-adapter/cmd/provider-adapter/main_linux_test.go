@@ -68,7 +68,15 @@ func TestCapabilitiesNotInheritedByChild(t *testing.T) {
 		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
 			t.Fatal("invalid capability identity")
 		}
-		for fd := 3; fd < 1024; fd++ {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			fd, err := strconv.Atoi(entry.Name())
+			if err != nil || fd < 3 {
+				continue
+			}
 			var info unix.Stat_t
 			if unix.Fstat(fd, &info) == nil && ((info.Dev == wantDev && info.Ino == wantIno) ||
 				(info.Dev == secondDev && info.Ino == secondIno)) {

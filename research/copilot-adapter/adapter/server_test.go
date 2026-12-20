@@ -122,3 +122,42 @@ func TestServeBoundOneFailsClosedOnCredentialDenial(t *testing.T) {
 		t.Fatal("credential denial was not enforced and cleaned up")
 	}
 }
+
+func TestServeBoundOneCancellationClosesChannelsAndStopsClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	brokerRequest, adapterRequest := net.Pipe()
+	brokerCredential, adapterCredential := net.Pipe()
+	defer brokerCredential.Close()
+	started := make(chan struct{})
+	client := &fakeSessionClient{createFunc: func(ctx context.Context, _ *copilot.CreateSessionOptions) (TurnSession, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	done := make(chan error, 1)
+	go func() {
+		done <- serveBoundOne(ctx, adapterRequest, adapterCredential, func() (sessionClient, error) {
+			return client, nil
+		}, true)
+	}()
+	exchangeDone := make(chan error, 1)
+	go func() {
+		_, err := adapterprotocol.Exchange(t.Context(), brokerRequest, turnRequest())
+		exchangeDone <- err
+	}()
+	<-started
+	cancel()
+	if err := <-done; !errors.Is(err, adapterprotocol.ErrExecution) {
+		t.Fatalf("unexpected server result: %v", err)
+	}
+	if err := <-exchangeDone; !errors.Is(err, adapterprotocol.ErrOutcomeUnknown) {
+		t.Fatalf("cancelled handoff must be ambiguous: %v", err)
+	}
+	if client.stops != 1 {
+		t.Fatal("cancelled client was not stopped")
+	}
+	if _, err := brokerCredential.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("credential channel remained open: %v", err)
+	}
+}
