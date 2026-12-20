@@ -50,11 +50,11 @@ func TestSyntheticConfigurationIsExplicitAndDoesNotStartRuntime(t *testing.T) {
 }
 
 func TestSyntheticTokenProviderNeverFallsBack(t *testing.T) {
-	for _, host := range []string{"github.com", "enterprise.example"} {
+	for _, host := range []string{"github.com", "https://github.com", "enterprise.example", "https://github.com.evil.example", "http://github.com"} {
 		result, err := SyntheticTokenProvider(copilot.GitHubTokenProviderArgs{
 			Host: host, Reason: copilot.GitHubTokenRequestReasonInitial,
 		})
-		if host != "github.com" {
+		if host != "github.com" && host != "https://github.com" {
 			if err == nil || result != nil {
 				t.Fatal("non-GitHub host unexpectedly received a token")
 			}
@@ -63,6 +63,11 @@ func TestSyntheticTokenProviderNeverFallsBack(t *testing.T) {
 		if err != nil || result == nil || result.Token == nil ||
 			result.Token.AccessToken != syntheticAccessToken || result.Token.ExpiresIn < 3600 {
 			t.Fatalf("synthetic token callback: %+v, %v", result, err)
+		}
+		if result, err := SyntheticTokenProvider(copilot.GitHubTokenProviderArgs{
+			Host: "https://github.com", Reason: "unexpected",
+		}); err == nil || result != nil {
+			t.Fatal("unexpected credential reason received a token")
 		}
 	}
 }

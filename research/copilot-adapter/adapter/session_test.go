@@ -33,8 +33,14 @@ func TestSyntheticSessionUsesSeparateAuthorizedCallbackChannel(t *testing.T) {
 		return &copilot.SessionEvent{Data: &copilot.AssistantMessageData{Content: `{"ok":true}`}}, nil
 	}}
 	client := &fakeSessionClient{createFunc: func(_ context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
-		for _, reason := range []copilot.GitHubTokenRequestReason{copilot.GitHubTokenRequestReasonInitial, copilot.GitHubTokenRequestReasonRefresh} {
-			got, err := options.GitHub.TokenProvider(copilot.GitHubTokenProviderArgs{Host: "github.com", Reason: reason})
+		if got, err := options.GitHub.TokenProvider(copilot.GitHubTokenProviderArgs{
+			Host: "https://github.com.evil.example", Reason: copilot.GitHubTokenRequestReasonInitial,
+		}); err == nil || got != nil {
+			t.Fatal("unapproved callback host received a credential")
+		}
+		for i, reason := range []copilot.GitHubTokenRequestReason{copilot.GitHubTokenRequestReasonInitial, copilot.GitHubTokenRequestReasonRefresh} {
+			hosts := []string{"https://github.com", "github.com"}
+			got, err := options.GitHub.TokenProvider(copilot.GitHubTokenProviderArgs{Host: hosts[i], Reason: reason})
 			if err != nil || got == nil || got.Token == nil || got.Token.AccessToken != adapterprotocol.SyntheticCredential || got.Token.ExpiresIn <= 3600 {
 				t.Fatal("synthetic callback failed")
 			}
@@ -45,7 +51,8 @@ func TestSyntheticSessionUsesSeparateAuthorizedCallbackChannel(t *testing.T) {
 	if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted || client.stops != 1 {
 		t.Fatal("synthetic session failed")
 	}
-	if err := <-done; err != nil || len(attempts) != 2 || attempts[0].Reason != "initial" || attempts[1].Reason != "refresh" {
+	if err := <-done; err != nil || len(attempts) != 2 || attempts[0].Host != "github.com" ||
+		attempts[1].Host != "github.com" || attempts[0].Reason != "initial" || attempts[1].Reason != "refresh" {
 		t.Fatalf("callbacks not separately authorized: %v", err)
 	}
 }

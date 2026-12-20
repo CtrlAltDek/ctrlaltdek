@@ -74,7 +74,11 @@ func runCredentialAutoSession(ctx context.Context, client sessionClient, credent
 	}
 	defer channel.Close()
 	provider := func(args copilot.GitHubTokenProviderArgs) (*copilot.GitHubTokenProviderResult, error) {
-		token, expiry, err := channel.Get(args.Host, string(args.Reason))
+		host, err := githubTokenHost(args.Host)
+		if err != nil {
+			return nil, errors.New("credential unavailable")
+		}
+		token, expiry, err := channel.Get(host, string(args.Reason))
 		remaining := int64(time.Until(expiry) / time.Second)
 		if err != nil || sessionCtx.Err() != nil || remaining <= 3600 {
 			return nil, errors.New("credential unavailable")

@@ -189,7 +189,7 @@ because the memory controller is unavailable.
 ### Apex pinned-runtime laboratory
 
 The operator's hash-bound exception in ADR 0003 permits only disconnected
-synthetic use of the pinned x64 CLI. The opt-in `TestApexOfflineRuntime` runs
+synthetic use of the pinned x64 CLI. The opt-in `TestApexOfflineSyntheticSession` runs
 an SDK driver under a transient systemd service, with a root-owned,
 manifest-verified rootfs and a separate, bounded syscall trace. It waits for
 an independent check of the process's root, network and mount namespaces,
@@ -201,8 +201,10 @@ paths use read-only binds to systemd's mode-000 directory, because automatic
 API and private-tmp mounts can override `InaccessiblePaths=`. It checks
 those path restrictions and the root by device and inode
 because a private mount namespace can give it a different pathname.
-The driver starts and stops the SDK connection without a session or inference
-request, with no inherited CLI environment or logged-in-user fallback.
+The driver uses a fixed synthetic credential and synthetic prompt, with no
+inherited CLI environment or logged-in-user fallback. It denies HTTP and
+WebSocket transfers and probes IPv4 and IPv6 socket restrictions before
+starting the actual runtime.
 
 The single-threaded `apex-exec-guard.c.txt` opens the pinned in-root CLI,
 duplicates it onto fd 1024 with close-on-exec, lowers the hard and soft
@@ -240,7 +242,7 @@ configuration denies it with `EPERM` instead. A 64 MiB tmpfs also ran out of
 space during extraction; the current size is independently verified. No live
 inference occurred. This observation does not establish production containment.
 
-For the offline startup test, the driver selects a root-owned, read-only
+For the offline session test, the driver selects a root-owned, read-only
 package cache. Its six required files are extracted from the pinned executable's
 embedded gzip tar stream at byte offset 109145740, checked against hashes in
 `validateApexPackage`, and included in the root manifest alongside an empty
@@ -258,6 +260,21 @@ records guarded CLI execution and executable mappings of both native modules
 from the read-only cache. No socket or connection calls appeared in the trace,
 and no laboratory service remained afterward. The test did not create an SDK
 session or make an inference request and is not production-containment proof.
+
+The subsequent disconnected synthetic-session test passed its negative checks:
+the runtime requested and received the fixed synthetic credential, and its own
+IPv4 DNS socket attempts were denied. Session creation failed with a
+token/network error before the SDK inference transport callback was invoked;
+no session or model response was produced. The trace is
+`/tmp/cad-apex-lab.CqePKYSq/runtime-synthetic-session8.trace` (SHA-256
+`82b3a4e1d57b5f4aa65bea1e05a00ff121053883a558c2437750dca7c9a16f49`).
+The test correlates the denied sockets to the guarded runtime's process tree
+and checks IPv4 and IPv6 denial in the driver. This does not establish that
+authentication, discovery, or inference traffic is broker-mediated.
+
+The actual SDK requested the synthetic credential for `https://github.com`;
+the adapter maps exactly that value and `github.com` to the canonical broker
+host `github.com`. Other hosts and URL forms remain denied.
 
 ## Gaia memory-controller investigation
 

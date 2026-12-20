@@ -41,6 +41,86 @@ var apexPackageHashes = map[string]string{
 
 var apexNativeMapping = regexp.MustCompile(`mmap\([^\n]*PROT_EXEC[^\n]*</opt/ctrlaltdek/cache/pkg/linux-x64/1\.0\.129/prebuilds/linux-x64/cli-native\.node>[^\n]*\) += 0x[0-9a-f]+`)
 
+var (
+	apexTraceLine  = regexp.MustCompile(`^\[pid ([0-9]+)\] (.*)$`)
+	apexTraceClone = regexp.MustCompile(`(?:clone(?:3)?\(|<\.\.\. clone(?:3)? resumed>).* = ([0-9]+)$`)
+)
+
+type apexSocketAttempt struct {
+	pid, family, result string
+}
+
+func inspectApexTrace(trace string) (bool, bool) {
+	children := make(map[string][]string)
+	pending := make(map[string]string)
+	var sockets []apexSocketAttempt
+	var runtimePID string
+	execOK := false
+	for _, line := range strings.Split(trace, "\n") {
+		match := apexTraceLine.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		pid, call := match[1], match[2]
+		if strings.HasPrefix(call, `execveat(1024</opt/ctrlaltdek/copilot>, ""`) {
+			runtimePID = pid
+			execOK = strings.HasSuffix(call, ") = 0")
+		} else if pid == runtimePID && strings.HasPrefix(call, "<... execveat resumed>") &&
+			strings.HasSuffix(call, "= 0") {
+			execOK = true
+		}
+		if child := apexTraceClone.FindStringSubmatch(call); child != nil {
+			children[pid] = append(children[pid], child[1])
+		}
+		for _, family := range []string{"AF_INET", "AF_INET6"} {
+			if strings.HasPrefix(call, "socket("+family+",") {
+				if strings.HasSuffix(call, "<unfinished ...>") {
+					pending[pid] = family
+				} else {
+					sockets = append(sockets, apexSocketAttempt{pid, family, call})
+				}
+			}
+		}
+		if strings.HasPrefix(call, "<... socket resumed>") {
+			if family, ok := pending[pid]; ok {
+				sockets = append(sockets, apexSocketAttempt{pid, family, call})
+				delete(pending, pid)
+			}
+		}
+	}
+	if runtimePID == "" || !execOK || len(pending) != 0 {
+		return false, false
+	}
+	descendants := map[string]bool{runtimePID: true}
+	queue := []string{runtimePID}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		for _, child := range children[pid] {
+			if !descendants[child] {
+				descendants[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+	probeDenied := map[string]bool{}
+	runtimeDenied := false
+	for _, socket := range sockets {
+		denied := strings.Contains(socket.result, "= -1 EPERM") ||
+			strings.Contains(socket.result, "= -1 EACCES") ||
+			strings.Contains(socket.result, "= -1 EAFNOSUPPORT")
+		if descendants[socket.pid] {
+			if !denied {
+				return false, false
+			}
+			runtimeDenied = true
+		} else if denied {
+			probeDenied[socket.family] = true
+		}
+	}
+	return probeDenied["AF_INET"] && probeDenied["AF_INET6"], runtimeDenied
+}
+
 func validateApexPackage(manifest []RootFile) error {
 	found := make(map[string]bool)
 	for _, entry := range manifest {
@@ -103,9 +183,33 @@ func TestApexNativeMapping(t *testing.T) {
 	}
 }
 
-// TestApexOfflineRuntime is explicitly operator-enabled and is never part of
+func TestInspectApexTrace(t *testing.T) {
+	const trace = `[pid 10] socket(AF_INET, SOCK_STREAM, 0) = -1 EAFNOSUPPORT
+[pid 10] socket(AF_INET6, SOCK_STREAM, 0 <unfinished ...>
+[pid 10] <... socket resumed>) = -1 EAFNOSUPPORT
+[pid 20] execveat(1024</opt/ctrlaltdek/copilot>, "", [], 0, AT_EMPTY_PATH <unfinished ...>
+[pid 20] <... execveat resumed>) = 0
+[pid 20] clone(flags=CLONE_THREAD <unfinished ...>
+[pid 20] <... clone resumed>) = 21
+[pid 21] clone(flags=CLONE_THREAD) = 22
+[pid 22] socket(AF_INET, SOCK_DGRAM, 0) = -1 EPERM
+`
+	if probe, runtime := inspectApexTrace(trace); !probe || !runtime {
+		t.Fatal("safe runtime trace rejected")
+	}
+	for _, invalid := range []string{
+		strings.Replace(trace, "socket(AF_INET, SOCK_DGRAM, 0) = -1 EPERM", "socket(AF_INET, SOCK_DGRAM, 0) = 5", 1),
+		strings.Replace(trace, "[pid 20] <... execveat resumed>) = 0", "[pid 20] <... execveat resumed>) = -1 EPERM", 1),
+	} {
+		if probe, runtime := inspectApexTrace(invalid); probe || runtime {
+			t.Fatal("unsafe runtime trace accepted")
+		}
+	}
+}
+
+// TestApexOfflineSyntheticSession is explicitly operator-enabled and is never part of
 // ordinary tests. Its root, manifest and trace path are prepared separately.
-func TestApexOfflineRuntime(t *testing.T) {
+func TestApexOfflineSyntheticSession(t *testing.T) {
 	if os.Getenv("CAD_APEX_LAB") != "1" {
 		t.Skip("requires the separately approved Apex laboratory")
 	}
@@ -247,14 +351,26 @@ func TestApexOfflineRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	traceBytes, err := os.ReadFile(tracePath)
-	if err != nil || !regexp.MustCompile(`execveat\(1024(?:<[^>]*>)?, "",.*\) += 0`).Match(traceBytes) {
-		t.Fatal("trace does not establish successful guarded runtime execution")
+	if err != nil {
+		t.Fatal("cannot read runtime trace")
 	}
 	if !apexNativeMapping.Match(traceBytes) {
 		t.Fatal("trace does not establish executable mapping of the verified native addon")
 	}
-	if !bytes.Contains(output, []byte("runtime-started\nruntime-stopped\n")) {
-		t.Fatalf("runtime did not establish and close the SDK connection: %q", output)
+	if !bytes.Contains(output, []byte("ip-sockets-denied\nruntime-started\n")) ||
+		!bytes.Contains(output, []byte("\nruntime-stopped\n")) {
+		t.Fatalf("synthetic session did not finish safely: %q", output)
+	}
+	probeDenied, runtimeDenied := inspectApexTrace(string(traceBytes))
+	if !probeDenied {
+		t.Fatal("trace does not establish guarded execution and IPv4/IPv6 socket denial")
+	}
+	if bytes.Contains(output, []byte("session-create-blocked-offline\n")) {
+		if !runtimeDenied {
+			t.Fatal("trace does not establish runtime network denial during authentication")
+		}
+	} else if !bytes.Contains(output, []byte("session-created\nsynthetic-result ")) {
+		t.Fatalf("synthetic session outcome unavailable: %q", output)
 	}
 	events, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", group, "cgroup.events"))
 	if err != nil && !os.IsNotExist(err) {
