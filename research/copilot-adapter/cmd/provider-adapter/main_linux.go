@@ -1,7 +1,8 @@
 //go:build linux
 
-// provider-adapter is an unwired, network-denied entrypoint for the isolated
-// provider process. The trusted launcher must establish confinement first.
+// provider-adapter is an unwired entrypoint for the isolated provider process.
+// Its default mode denies egress. Managed mode requires a trusted launcher to
+// establish confinement and supply a broker-owned egress capability first.
 package main
 
 import (
@@ -11,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
 	"github.com/ctrlaltdek/ctrlaltdek/research/copilot-adapter/adapter"
 	copilot "github.com/microsoft/copilot-sdk/go/v2"
 	"golang.org/x/sys/unix"
@@ -50,39 +53,60 @@ func takeUnixFD(fd uintptr) (net.Conn, error) {
 }
 
 func takeChannels(requestFD, credentialFD int) (net.Conn, net.Conn, error) {
-	if requestFD < 3 || credentialFD < 3 || requestFD == credentialFD {
-		return nil, nil, errors.New("distinct provider capabilities required")
+	conns, err := takeCapabilities(requestFD, credentialFD)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conns[0], conns[1], nil
+}
+
+func takeCapabilities(fds ...int) ([]net.Conn, error) {
+	for i, fd := range fds {
+		if fd < 3 || slices.Contains(fds[:i], fd) {
+			return nil, errors.New("distinct provider capabilities required")
+		}
 	}
 	closeOriginals := func() {
-		_ = unix.Close(requestFD)
-		_ = unix.Close(credentialFD)
+		for _, fd := range fds {
+			_ = unix.Close(fd)
+		}
 	}
-	var requestInfo, credentialInfo unix.Stat_t
-	if unix.Fstat(requestFD, &requestInfo) != nil || unix.Fstat(credentialFD, &credentialInfo) != nil ||
-		requestInfo.Mode&unix.S_IFMT != unix.S_IFSOCK || credentialInfo.Mode&unix.S_IFMT != unix.S_IFSOCK ||
-		(requestInfo.Dev == credentialInfo.Dev && requestInfo.Ino == credentialInfo.Ino) {
-		closeOriginals()
-		return nil, nil, errors.New("distinct provider capabilities required")
-	}
-	for _, fd := range []int{requestFD, credentialFD} {
+	var seen []unix.Stat_t
+	for _, fd := range fds {
+		var info unix.Stat_t
+		if unix.Fstat(fd, &info) != nil || info.Mode&unix.S_IFMT != unix.S_IFSOCK {
+			closeOriginals()
+			return nil, errors.New("distinct provider capabilities required")
+		}
+		for _, prior := range seen {
+			if prior.Dev == info.Dev && prior.Ino == info.Ino {
+				closeOriginals()
+				return nil, errors.New("distinct provider capabilities required")
+			}
+		}
+		seen = append(seen, info)
 		kind, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
 		peer, peerErr := unix.Getpeername(fd)
 		if _, ok := peer.(*unix.SockaddrUnix); err != nil || kind != unix.SOCK_STREAM || peerErr != nil || !ok {
 			closeOriginals()
-			return nil, nil, errors.New("connected Unix stream capabilities required")
+			return nil, errors.New("connected Unix stream capabilities required")
 		}
 	}
-	request, err := takeUnixFD(uintptr(requestFD))
-	if err != nil {
-		_ = unix.Close(credentialFD)
-		return nil, nil, err
+	var conns []net.Conn
+	for i, fd := range fds {
+		conn, err := takeUnixFD(uintptr(fd))
+		if err != nil {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			for _, remaining := range fds[i+1:] {
+				_ = unix.Close(remaining)
+			}
+			return nil, err
+		}
+		conns = append(conns, conn)
 	}
-	credential, err := takeUnixFD(uintptr(credentialFD))
-	if err != nil {
-		_ = request.Close()
-		return nil, nil, err
-	}
-	return request, credential, nil
+	return conns, nil
 }
 
 func run(ctx context.Context) error {
@@ -95,16 +119,74 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		runtime, ok := options.Runtime.(copilot.SpawnedStdioConnection)
-		if !ok {
-			return nil, errors.New("provider runtime configuration unavailable")
+		if err := configureRuntime(options); err != nil {
+			return nil, err
 		}
-		runtime.Env = []string{
-			"HOME=" + stateDir, "TMPDIR=" + stateDir, "XDG_CONFIG_HOME=" + stateDir + "/config",
-			"XDG_DATA_HOME=" + stateDir + "/data", "XDG_CACHE_HOME=" + stateDir + "/cache",
-			"COPILOT_PKG_CACHE_HOME=/opt/ctrlaltdek/cache",
+		return copilot.NewClient(options), nil
+	})
+}
+
+func configureRuntime(options *copilot.ClientOptions) error {
+	runtime, ok := options.Runtime.(copilot.SpawnedStdioConnection)
+	if !ok {
+		return errors.New("provider runtime configuration unavailable")
+	}
+	runtime.Env = []string{
+		"HOME=" + stateDir, "TMPDIR=" + stateDir, "XDG_CONFIG_HOME=" + stateDir + "/config",
+		"XDG_DATA_HOME=" + stateDir + "/data", "XDG_CACHE_HOME=" + stateDir + "/cache",
+		"COPILOT_PKG_CACHE_HOME=/opt/ctrlaltdek/cache",
+	}
+	options.Runtime = runtime
+	return nil
+}
+
+// runManaged is deliberately not selected by the production application.
+// A trusted launcher must prove private-network and process confinement first.
+func runManaged(ctx context.Context) (resultErr error) {
+	conns, err := takeCapabilities(3, 4, 5)
+	if err != nil {
+		return err
+	}
+	request, credential := conns[0], conns[1]
+	control, err := providerproxy.NewControlClient(conns[2].(*net.UnixConn))
+	if err != nil {
+		for _, conn := range conns {
+			_ = conn.Close()
 		}
-		options.Runtime = runtime
+		return err
+	}
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	relayErrors := make(chan struct{}, 1)
+	proxy, err := adapter.StartLoopbackProxy(sessionCtx, control, func(error) {
+		select {
+		case relayErrors <- struct{}{}:
+		default:
+		}
+		cancel()
+	})
+	if err != nil {
+		_ = request.Close()
+		_ = credential.Close()
+		_ = control.Close()
+		return err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, proxy.Close())
+		select {
+		case <-relayErrors:
+			resultErr = errors.Join(resultErr, errors.New("managed provider relay failed"))
+		default:
+		}
+	}()
+	return adapter.ServeBoundOne(sessionCtx, request, credential, func() (*copilot.Client, error) {
+		options, err := adapter.ManagedClientOptions(runtimePath, stateDir, proxy)
+		if err != nil {
+			return nil, err
+		}
+		if err := configureRuntime(options); err != nil {
+			return nil, err
+		}
 		return copilot.NewClient(options), nil
 	})
 }
@@ -113,7 +195,16 @@ func main() {
 	os.Clearenv()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	if run(ctx) != nil {
+	var err error
+	switch {
+	case len(os.Args) == 1:
+		err = run(ctx)
+	case len(os.Args) == 2 && os.Args[1] == "--managed-egress":
+		err = runManaged(ctx)
+	default:
+		err = errors.New("unsupported provider startup mode")
+	}
+	if err != nil {
 		os.Exit(1)
 	}
 }

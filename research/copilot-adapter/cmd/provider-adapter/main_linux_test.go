@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -159,5 +161,105 @@ func TestTakeChannelsRejectsNonStreamSockets(t *testing.T) {
 	defer unix.Close(second[1])
 	if request, credential, err := takeChannels(first[0], second[0]); err == nil || request != nil || credential != nil {
 		t.Fatal("datagram capability accepted")
+	}
+}
+
+func TestTakeCapabilitiesRequiresSeparateManagedEgressChannel(t *testing.T) {
+	var fds []int
+	for range 3 {
+		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fds = append(fds, pair[0])
+		defer unix.Close(pair[1])
+	}
+	conns, err := takeCapabilities(fds...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, conn := range conns {
+		defer conn.Close()
+		raw, err := conn.(*net.UnixConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var flags int
+		var flagErr error
+		if err := raw.Control(func(fd uintptr) { flags, flagErr = unix.FcntlInt(fd, unix.F_GETFD, 0) }); err != nil ||
+			flagErr != nil || flags&unix.FD_CLOEXEC == 0 {
+			t.Fatal("managed capability is not close-on-exec")
+		}
+	}
+
+	first, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(first[1])
+	second, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Close(first[0])
+		t.Fatal(err)
+	}
+	defer unix.Close(second[1])
+	alias, err := unix.FcntlInt(uintptr(first[0]), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conns, err := takeCapabilities(first[0], second[0], alias); err == nil || conns != nil {
+		t.Fatal("managed egress capability aliases another channel")
+	}
+}
+
+func TestManagedEntrypointRejectsInvalidRequest(t *testing.T) {
+	if os.Getenv("CAD_MANAGED_CHILD") == "1" {
+		if err := runManaged(context.Background()); err == nil {
+			t.Fatal("invalid request accepted")
+		}
+		return
+	}
+	var children []*os.File
+	var peers []net.Conn
+	for range 3 {
+		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		children = append(children, os.NewFile(uintptr(pair[0]), "adapter-capability"))
+		file := os.NewFile(uintptr(pair[1]), "broker-capability")
+		conn, err := net.FileConn(file)
+		_ = file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers = append(peers, conn)
+		defer conn.Close()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestManagedEntrypointRejectsInvalidRequest$")
+	cmd.Env = []string{"CAD_MANAGED_CHILD=1"}
+	cmd.ExtraFiles = children
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range children {
+		_ = file.Close()
+	}
+	if _, err := peers[0].Write([]byte{0, 0, 0, 2, '{', '}'}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("managed child failed: %v", err)
+	}
+	for _, peer := range peers {
+		if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("capability remained open after invalid request: %v", err)
+		}
 	}
 }
