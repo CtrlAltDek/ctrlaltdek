@@ -106,6 +106,37 @@ silently upgraded. The manager's process lock serializes its own access and
 revocation, but the broker must independently serialize current policy and
 consent checks with delivery. These APIs are not wired to live inference.
 
+`ServeBoundHandoff` is an experimental request-bound credential channel. Its
+preflight callback runs external hooks outside manager locks and returns a narrow
+send guard. The guard runs under cancellation-aware, same-binding manager
+serialization, rechecks current authority and hook registration, and holds those
+checks through a synchronous send bounded to five seconds or the earlier request
+deadline. It must not invoke external
+hooks, manager methods or reentrant authority callbacks. Broker hook snapshots
+reject registration/mode changes between preflight and send and serialize
+registry mutation with delivery. A consumed final-use transfer can authorize its
+already-audited request; it cannot authorize a new request or bypass revocation.
+
+The synthetic broker integration owns separate inference and credential
+channels and commits correlated, unconfirmed handoff evidence before releasing
+bytes. Linux broker wiring verifies connected Unix-stream socket identities
+using `SO_COOKIE`; duplicate descriptors/wrappers of one socket and channels
+without verifiable descriptor identity are rejected before consuming consent.
+Other platforms reject this experimental handoff. Credential handoff consent
+is persisted in the processor terms: changing it invalidates old authority,
+requires a fresh consent/scope decision, and cannot be undone by restoring the
+prior configuration.
+The adapter must close the credential channel before completing
+inference; failure to finish it within one second of the response is unknown,
+not successful cleanup. Failed durable processor revocation faults the broker
+and cancels active requests even when the revocation cannot be persisted.
+That cancellation is not evidence of durable revocation after reinitialization.
+Cleanup waits at most one additional second for the canceled credential service.
+Trusted hook callbacks must honor their context: Go cannot preempt a callback
+that ignores cancellation, although a late callback cannot authorize delivery
+for a canceled or no-longer-active request.
+No production runner or real credential handoff is enabled.
+
 The local vault locks after an ambiguous commit error, but its test suite shows
 that reopening can recover the newly written snapshot after that error. The
 credential manager currently has no durable external uncertainty marker to

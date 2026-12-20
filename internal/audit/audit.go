@@ -44,6 +44,8 @@ type Record struct {
 	ProviderRequestID         string    `json:"providerRequestId,omitempty"`
 	AdapterRequestID          string    `json:"adapterRequestId,omitempty"`
 	AdapterOutcomeUnconfirmed bool      `json:"adapterOutcomeUnconfirmed,omitempty"`
+	AdapterCredentialSequence uint64    `json:"adapterCredentialSequence,omitempty"`
+	CredentialExpiresMS       int64     `json:"credentialExpiresMs,omitempty"`
 	AdapterProfileID          string    `json:"adapterProfileId,omitempty"`
 	CredentialGeneration      string    `json:"credentialGeneration,omitempty"`
 	AdapterDeadlineMS         int64     `json:"adapterDeadlineMs,omitempty"`

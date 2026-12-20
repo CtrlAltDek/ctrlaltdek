@@ -10,6 +10,7 @@ import (
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/copilotauth"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
 )
 
@@ -30,6 +31,27 @@ func newAdapterRequestID(random io.Reader) (string, error) {
 // This is trusted wiring only: no application runner or credential API is
 // installed. ResultJSON and attribution remain untrusted, not view authority.
 func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn net.Conn) (adapterprotocol.Response, error) {
+	return a.exchange(ctx, prompt, conn, nil, nil)
+}
+
+// ExchangeWithCredentials is experimental trusted wiring, never a worker API.
+// It owns two independently authenticated private channels and a preprovisioned
+// manager. It neither acquires/refreshes credentials nor enables live transport.
+func (a CopilotAutoAdapter) ExchangeWithCredentials(ctx context.Context, prompt string, conn, credentials net.Conn, manager *copilotauth.Manager) (adapterprotocol.Response, error) {
+	if manager == nil || !distinctAdapterChannels(conn, credentials) {
+		if credentials != nil {
+			_ = credentials.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	defer credentials.Close()
+	return a.exchange(ctx, prompt, conn, credentials, manager)
+}
+
+func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, credentials net.Conn, manager *copilotauth.Manager) (adapterprotocol.Response, error) {
 	if conn == nil {
 		return adapterprotocol.Response{}, ErrTransferDenied
 	}
@@ -40,6 +62,9 @@ func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn ne
 	b := a.transfer.b
 	cfg := b.liveTransfer
 	if cfg == nil {
+		return adapterprotocol.Response{}, ErrTransferDenied
+	}
+	if credentials != nil && (!cfg.Consent.AllowCredentialHandoff || contains(b.org.DenyOperations, ModelCredentialOp)) {
 		return adapterprotocol.Response{}, ErrTransferDenied
 	}
 	requestID, err := newAdapterRequestID(rand.Reader)
@@ -57,7 +82,7 @@ func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn ne
 		ModelPolicy: adapterprotocol.ModelAuto, UnknownProcessorPolicy: adapterprotocol.AllowUnknownProcessor,
 		MaxOutputBytes: cfg.MaxOutputBytes,
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	b.mu.Lock()
 	if b.adapterWaits == nil {
@@ -91,6 +116,17 @@ func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn ne
 	}); err != nil {
 		return adapterprotocol.Response{}, err
 	}
+	var credentialDone chan error
+	if credentials != nil && sendErr == nil {
+		credentialDone = make(chan error, 1)
+		go func() {
+			credentialErr := a.serveCredentials(ctx, credentials, req, manager)
+			if credentialErr != nil {
+				cancel()
+			}
+			credentialDone <- credentialErr
+		}()
+	}
 	resp := adapterprotocol.Response{}
 	err = sendErr
 	if err == nil {
@@ -98,11 +134,40 @@ func (a CopilotAutoAdapter) Exchange(ctx context.Context, prompt string, conn ne
 	}
 	b.mu.Lock()
 	g := b.transfers[cfg.Scope.ID]
-	revoked := g == nil || g.Revoked
+	revoked := b.fault != nil || g == nil || g.Revoked
 	b.mu.Unlock()
 	if ctx.Err() != nil || revoked {
 		resp = adapterprotocol.Response{}
 		err = adapterprotocol.ErrOutcomeUnknown
+	}
+	if credentialDone != nil {
+		// A successful adapter closes its credential channel before completing
+		// inference. Never disguise an authorization/protocol failure as cleanup.
+		timer := time.NewTimer(time.Second)
+		var credentialErr error
+		credentialFinished := false
+		select {
+		case credentialErr = <-credentialDone:
+			credentialFinished = true
+		case <-ctx.Done():
+			credentialErr = adapterprotocol.ErrOutcomeUnknown
+		case <-timer.C:
+			credentialErr = adapterprotocol.ErrOutcomeUnknown
+		}
+		timer.Stop()
+		cancel()
+		_ = credentials.Close()
+		if !credentialFinished {
+			select {
+			case <-credentialDone:
+			case <-time.After(time.Second):
+				credentialErr = adapterprotocol.ErrOutcomeUnknown
+			}
+		}
+		if credentialErr != nil {
+			err = adapterprotocol.ErrOutcomeUnknown
+			resp = adapterprotocol.Response{}
+		}
 	}
 	outcome := adapterprotocol.OutcomeUnknown
 	if err == nil {
