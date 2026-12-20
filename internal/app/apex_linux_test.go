@@ -19,10 +19,71 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 )
 
 type apexTestLifecycle struct{ called bool }
+
+func TestApexTrialBindsAppBrokerAndViewService(t *testing.T) {
+	base := t.TempDir()
+	id, _, err := profile.Open(base, profile.Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial := &ApexTrialConfig{
+		Policy: broker.OrgPolicy{Version: 1, Processors: map[string]source.Classification{"copilot-trial": source.Public}},
+		Transfer: broker.LiveTransferConfig{
+			Installation: string(id.Installation), ProfileID: string(id.Profile), ControlClient: "trusted-control",
+			CredentialGeneration: "synthetic-generation", Provider: broker.CopilotProvider, ModelPolicy: broker.ModelPolicyAuto,
+			Processor: broker.LiveProcessorIdentity{Registration: "copilot-trial", Provider: broker.CopilotProvider,
+				Host: "apex", Client: "trial-client", Principal: "trial-account", Account: "trial-account",
+				Workspace: "personal", TrustProfile: "opaque-native-v1", HandlingPolicy: "synthetic-only", Evidence: "operator-asserted"},
+			Scope: broker.TransferScope{ID: "apex-scope", Operation: broker.ModelRequestOp,
+				Workspaces: []string{"personal"}, Ceiling: source.Public, TTL: time.Hour,
+				MaxItems: 1, MaxFields: 4, Fields: []string{"prompt"}},
+			Consent: broker.LiveTransferConsent{ID: "apex-consent", ApprovedBy: string(id.Operator),
+				Provider: broker.CopilotProvider, ModelPolicy: broker.ModelPolicyAuto, Purpose: "synthetic trial",
+				ApprovedAt: time.Now().UTC(), AllowUnknownDownstream: true, AcceptOpaqueNativeTraffic: true},
+			MaxOutputBytes: 4096, MaxReleases: 5, LiveTrial: true,
+		},
+	}
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "os",
+		storageVault: vault.NewFixture(), ApexTrial: trial}
+	a, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	if _, ok := a.Broker.CopilotAutoTransfer(); !ok {
+		t.Fatal("configured trial transfer not bound")
+	}
+	if _, ok := a.liveViewOperator(); !ok {
+		t.Fatal("broker did not bind the app's view service")
+	}
+	if apexruntime.Enabled() {
+		t.Fatal("trial configuration unexpectedly enabled runtime")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	trial.Transfer.MaxReleases = 6
+	if _, err := New(t.Context(), cfg); !errors.Is(err, broker.ErrReadOnly) {
+		t.Fatalf("app accepted a trial above the five-submission ceiling: %v", err)
+	}
+}
+
+func TestApexTrialRejectsNonpersistentAndFixtureProfiles(t *testing.T) {
+	for _, cfg := range []Config{
+		{ApexTrial: &ApexTrialConfig{}},
+		{Mode: profile.Live, Store: store.Memory, ApexTrial: &ApexTrialConfig{}},
+		{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "local", ApexTrial: &ApexTrialConfig{}},
+	} {
+		if _, err := New(t.Context(), cfg); err == nil {
+			t.Fatal("trial accepted fixture, nonpersistent, or local-vault profile")
+		}
+	}
+}
 
 func (l *apexTestLifecycle) RunWithSupervisor(context.Context, func(context.Context, *net.UnixConn) error) error {
 	l.called = true

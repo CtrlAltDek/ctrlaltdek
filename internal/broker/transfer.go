@@ -13,6 +13,7 @@ import (
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
@@ -188,7 +189,10 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 		return ErrReadOnly
 	}
 	p := cfg.Processor
-	for _, value := range []string{cfg.Installation, cfg.ControlClient, p.Registration, p.Provider, p.Host, p.Client,
+	if profile.InstallationID(cfg.Installation).Validate() != nil {
+		return ErrReadOnly
+	}
+	for _, value := range []string{cfg.ControlClient, p.Registration, p.Provider, p.Host, p.Client,
 		p.Principal, p.Account, p.Workspace, p.TrustProfile, p.HandlingPolicy, cfg.Consent.ID} {
 		if value == "unknown" || schema.Ident("identity", value) != nil {
 			return ErrReadOnly

@@ -603,6 +603,15 @@ func liveItems() *liveSourceItems {
 	return &liveSourceItems{desc: desc, items: []source.Item{it}}
 }
 
+func TestCopilotAutoAcceptsDigitLedInstallation(t *testing.T) {
+	cfg := liveTransferConfig(liveItems())
+	cfg.LiveTransfer.Installation = "0123456789abcdef01234567"
+	b := newLiveBroker(t, cfg)
+	if _, ok := b.CopilotAutoTransfer(); !ok {
+		t.Fatal("valid installation ID rejected")
+	}
+}
+
 func TestCopilotAutoProjectionIsBrokerBoundAndDurablyAudited(t *testing.T) {
 	items := liveItems()
 	cfg := liveTransferConfig(items)

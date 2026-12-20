@@ -60,9 +60,20 @@ type Config struct {
 	HTTPSources *httpsrc.Config
 	GitRepos    []gitlocal.Repo
 
+	// ApexTrial is supplied only by trusted in-process operator setup. It
+	// binds a bounded live trial to this persistent profile, not to a request
+	// or view. It does not configure or enable a runtime.
+	ApexTrial *ApexTrialConfig
+
 	// storageVault replaces key custody in package tests. It is unexported so
 	// no configuration file or flag can reach it.
 	storageVault vault.Vault
+}
+
+// ApexTrialConfig supplies separate trusted policy and transfer consent.
+type ApexTrialConfig struct {
+	Policy   broker.OrgPolicy
+	Transfer broker.LiveTransferConfig
 }
 
 // App holds all components.
@@ -174,6 +185,10 @@ func (cfg *Config) resolve() error {
 	if cfg.Store == store.Disk && cfg.Dir == "" {
 		return errors.New("disk storage needs a runtime directory")
 	}
+	if cfg.ApexTrial != nil && (cfg.Mode != profile.Live || cfg.Store != store.Disk ||
+		cfg.StorageVault != "os" || !cfg.ApexTrial.Transfer.LiveTrial) {
+		return errors.New("Apex trial requires a persistent live profile with OS key custody")
+	}
 	return nil
 }
 
@@ -275,12 +290,25 @@ func (a *App) wire(ctx context.Context) error {
 		bc.Org = broker.OrgPolicy{Version: 1, DenyOperations: []string{}, RequireHooks: map[string][]string{}, Processors: map[string]source.Classification{}}
 	}
 	bc.Hooks, bc.Vault = a.Hooks, a.CredVault
-	if b, err = broker.New(bc); err != nil {
+	if a.Cfg.ApexTrial != nil {
+		if a.Views, err = view.NewService(a.Store, a.Sched, workspaces); err != nil {
+			return err
+		}
+		bc.LiveViews = a.Views
+		bc.LiveTransfer = &a.Cfg.ApexTrial.Transfer
+		bc.Org = a.Cfg.ApexTrial.Policy
+		b, err = broker.NewLiveTrial(bc, a.Profile)
+	} else {
+		b, err = broker.New(bc)
+	}
+	if err != nil {
 		return err
 	}
 	a.Broker = b
-	if a.Views, err = view.NewService(a.Store, a.Sched, workspaces); err != nil {
-		return err
+	if a.Views == nil {
+		if a.Views, err = view.NewService(a.Store, a.Sched, workspaces); err != nil {
+			return err
+		}
 	}
 	a.Views.OnChange(func(ws string, r view.Revision) {
 		a.Hub.Publish("view", map[string]any{"workspaceId": ws, "viewId": r.ViewID, "revision": r.Revision, "actor": r.Actor, "summary": r.Summary, "deleted": r.Deleted, "doc": r.Doc})
