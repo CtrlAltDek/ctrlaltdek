@@ -48,8 +48,8 @@ var (
 )
 
 // Config is broker-owned configuration. ProxyAddresses are literal addresses
-// for ProxyURL's host and avoid all runtime DNS. ProxyRoots must be an explicit
-// trust pool; the system pool and environment proxy settings are never used.
+// for ProxyURL's host and avoid all runtime DNS. ProxyRoots must be an explicitly
+// supplied trust pool; no default roots or environment proxy settings are used.
 //
 // AllowedDestinations contains exact canonical host:port values. Hostnames are
 // sent only in CONNECT requests to the configured proxy. The proxy must itself
@@ -86,7 +86,7 @@ type Broker struct {
 // Direct provider connections are intentionally not supported.
 func New(cfg Config) (*Broker, error) {
 	proxyURL, proxyPort, err := parseProxyURL(cfg.ProxyURL)
-	if err != nil || cfg.ProxyRoots == nil || len(cfg.ProxyRoots.Subjects()) == 0 ||
+	if err != nil || cfg.ProxyRoots == nil || cfg.ProxyRoots.Equal(x509.NewCertPool()) ||
 		!cfg.ProxyEnforcesPublicDestinations || len(cfg.ProxyAddresses) == 0 ||
 		len(cfg.ProxyAddresses) > maxProxyAddresses || len(cfg.AllowedDestinations) == 0 ||
 		len(cfg.AllowedDestinations) > 256 {
