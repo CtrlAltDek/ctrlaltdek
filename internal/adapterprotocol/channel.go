@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,35 +24,100 @@ var (
 // The caller must independently authenticate the channel, authorize the
 // complete transfer, and enforce isolation before providing the connection.
 func Exchange(ctx context.Context, conn net.Conn, req Request) (Response, error) {
-	if conn == nil {
-		return Response{}, ErrInvalidFrame
+	pending, err := BeginExchange(ctx, conn, req)
+	if err != nil {
+		return Response{}, err
 	}
-	defer conn.Close()
+	return pending.Await(ctx)
+}
+
+// PendingExchange owns a request already handed to the adapter. Closing it
+// stops waiting; it cannot recall bytes already delivered to the peer.
+type PendingExchange struct {
+	conn   net.Conn
+	req    Request
+	ctx    context.Context
+	stop   func() bool
+	used   atomic.Bool
+	closed sync.Once
+}
+
+// BeginExchange sends an authorized request without waiting for inference.
+// The broker can hold its revocation lock through this bounded handoff and
+// release it before Await. It owns conn, including on failure.
+func BeginExchange(ctx context.Context, conn net.Conn, req Request) (*PendingExchange, error) {
+	if conn == nil {
+		return nil, ErrInvalidFrame
+	}
+	if ctx == nil {
+		_ = conn.Close()
+		return nil, ErrInvalidFrame
+	}
 	raw, err := EncodeRequest(req, time.Now())
 	if err != nil {
-		return Response{}, ErrInvalidFrame
+		_ = conn.Close()
+		return nil, ErrInvalidFrame
 	}
 	if ctx.Err() != nil {
-		return Response{}, ctx.Err()
+		_ = conn.Close()
+		return nil, ctx.Err()
 	}
 	deadline := time.UnixMilli(req.DeadlineUnixMS)
 	if err := setDeadline(ctx, conn, deadline); err != nil {
-		return Response{}, ErrInvalidFrame
+		_ = conn.Close()
+		return nil, ErrInvalidFrame
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
 	if err := writeFrame(conn, raw); err != nil {
+		stop()
+		_ = conn.Close()
+		return nil, ErrOutcomeUnknown
+	}
+	return &PendingExchange{conn: conn, req: req, ctx: ctx, stop: stop}, nil
+}
+
+// Await receives one correlated result. Once a send has been attempted,
+// transport failure, cancellation or invalid output has an unknown outcome.
+func (p *PendingExchange) Await(ctx context.Context) (Response, error) {
+	if p == nil || p.conn == nil || p.ctx == nil || ctx == nil || !p.used.CompareAndSwap(false, true) {
+		return Response{}, ErrInvalidFrame
+	}
+	defer p.Close()
+	if ctx.Err() != nil || p.ctx.Err() != nil {
 		return Response{}, ErrOutcomeUnknown
 	}
-	raw, err = readFrame(conn, MaxResponseBytes)
+	if err := setDeadline(ctx, p.conn, time.UnixMilli(p.req.DeadlineUnixMS)); err != nil {
+		return Response{}, ErrOutcomeUnknown
+	}
+	if p.ctx.Err() != nil {
+		return Response{}, ErrOutcomeUnknown
+	}
+	stop := context.AfterFunc(ctx, func() { _ = p.conn.SetDeadline(time.Now()) })
+	defer stop()
+	raw, err := readFrame(p.conn, MaxResponseBytes)
 	if err != nil {
 		return Response{}, ErrOutcomeUnknown
 	}
-	resp, err := DecodeResponse(raw, req)
-	if err != nil || ctx.Err() != nil {
+	resp, err := DecodeResponse(raw, p.req)
+	if err != nil || ctx.Err() != nil || p.ctx.Err() != nil {
 		return Response{}, ErrOutcomeUnknown
 	}
 	return resp, nil
+}
+
+// Close releases the channel and cancels pending I/O. It is safe to call
+// concurrently or after Await.
+func (p *PendingExchange) Close() {
+	if p != nil {
+		p.closed.Do(func() {
+			if p.stop != nil {
+				p.stop()
+			}
+			if p.conn != nil {
+				_ = p.conn.Close()
+			}
+		})
+	}
 }
 
 // ServeOne reads and processes one request on an already-authenticated

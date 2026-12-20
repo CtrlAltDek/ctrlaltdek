@@ -211,3 +211,50 @@ func TestChannelHandlesShortWrites(t *testing.T) {
 		t.Fatalf("bad frame: %v", w.data)
 	}
 }
+
+func TestBeginExchangeSeparatesHandoffFromResult(t *testing.T) {
+	client, server := net.Pipe()
+	allowed := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeOne(t.Context(), server, func(_ context.Context, req Request) (Response, error) {
+			<-allowed
+			return withResult(testResponse(req, OutcomeCompleted), `{}`), nil
+		})
+	}()
+	pending, err := BeginExchange(t.Context(), client, testRequest(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(allowed)
+	if response, err := pending.Await(t.Context()); err != nil || response.Outcome != OutcomeCompleted {
+		t.Fatalf("unexpected result: %+v %v", response, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pending.Await(t.Context()); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("second await accepted: %v", err)
+	}
+}
+
+func TestBeginExchangeCancellationCannotBeResetByAwait(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	sent := make(chan struct{})
+	go func() {
+		_, _ = readFrame(server, MaxRequestBytes)
+		close(sent)
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	pending, err := BeginExchange(ctx, client, testRequest(time.Now()))
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	<-sent
+	cancel()
+	if _, err := pending.Await(t.Context()); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("cancelled handoff accepted: %v", err)
+	}
+}
