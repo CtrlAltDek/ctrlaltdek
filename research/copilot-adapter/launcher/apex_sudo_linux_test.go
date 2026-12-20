@@ -123,6 +123,13 @@ func recheckApexSudoTarget(file *os.File) error {
 	return nil
 }
 
+func syntheticManagerError(which string, err error, output []byte) error {
+	if len(output) > 4096 {
+		output = output[:4096]
+	}
+	return fmt.Errorf("synthetic %s command failed: %w; output=%q", which, err, output)
+}
+
 func configureApexSyntheticSudo(u *ApexSystemdUnit, enabled string) (func(), error) {
 	if enabled == "" {
 		return func() {}, nil
@@ -162,6 +169,9 @@ func configureApexSyntheticSudo(u *ApexSystemdUnit, enabled string) (func(), err
 		var output apexBoundedOutput
 		cmd.Stdout, cmd.Stderr = &output, &output
 		err = cmd.Run()
+		if err != nil {
+			return "", syntheticManagerError(which, err, output.data)
+		}
 		return string(output.data), err
 	}
 	return func() { _ = sudo.Close() }, nil

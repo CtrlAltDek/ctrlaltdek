@@ -4,13 +4,25 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestSyntheticManagerErrorReportsBoundedOutput(t *testing.T) {
+	failure := errors.New("exit status 1")
+	output := []byte("transient unit rejected\n" + strings.Repeat("x", 5000))
+	err := syntheticManagerError("run", failure, output)
+	if !errors.Is(err, failure) || !strings.Contains(err.Error(), "transient unit rejected") ||
+		strings.Contains(err.Error(), "\n") || len(err.Error()) > 4200 {
+		t.Fatalf("unexpected manager diagnostic: %v", err)
+	}
+}
 
 type apexSudoInfo struct {
 	mode os.FileMode
