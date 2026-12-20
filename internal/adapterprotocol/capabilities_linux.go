@@ -27,11 +27,22 @@ const (
 	SupervisorStatusOther     byte = 'X'
 	SupervisorStatusExited    byte = 'O'
 
-	AdapterExitChannels = 10
-	AdapterExitProxy    = 11
-	AdapterExitExchange = 12
-	AdapterExitRuntime  = 13
-	AdapterExitSession  = 14
+	AdapterExitChannels          = 10
+	AdapterExitProxy             = 11
+	AdapterExitExchange          = 12
+	AdapterExitRuntime           = 13
+	AdapterExitSession           = 14
+	AdapterExitGuardOpen         = 16
+	AdapterExitGuardClose        = 17
+	AdapterExitGuardLimit        = 18
+	AdapterExitGuardFilter       = 19
+	AdapterExitGuardExec         = 20
+	AdapterExitRuntimePath       = 21
+	AdapterExitRuntimePermission = 22
+	AdapterExitRuntimeCancelled  = 23
+	AdapterExitRuntimeProtocol   = 24
+	AdapterExitRuntimeOption     = 25
+	AdapterExitRuntimeProcess    = 26
 )
 
 // SendCapabilities transfers the request, credential and managed-egress

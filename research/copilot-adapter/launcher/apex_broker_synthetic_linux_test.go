@@ -311,15 +311,26 @@ func logSyntheticSupervisorStatus(t *testing.T, control *net.UnixConn) {
 		return
 	}
 	labels := map[byte]string{
-		adapterprotocol.SupervisorStatusHandshake: "capability-handshake",
-		adapterprotocol.SupervisorStatusSpawn:     "adapter-spawn",
-		adapterprotocol.SupervisorStatusChannels:  "adapter-channels",
-		adapterprotocol.SupervisorStatusProxy:     "adapter-proxy-setup",
-		adapterprotocol.SupervisorStatusExchange:  "adapter-exchange",
-		adapterprotocol.SupervisorStatusRuntime:   "runtime-start",
-		adapterprotocol.SupervisorStatusSession:   "session-create",
-		adapterprotocol.SupervisorStatusOther:     "adapter-other",
-		adapterprotocol.SupervisorStatusExited:    "adapter-exited",
+		adapterprotocol.SupervisorStatusHandshake:    "capability-handshake",
+		adapterprotocol.SupervisorStatusSpawn:        "adapter-spawn",
+		adapterprotocol.SupervisorStatusChannels:     "adapter-channels",
+		adapterprotocol.SupervisorStatusProxy:        "adapter-proxy-setup",
+		adapterprotocol.SupervisorStatusExchange:     "adapter-exchange",
+		adapterprotocol.SupervisorStatusRuntime:      "runtime-start",
+		adapterprotocol.SupervisorStatusSession:      "session-create",
+		adapterprotocol.AdapterExitGuardOpen:         "guard-open",
+		adapterprotocol.AdapterExitGuardClose:        "guard-close",
+		adapterprotocol.AdapterExitGuardLimit:        "guard-limit",
+		adapterprotocol.AdapterExitGuardFilter:       "guard-filter",
+		adapterprotocol.AdapterExitGuardExec:         "guard-exec",
+		adapterprotocol.AdapterExitRuntimePath:       "runtime-path",
+		adapterprotocol.AdapterExitRuntimePermission: "runtime-permission",
+		adapterprotocol.AdapterExitRuntimeCancelled:  "runtime-cancelled",
+		adapterprotocol.AdapterExitRuntimeProtocol:   "runtime-protocol",
+		adapterprotocol.AdapterExitRuntimeOption:     "runtime-option",
+		adapterprotocol.AdapterExitRuntimeProcess:    "runtime-process",
+		adapterprotocol.SupervisorStatusOther:        "adapter-other",
+		adapterprotocol.SupervisorStatusExited:       "adapter-exited",
 	}
 	label, ok := labels[status[0]]
 	if !ok {

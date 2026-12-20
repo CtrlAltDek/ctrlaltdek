@@ -207,8 +207,44 @@ func runManaged(ctx context.Context) (resultErr error) {
 		return errManagedRuntime
 	case "session":
 		return errManagedSession
+	case "guard-open", "guard-close", "guard-limit", "guard-filter", "guard-exec",
+		"runtime-path", "runtime-permission", "runtime-cancelled", "runtime-protocol", "runtime-option", "runtime-process":
+		return managedRuntimeStage(failureStage)
 	}
 	return nil
+}
+
+type managedRuntimeStage string
+
+func (s managedRuntimeStage) Error() string { return "managed runtime startup failed" }
+
+func managedRuntimeExit(stage string) int {
+	switch stage {
+	case "guard-open":
+		return adapterprotocol.AdapterExitGuardOpen
+	case "guard-close":
+		return adapterprotocol.AdapterExitGuardClose
+	case "guard-limit":
+		return adapterprotocol.AdapterExitGuardLimit
+	case "guard-filter":
+		return adapterprotocol.AdapterExitGuardFilter
+	case "guard-exec":
+		return adapterprotocol.AdapterExitGuardExec
+	case "runtime-path":
+		return adapterprotocol.AdapterExitRuntimePath
+	case "runtime-permission":
+		return adapterprotocol.AdapterExitRuntimePermission
+	case "runtime-cancelled":
+		return adapterprotocol.AdapterExitRuntimeCancelled
+	case "runtime-protocol":
+		return adapterprotocol.AdapterExitRuntimeProtocol
+	case "runtime-option":
+		return adapterprotocol.AdapterExitRuntimeOption
+	case "runtime-process":
+		return adapterprotocol.AdapterExitRuntimeProcess
+	default:
+		return adapterprotocol.AdapterExitRuntime
+	}
 }
 
 func main() {
@@ -225,6 +261,10 @@ func main() {
 		err = errors.New("unsupported provider startup mode")
 	}
 	if err != nil {
+		var stage managedRuntimeStage
+		if errors.As(err, &stage) {
+			os.Exit(managedRuntimeExit(string(stage)))
+		}
 		switch {
 		case errors.Is(err, errManagedChannels):
 			os.Exit(adapterprotocol.AdapterExitChannels)

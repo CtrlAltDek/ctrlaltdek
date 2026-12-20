@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
@@ -101,7 +103,7 @@ type sdkSessionClient struct {
 func (c sdkSessionClient) create(ctx context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
 	if err := c.client.Start(ctx); err != nil {
 		if c.report != nil {
-			c.report("runtime")
+			c.report(runtimeFailureClass(err))
 		}
 		return nil, err
 	}
@@ -116,6 +118,34 @@ func (c sdkSessionClient) create(ctx context.Context, options *copilot.CreateSes
 		return nil, errors.New("provider session unavailable")
 	}
 	return s, nil
+}
+
+// Runtime errors can contain provider-controlled text; expose only fixed
+// diagnostic classes to the local supervisor.
+func runtimeFailureClass(err error) string {
+	text := strings.ToLower(err.Error())
+	for _, entry := range []struct{ match, class string }{
+		{"open runtime", "guard-open"}, {"close descriptors", "guard-close"},
+		{"limit descriptors", "guard-limit"}, {"install execution filter", "guard-filter"},
+		{"execute runtime", "guard-exec"}, {"unknown option", "runtime-option"},
+		{"invalid option", "runtime-option"}, {"protocol version", "runtime-protocol"},
+	} {
+		if strings.Contains(text, entry.match) {
+			return entry.class
+		}
+	}
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "runtime-cancelled"
+	case errors.Is(err, os.ErrPermission):
+		return "runtime-permission"
+	case errors.Is(err, os.ErrNotExist):
+		return "runtime-path"
+	case strings.Contains(text, "cli process exited"):
+		return "runtime-process"
+	default:
+		return "runtime"
+	}
 }
 
 func (c sdkSessionClient) forceStop() { c.client.ForceStop() }

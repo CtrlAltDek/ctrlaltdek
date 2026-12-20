@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,8 +14,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"golang.org/x/sys/unix"
 )
+
+func TestManagedRuntimeStagePreservesOnlyFixedCategory(t *testing.T) {
+	err := errors.Join(managedRuntimeStage("guard-open"), errors.New("synthetic-private-value"))
+	var stage managedRuntimeStage
+	if !errors.As(err, &stage) || stage.Error() != "managed runtime startup failed" ||
+		managedRuntimeExit(string(stage)) != adapterprotocol.AdapterExitGuardOpen {
+		t.Fatal("runtime failure category unavailable")
+	}
+}
 
 func TestTakeChannelsPreservesSeparateCloseOnExecSockets(t *testing.T) {
 	first, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)

@@ -123,6 +123,8 @@ func TestAdapterExitStatusIsBounded(t *testing.T) {
 		{adapterprotocol.AdapterExitExchange, adapterprotocol.SupervisorStatusExchange},
 		{adapterprotocol.AdapterExitRuntime, adapterprotocol.SupervisorStatusRuntime},
 		{adapterprotocol.AdapterExitSession, adapterprotocol.SupervisorStatusSession},
+		{adapterprotocol.AdapterExitGuardOpen, byte(adapterprotocol.AdapterExitGuardOpen)},
+		{adapterprotocol.AdapterExitRuntimeProcess, byte(adapterprotocol.AdapterExitRuntimeProcess)},
 		{99, adapterprotocol.SupervisorStatusOther},
 	} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestExitStatusChild$", "--", strconv.Itoa(test.code))

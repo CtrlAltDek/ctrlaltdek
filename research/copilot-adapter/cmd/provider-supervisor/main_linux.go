@@ -61,6 +61,9 @@ func supervise(ctx context.Context, control *net.UnixConn, path string, args ...
 func adapterExitStatus(err error) byte {
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
+		if exit.ExitCode() >= adapterprotocol.AdapterExitGuardOpen && exit.ExitCode() <= adapterprotocol.AdapterExitRuntimeProcess {
+			return byte(exit.ExitCode())
+		}
 		switch exit.ExitCode() {
 		case adapterprotocol.AdapterExitChannels:
 			return adapterprotocol.SupervisorStatusChannels

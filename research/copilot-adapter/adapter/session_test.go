@@ -92,8 +92,21 @@ func TestSDKSessionReportsRuntimeStartFailure(t *testing.T) {
 	defer client.ForceStop()
 	var stage string
 	wrapped := sdkSessionClient{client: client, report: func(value string) { stage = value }}
-	if _, err := wrapped.create(t.Context(), autoSessionOptions(SyntheticTokenProvider)); err == nil || stage != "runtime" {
+	if _, err := wrapped.create(t.Context(), autoSessionOptions(SyntheticTokenProvider)); err == nil || stage != "runtime-path" {
 		t.Fatalf("runtime startup failure not reported: stage=%q err=%v", stage, err)
+	}
+}
+
+func TestRuntimeFailureClassDoesNotExposeErrorText(t *testing.T) {
+	for _, test := range []struct{ message, want string }{
+		{"open runtime: synthetic-private-value", "guard-open"},
+		{"execute runtime: synthetic-private-value", "guard-exec"},
+		{"CLI process exited: synthetic-private-value", "runtime-process"},
+		{"synthetic-private-value", "runtime"},
+	} {
+		if got := runtimeFailureClass(errors.New(test.message)); got != test.want {
+			t.Fatalf("failure class = %q", got)
+		}
 	}
 }
 
