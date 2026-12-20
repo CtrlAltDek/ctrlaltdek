@@ -32,6 +32,26 @@ func TestApexManifestRequiresBothEntrypoints(t *testing.T) {
 	}
 }
 
+func TestApexCopilotRuntimeRequiresLibutil(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	manifest := []RootFile{
+		{Path: apexSupervisor, SHA256: digest, Executable: true},
+		{Path: apexAdapter, SHA256: digest, Executable: true},
+		{Path: apexCopilotAMD64Runtime, SHA256: digest},
+	}
+	if err := validateApexManifest(manifest); err == nil {
+		t.Fatal("runtime missing libutil accepted")
+	}
+	manifest = append(manifest, RootFile{Path: apexRuntimeLibutil, SHA256: digest})
+	if err := validateApexManifest(manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest[len(manifest)-1].Executable = true
+	if err := validateApexManifest(manifest); err == nil {
+		t.Fatal("executable libutil accepted")
+	}
+}
+
 func TestApexPreflightRejectsUntrustedInputs(t *testing.T) {
 	limits := Limits{MemoryBytes: 1024, CPUQuotaUS: 1000, CPUPeriodUS: 1000, PIDs: 1}
 	if err := PreflightApexRoot("/", nil, limits); err == nil {

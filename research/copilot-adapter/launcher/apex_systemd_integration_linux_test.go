@@ -143,6 +143,7 @@ func TestManagedManifestValidation(t *testing.T) {
 		{Path: apexSupervisor, SHA256: digest, Executable: true},
 		{Path: apexAdapter, SHA256: digest, Executable: true},
 		{Path: "opt/ctrlaltdek/copilot", SHA256: apexCLIHash, Executable: true},
+		{Path: apexRuntimeLibutil, SHA256: digest},
 	}
 	for path, hash := range apexPackageHashes {
 		manifest = append(manifest, RootFile{Path: apexPackageDir + path, SHA256: hash})
@@ -158,6 +159,11 @@ func TestManagedManifestValidation(t *testing.T) {
 		},
 		"nonexecutable bootstrap": func(m []RootFile) []RootFile {
 			m[0].Executable = false
+			return m
+		},
+		"missing runtime libutil": func(m []RootFile) []RootFile { return append(m[:4], m[5:]...) },
+		"executable runtime libutil": func(m []RootFile) []RootFile {
+			m[4].Executable = true
 			return m
 		},
 		"missing cache":        func(m []RootFile) []RootFile { return m[:len(m)-1] },

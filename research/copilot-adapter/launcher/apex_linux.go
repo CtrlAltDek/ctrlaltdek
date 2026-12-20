@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	apexSupervisor = "opt/ctrlaltdek/provider-supervisor"
-	apexAdapter    = "opt/ctrlaltdek/provider-adapter"
-	apexReadLimit  = 1 << 20
+	apexSupervisor          = "opt/ctrlaltdek/provider-supervisor"
+	apexAdapter             = "opt/ctrlaltdek/provider-adapter"
+	apexReadLimit           = 1 << 20
+	apexCopilotAMD64Runtime = "opt/ctrlaltdek/cache/pkg/linux-x64/1.0.129/prebuilds/linux-x64/runtime.node"
+	apexRuntimeLibutil      = "lib/x86_64-linux-gnu/libutil.so.1"
 )
 
 // PreflightApexRoot checks a trusted manifest and rootfs, but does not pin the
@@ -43,6 +45,11 @@ func validateApexManifest(entries []RootFile) error {
 	}
 	if adapter, ok := files[apexAdapter]; !ok || !adapter.Executable {
 		return errors.New("apex provider adapter must be manifest-listed as executable")
+	}
+	if _, ok := files[apexCopilotAMD64Runtime]; ok {
+		if lib, present := files[apexRuntimeLibutil]; !present || lib.Executable {
+			return errors.New("Apex Copilot runtime requires manifest-listed libutil.so.1")
+		}
 	}
 	return nil
 }
