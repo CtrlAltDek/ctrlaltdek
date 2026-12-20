@@ -59,9 +59,11 @@
           <textarea id="prompt" rows="3" maxlength="1000" placeholder="e.g. Create a temporary view of failing checks" required></textarea>
           <div class="prompt-actions">
             <button type="submit" class="btn btn-secondary" id="prompt-send">Send</button>
-            <span class="muted small">The agent edits views and proposes actions. It cannot approve them.</span>
+            <span id="agent-hint" class="muted small">The agent edits views and proposes actions. It cannot approve them.</span>
           </div>
         </form>
+        <p id="agent-availability" class="small" role="status" aria-live="polite" hidden></p>
+        <button id="agent-refresh" type="button" class="btn btn-sm" hidden>Check availability</button>
         <div id="examples" class="chips" role="group" aria-label="Example prompts"></div>
         <div id="agent-result" class="agent-result" aria-live="polite"></div>
       </section>

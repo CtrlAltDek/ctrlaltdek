@@ -2,6 +2,7 @@
 // rendered exclusively through textContent and fixed element types. No innerHTML.
 import * as R from "./render.js";
 import * as V from "./view-decisions.js";
+import * as C from "./copilot-auto.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -66,6 +67,7 @@ const S = {
   viewDecisions: null,
   viewDecisionAttempts: new Map(),
   agent: null,
+  copilotAuto: null,
   examples: [],
   harnesses: [],
   counters: {},
@@ -173,8 +175,12 @@ async function loadSnapshot() {
   }
   S.cursor = snap.cursor;
   S.stream = snap.stream || "";
-  if (S.mode?.profileId !== snap.mode?.profileId) S.viewDecisionAttempts.clear();
+  if (S.mode?.profileId !== snap.mode?.profileId || S.mode?.fixture !== snap.mode?.fixture) {
+    S.viewDecisionAttempts.clear();
+    setKids($("agent-result"));
+  }
   S.mode = snap.mode;
+  S.copilotAuto = null;
   S.viewDecisions = S.mode?.fixture ? null : await api("GET", "/v1/admin/view-proposals");
   S.workspaces = snap.workspaces || [];
   S.views = snap.views || [];
@@ -197,6 +203,7 @@ async function loadSnapshot() {
   if (!S.views.some((v) => v.id === S.viewId)) S.viewId = S.views.length ? S.views[0].id : null;
   S.colEls.clear();
   renderAll();
+  if (S.mode && !S.mode.fixture) refreshCopilotAuto();
   connectEvents();
 }
 
@@ -321,7 +328,10 @@ function schedule() {
   if (raf) return;
   raf = requestAnimationFrame(() => {
     raf = 0;
-    if (dirty.views) renderViews();
+    if (dirty.views) {
+      renderViews();
+      renderAgent();
+    }
     if (dirty.board) renderBoard();
     if (dirty.sources) renderSources();
     if (dirty.trusted) renderTrusted();
@@ -369,7 +379,7 @@ function renderTop() {
     setKids($("fixture-banner"),
       h("strong", null, "Live profile."),
       live.length ? ` Reading ${live.length} operator-registered read-only source${live.length > 1 ? "s" : ""} (${live.join(", ")}).` : " No sources are registered.",
-      " No agent, no provider writes, no fixture lab. Its storage, keys, history and grants are separate from the fixture profile.",
+      " Copilot Auto availability is shown in the agent panel. No provider writes or fixture lab. Its storage, keys, history and grants are separate from the fixture profile.",
     );
   }
   const sel = $("workspace");
@@ -418,6 +428,7 @@ function selectView(id) {
   S.openTools.clear();
   renderViews();
   renderBoard();
+  renderAgent();
 }
 
 // --- Rendering: columns ------------------------------------------------------------
@@ -688,7 +699,9 @@ function renderBoard() {
   const v = currentView();
   const host = $("columns");
   if (!v) {
-    setKids(host, h("p", { class: "empty" }, "No views in this workspace. Ask the agent to create one."));
+    setKids(host, h("p", { class: "empty" }, S.mode?.fixture
+      ? "No views in this workspace. Ask the agent to create one."
+      : "No views in this workspace. Select or create a view before asking Copilot Auto."));
     S.colEls.clear();
     return;
   }
@@ -750,11 +763,23 @@ function renderSources() {
 }
 
 function renderAgent() {
+  const live = !!S.mode && !S.mode.fixture;
   const a = S.agent;
-  $("agent-name").textContent = a ? `${a.name}${a.simulated ? " (simulated)" : ""}` : "";
+  $("agent-name").textContent = live ? "Copilot Auto" : a ? `${a.name}${a.simulated ? " (simulated)" : ""}` : "";
+  const ready = C.readiness(S.copilotAuto, currentView(), S.busy);
+  $("agent-availability").hidden = !live;
+  $("agent-availability").textContent = live ? ready.message : "";
+  $("agent-refresh").hidden = !live;
+  $("agent-refresh").disabled = S.busy;
+  $("prompt-send").disabled = S.busy || (live && !ready.enabled);
+  $("prompt-send").textContent = S.busy ? "Thinking…" : "Send";
+  $("agent-hint").textContent = live
+    ? "Requests may transfer data to the model. View changes require your separate decision."
+    : "The agent edits views and proposes actions. It cannot approve them.";
+  $("prompt").placeholder = live ? "Ask about the selected view" : "e.g. Create a temporary view of failing checks";
   const ex = $("examples");
   setKids(ex, 
-    ...S.examples.map((p) => {
+    ...(live ? [] : S.examples).map((p) => {
       const adversarial = /leak|inject/i.test(p);
       return h(
         "button",
@@ -773,13 +798,39 @@ function renderAgent() {
   );
 }
 
+let copilotAvailabilityGeneration = 0;
+async function refreshCopilotAuto() {
+  if (!S.mode || S.mode.fixture) return;
+  const profileId = S.mode.profileId;
+  const generation = ++copilotAvailabilityGeneration;
+  S.copilotAuto = null;
+  renderAgent();
+  const state = await C.availability(api);
+  if (generation !== copilotAvailabilityGeneration || S.mode?.fixture || S.mode?.profileId !== profileId) return;
+  S.copilotAuto = state;
+  renderAgent();
+}
+$("agent-refresh").addEventListener("click", refreshCopilotAuto);
+
 async function sendPrompt() {
   const prompt = $("prompt").value.trim();
   if (!prompt || S.busy) return;
+  const live = !!S.mode && !S.mode.fixture;
+  const view = currentView();
+  if (live && !C.readiness(S.copilotAuto, view, false).enabled) return;
+  const profileId = S.mode?.profileId;
+  const workspace = S.ws;
   S.busy = true;
-  $("prompt-send").disabled = true;
-  $("prompt-send").textContent = "Thinking…";
+  renderAgent();
   try {
+    if (live) {
+      const selected = { id: view.id, title: view.title, revision: view.revision };
+      const result = await C.send(api, prompt, workspace, selected);
+      if (S.mode?.profileId !== profileId || S.mode?.fixture || S.ws !== workspace) return;
+      setKids($("agent-result"), C.resultCard(h, result, selected, () => openTab("inbox", true)));
+      if (result.hasProposal || result.outcome === "unconfirmed") refreshViewDecisions();
+      return;
+    }
     const res = await guarded(() => api("POST", "/v1/inference/agent", { workspaceId: S.ws, viewId: S.viewId || "", prompt }));
     if (res) {
       showAgentResult(res);
@@ -789,8 +840,7 @@ async function sendPrompt() {
     }
   } finally {
     S.busy = false;
-    $("prompt-send").disabled = false;
-    $("prompt-send").textContent = "Send";
+    renderAgent();
   }
 }
 
@@ -1403,6 +1453,8 @@ $("view-delete").addEventListener("click", async () => {
 $("workspace").addEventListener("change", async (e) => {
   S.ws = e.target.value;
   S.viewId = null;
+  setKids($("agent-result"));
+  renderAgent();
   await guarded(loadSnapshot);
 });
 
