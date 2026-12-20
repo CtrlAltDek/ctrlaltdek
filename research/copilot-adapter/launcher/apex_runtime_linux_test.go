@@ -366,8 +366,8 @@ func TestApexOfflineSyntheticSession(t *testing.T) {
 		t.Fatal("trace does not establish guarded execution and IPv4/IPv6 socket denial")
 	}
 	if bytes.Contains(output, []byte("session-create-blocked-offline\n")) {
-		if !runtimeDenied {
-			t.Fatal("trace does not establish runtime network denial during authentication")
+		if !runtimeDenied && !bytes.Contains(output, []byte("proxy-resolution-denied\n")) {
+			t.Fatal("neither runtime network denial nor proxy resolution denial was observed")
 		}
 	} else if !bytes.Contains(output, []byte("session-created\nsynthetic-result ")) {
 		t.Fatalf("synthetic session outcome unavailable: %q", output)

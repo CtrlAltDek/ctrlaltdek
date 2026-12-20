@@ -48,6 +48,15 @@ func sessionFailureClass(err error) string {
 	return strings.Join(classes, ",")
 }
 
+func sessionBlockedOffline(err error, ctx context.Context, delivered, before, after int64) bool {
+	if err == nil || ctx.Err() != nil || delivered == 0 {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return (after > before && strings.Contains(message, "proxy")) ||
+		(strings.Contains(message, "network") && strings.Contains(message, "token"))
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -71,6 +80,14 @@ func run() error {
 		return errors.New("synthetic options unavailable")
 	}
 	var websockets atomic.Int64
+	var proxyRequests atomic.Int64
+	opts.Network = &copilot.NetworkConfig{
+		Scope: copilot.NetworkScopeRuntime,
+		ResolveProxy: func(context.Context, copilot.NetworkResolveProxyRequest) (string, error) {
+			proxyRequests.Add(1)
+			return "", errors.New("offline laboratory proxy denied")
+		},
+	}
 	opts.Models.RequestHandler.OpenWebSocket = func(*copilot.CopilotRequestContext) (copilot.CopilotWebSocketHandler, error) {
 		websockets.Add(1)
 		return nil, errors.New("offline laboratory websocket")
@@ -140,12 +157,14 @@ func run() error {
 		}
 		return result, err
 	}
+	proxyBeforeSession := proxyRequests.Load()
 	session, err := client.CreateSession(ctx, sessionOpts)
 	if err != nil || session == nil {
-		fmt.Printf("session-create-failed class=%s credential-callbacks=%d delivered=%d host=%s reason=%s denied-transfers=%d\n", sessionFailureClass(err), credentials.Load(), delivered.Load(), hostClass.Load(), reasonClass.Load(), transport.attempts.Load()+websockets.Load())
-		if err != nil && ctx.Err() == nil && delivered.Load() > 0 &&
-			strings.Contains(strings.ToLower(err.Error()), "network") &&
-			strings.Contains(strings.ToLower(err.Error()), "token") {
+		fmt.Printf("session-create-failed class=%s credential-callbacks=%d delivered=%d host=%s reason=%s denied-transfers=%d proxy-requests=%d\n", sessionFailureClass(err), credentials.Load(), delivered.Load(), hostClass.Load(), reasonClass.Load(), transport.attempts.Load()+websockets.Load(), proxyRequests.Load())
+		if sessionBlockedOffline(err, ctx, delivered.Load(), proxyBeforeSession, proxyRequests.Load()) {
+			if proxyRequests.Load() > proxyBeforeSession {
+				fmt.Println("proxy-resolution-denied")
+			}
 			fmt.Println("session-create-blocked-offline")
 			if err := client.Stop(); err != nil {
 				return errors.New("runtime shutdown failed")
