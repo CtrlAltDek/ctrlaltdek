@@ -44,7 +44,7 @@ func TestSyntheticPrivilegedInspectionRechecksUnit(t *testing.T) {
 		if which != "ctl" || !validSyntheticSystemctlArgs(u.name, args) {
 			return "", errors.New("unexpected manager invocation")
 		}
-		return fmt.Sprintf("LoadState=loaded\nActiveState=active\nMainPID=%s\nControlGroup=/system.slice/%s\nDescription=ctrlaltdek-apex:%s\nDynamicUser=yes\nJob=\nInvocationID=%s\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX AF_INET\n",
+		return fmt.Sprintf("LoadState=loaded\nActiveState=active\nMainPID=%s\nControlGroup=/system.slice/%s\nDescription=ctrlaltdek-apex:%s\nDynamicUser=yes\nJob=\nInvocationID=%s\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_INET AF_UNIX\n",
 			shownPID, u.name, u.name, shownInvocation), nil
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

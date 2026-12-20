@@ -359,6 +359,16 @@ func emptyApexJob(value string) bool {
 	return value == "" || value == "0" || value == "0 /"
 }
 
+func validApexAddressFamilies(value string, loopback bool) bool {
+	families := strings.Fields(value)
+	if !loopback {
+		return len(families) == 1 && families[0] == "AF_UNIX"
+	}
+	return len(families) == 2 &&
+		(families[0] == "AF_UNIX" && families[1] == "AF_INET" ||
+			families[0] == "AF_INET" && families[1] == "AF_UNIX")
+}
+
 // Start submits one credential-free, Unix-only unit with a finite runtime.
 // A submitted job with any uncertain result is reported as unknown, even if
 // a later stop succeeds. No capability handoff occurs here.
@@ -432,16 +442,12 @@ func (u *ApexSystemdUnit) Start(ctx context.Context) (ApexUnitProcess, error) {
 		return ApexUnitProcess{}, errors.Join(ErrApexStartUnknown, err)
 	}
 	pid, pidErr := strconv.Atoi(props["MainPID"])
-	families := "AF_UNIX"
-	if u.cfg.syntheticLoopback {
-		families = "AF_UNIX AF_INET"
-	}
 	if pidErr != nil || pid <= 1 || props["LoadState"] != "loaded" || props["ActiveState"] != "active" ||
 		props["ControlGroup"] != "/system.slice/"+u.name || props["Description"] != "ctrlaltdek-apex:"+u.name ||
 		props["RuntimeMaxUSec"] != strconv.FormatInt(int64(u.cfg.Runtime/time.Second), 10)+"s" ||
 		(props["RuntimeRandomizedExtraUSec"] != "0" && props["RuntimeRandomizedExtraUSec"] != "0s") ||
 		props["Restart"] != "no" || props["PrivateNetwork"] != "yes" ||
-		strings.TrimSpace(props["RestrictAddressFamilies"]) != families ||
+		!validApexAddressFamilies(props["RestrictAddressFamilies"], u.cfg.syntheticLoopback) ||
 		props["Type"] != "exec" || props["DynamicUser"] != "yes" || !emptyApexJob(props["Job"]) ||
 		!validApexInvocation(props["InvocationID"]) {
 		return ApexUnitProcess{}, errors.Join(ErrApexStartUnknown, errors.New("unit startup or expiry not confirmed"))

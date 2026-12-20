@@ -28,6 +28,26 @@ func testApexSystemdUnit() *ApexSystemdUnit {
 	}
 }
 
+func TestApexAddressFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		value    string
+		loopback bool
+		want     bool
+	}{
+		{"AF_UNIX", false, true},
+		{"AF_UNIX AF_INET", true, true},
+		{"AF_INET AF_UNIX", true, true},
+		{"AF_INET", true, false},
+		{"AF_UNIX AF_UNIX", true, false},
+		{"AF_UNIX AF_INET AF_INET6", true, false},
+		{"AF_INET AF_UNIX", false, false},
+	} {
+		if got := validApexAddressFamilies(tc.value, tc.loopback); got != tc.want {
+			t.Errorf("families %q, loopback %v: got %v", tc.value, tc.loopback, got)
+		}
+	}
+}
+
 func TestApexSystemdRequiresBoundedUnit(t *testing.T) {
 	u := testApexSystemdUnit()
 	if err := validateApexSystemdConfig(u.cfg); err != nil {

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -106,7 +105,7 @@ func (i *syntheticSudoInspection) verifyUnit() error {
 		p["MainPID"] != strconv.Itoa(i.process.PID) || p["ControlGroup"] != "/system.slice/"+u.name ||
 		p["Description"] != "ctrlaltdek-apex:"+u.name || p["DynamicUser"] != "yes" ||
 		!emptyApexJob(p["Job"]) || p["InvocationID"] != invocation || p["PrivateNetwork"] != "yes" ||
-		strings.TrimSpace(p["RestrictAddressFamilies"]) != "AF_UNIX AF_INET" {
+		!validApexAddressFamilies(p["RestrictAddressFamilies"], true) {
 		return errors.New("synthetic unit identity changed")
 	}
 	group, err := u.ops.openGroup(u.name)
