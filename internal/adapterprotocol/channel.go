@@ -17,6 +17,8 @@ var (
 	ErrExecution      = errors.New("provider adapter execution failed")
 )
 
+const maxHandoffDuration = 5 * time.Second
+
 // Exchange sends one request over an already-established private channel and
 // reads its correlated response. It owns and closes conn. Any failure after a
 // send is attempted is ambiguous and must not be automatically retried.
@@ -64,6 +66,17 @@ func BeginExchange(ctx context.Context, conn net.Conn, req Request) (*PendingExc
 	}
 	deadline := time.UnixMilli(req.DeadlineUnixMS)
 	if err := setDeadline(ctx, conn, deadline); err != nil {
+		_ = conn.Close()
+		return nil, ErrInvalidFrame
+	}
+	handoffDeadline := time.Now().Add(maxHandoffDuration)
+	if deadline.Before(handoffDeadline) {
+		handoffDeadline = deadline
+	}
+	if d, ok := ctx.Deadline(); ok && d.Before(handoffDeadline) {
+		handoffDeadline = d
+	}
+	if err := conn.SetWriteDeadline(handoffDeadline); err != nil {
 		_ = conn.Close()
 		return nil, ErrInvalidFrame
 	}
