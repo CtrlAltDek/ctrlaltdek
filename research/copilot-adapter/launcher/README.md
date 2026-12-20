@@ -195,8 +195,10 @@ manifest-verified rootfs and a separate, bounded syscall trace. It waits for
 an independent check of the process's root, network and mount namespaces,
 capabilities, UID, seccomp state, read-only root and cgroup limits before
 starting the CLI. The service uses a private network namespace, Unix-only
-socket policy, private temporary state and finite CPU, memory, process and
-time limits. The driver supplies only a fixed synthetic token and synthetic
+socket policy, private temporary state, a read-only empty `/sys`, and finite
+CPU, memory, process and time limits. It checks the root by device and inode
+because a private mount namespace can give it a different pathname.
+The driver supplies only a fixed synthetic token and synthetic
 request, with no inherited CLI environment or logged-in-user fallback.
 
 The single-threaded `apex-exec-guard.c.txt` opens the pinned in-root CLI,

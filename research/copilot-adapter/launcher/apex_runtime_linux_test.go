@@ -17,10 +17,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
+	"golang.org/x/sys/unix"
 )
 
 const apexCLIHash = "d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3"
@@ -117,6 +119,7 @@ func TestApexOfflineRuntime(t *testing.T) {
 		"--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register pidfd_getfd",
 		"--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M",
 		"--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=64M",
+		"--property=TemporaryFileSystem=/sys:ro,nosuid,nodev,noexec,size=4k",
 		"--property=MemoryMax=2G", "--property=MemorySwapMax=0",
 		"--property=CPUQuota=100%", "--property=CPUQuotaPeriodSec=100ms",
 		"--property=TasksMax=128", "--property=LimitCORE=0", "--property=LimitNOFILE=4096",
@@ -199,6 +202,11 @@ func inspectApexOfflineUnit(t *testing.T, unit, root string) string {
 	if err != nil || parseErr != nil || pid <= 1 {
 		t.Fatal("cannot identify sandbox process")
 	}
+	pidfd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		t.Fatal("cannot pin sandbox process identity")
+	}
+	defer unix.Close(pidfd)
 	proc := fmt.Sprintf("/proc/%d", pid)
 	status, err := os.ReadFile(filepath.Join(proc, "status"))
 	if err != nil || !strings.Contains(string(status), "CapEff:\t0000000000000000\n") ||
@@ -223,36 +231,32 @@ func inspectApexOfflineUnit(t *testing.T, unit, root string) string {
 	if !foundUID {
 		t.Fatal("sandbox UID unavailable")
 	}
-	for _, name := range []string{"root", "ns/net", "ns/mnt"} {
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal("cannot inspect verified root")
+	}
+	rootStat, ok := rootInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("cannot identify verified root")
+	}
+	identity, err := exec.Command("sudo", "-n", "stat", "-Lc", "%d:%i", "--", filepath.Join(proc, "root")).Output()
+	if err != nil || strings.TrimSpace(string(identity)) != fmt.Sprintf("%d:%d", rootStat.Dev, rootStat.Ino) {
+		t.Fatal("sandbox root identity differs from verified root")
+	}
+	for _, name := range []string{"ns/net", "ns/mnt"} {
 		value, err := exec.Command("sudo", "-n", "readlink", "--", filepath.Join(proc, name)).Output()
 		if err != nil {
 			t.Fatalf("cannot inspect %s", name)
 		}
 		got := strings.TrimSpace(string(value))
-		if name == "root" {
-			if got != root {
-				t.Fatal("sandbox root differs from verified root")
-			}
-		} else {
-			host, err := os.Readlink(filepath.Join("/proc/self", name))
-			if err != nil || got == host {
-				t.Fatalf("sandbox %s is not isolated", name)
-			}
+		host, err := os.Readlink(filepath.Join("/proc/self", name))
+		if err != nil || got == host {
+			t.Fatalf("sandbox %s is not isolated", name)
 		}
-		mounts, err := exec.Command("sudo", "-n", "cat", "--", filepath.Join(proc, "mountinfo")).Output()
-		if err != nil {
-			t.Fatal("cannot inspect sandbox mounts")
-		}
-		readOnlyRoot := false
-		for _, line := range strings.Split(string(mounts), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 6 && fields[4] == "/" && strings.Contains(","+fields[5]+",", ",ro,") {
-				readOnlyRoot = true
-			}
-		}
-		if !readOnlyRoot {
-			t.Fatal("sandbox root is not read-only")
-		}
+	}
+	mounts, err := exec.Command("sudo", "-n", "cat", "--", filepath.Join(proc, "mountinfo")).Output()
+	if err != nil || !safeApexMounts(string(mounts)) {
+		t.Fatal("sandbox mounts are not isolated and bounded")
 	}
 	cgroup, err := os.ReadFile(filepath.Join(proc, "cgroup"))
 	if err != nil || !strings.HasPrefix(string(cgroup), "0::/") {
@@ -270,5 +274,71 @@ func inspectApexOfflineUnit(t *testing.T, unit, root string) string {
 			t.Fatalf("sandbox %s is not enforced", name)
 		}
 	}
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	if n, err := unix.Poll(fds, 0); err != nil || n != 0 {
+		t.Fatal("sandbox process changed during inspection")
+	}
 	return group
+}
+
+func safeApexMounts(mounts string) bool {
+	type requirement struct{ fs, access string }
+	required := map[string]requirement{
+		"/":    {"", "ro"},
+		"/tmp": {"tmpfs", "rw"},
+		"/run": {"tmpfs", "rw"},
+		"/sys": {"tmpfs", "ro"},
+	}
+	found := map[string]bool{}
+	for _, line := range strings.Split(mounts, "\n") {
+		parts := strings.SplitN(line, " - ", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		fields, fs := strings.Fields(parts[0]), strings.Fields(parts[1])
+		if len(fields) < 6 || len(fs) < 1 {
+			continue
+		}
+		req, ok := required[fields[4]]
+		if !ok {
+			continue
+		}
+		opts := "," + fields[5] + ","
+		valid := (req.fs == "" || fs[0] == req.fs) && strings.Contains(opts, ","+req.access+",")
+		if fields[4] != "/" {
+			valid = valid && strings.Contains(opts, ",nosuid,") && strings.Contains(opts, ",nodev,") &&
+				strings.Contains(opts, ",noexec,")
+		}
+		found[fields[4]] = valid
+	}
+	for mount := range required {
+		if !found[mount] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSafeApexMounts(t *testing.T) {
+	const root = "1 0 8:1 / / ro,relatime - ext4 /dev/test rw\n"
+	const tmp = "2 1 0:2 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n"
+	const run = "3 1 0:3 / /run rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n"
+	const sys = "4 1 0:4 / /sys ro,nosuid,nodev,noexec - tmpfs tmpfs ro\n"
+	valid := root + tmp + run + sys
+	if !safeApexMounts(valid) {
+		t.Fatal("safe mount configuration rejected")
+	}
+	for name, mounts := range map[string]string{
+		"missing":        root + tmp + run,
+		"writable root":  strings.Replace(valid, "/ / ro,", "/ / rw,", 1),
+		"host sysfs":     strings.Replace(valid, "- tmpfs tmpfs ro", "- sysfs sysfs ro", 1),
+		"executable tmp": strings.Replace(valid, "/tmp rw,nosuid,nodev,noexec", "/tmp rw,nosuid,nodev", 1),
+		"writable sys":   strings.Replace(valid, "/sys ro,", "/sys rw,", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if safeApexMounts(mounts) {
+				t.Fatal("unsafe mount configuration accepted")
+			}
+		})
+	}
 }
