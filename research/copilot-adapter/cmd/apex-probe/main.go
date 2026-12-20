@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/research/copilot-adapter/adapter"
 	copilot "github.com/microsoft/copilot-sdk/go/v2"
 	"golang.org/x/sys/unix"
@@ -55,6 +57,22 @@ func sessionBlockedOffline(err error, ctx context.Context, delivered, before, af
 	message := strings.ToLower(err.Error())
 	return (after > before && strings.Contains(message, "proxy")) ||
 		(strings.Contains(message, "network") && strings.Contains(message, "token"))
+}
+
+func readLabRequest(r io.Reader) (adapterprotocol.Request, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return adapterprotocol.Request{}, errors.New("laboratory request unavailable")
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || size > 4096 {
+		return adapterprotocol.Request{}, errors.New("laboratory request rejected")
+	}
+	raw := make([]byte, size)
+	if _, err := io.ReadFull(r, raw); err != nil {
+		return adapterprotocol.Request{}, errors.New("laboratory request unavailable")
+	}
+	return adapterprotocol.DecodeRequest(raw, time.Now())
 }
 
 func main() {
@@ -102,6 +120,15 @@ func run() error {
 	if _, err := io.ReadFull(os.Stdin, signal[:]); err != nil || signal[0] != 's' {
 		return errors.New("inspection authorization unavailable")
 	}
+	req, err := readLabRequest(os.Stdin)
+	if err != nil {
+		return errors.New("synthetic broker request unavailable")
+	}
+	channel, err := newLabChannel(os.Stdin, os.Stdout)
+	if err != nil {
+		return errors.New("synthetic broker channel unavailable")
+	}
+	defer channel.Close()
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		fd, err := unix.Socket(family, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 		if err == nil {
@@ -115,6 +142,11 @@ func run() error {
 	fmt.Println("ip-sockets-denied")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	credential, err := adapterprotocol.NewSyntheticCredentialClient(ctx, channel, req)
+	if err != nil {
+		return errors.New("synthetic credential channel unavailable")
+	}
+	defer credential.Close()
 	client := copilot.NewClient(opts)
 	defer client.ForceStop()
 	if err := client.Start(ctx); err != nil {
@@ -127,6 +159,7 @@ func run() error {
 	hostClass.Store("none")
 	reasonClass.Store("none")
 	sessionOpts := adapter.SyntheticSessionOptions()
+	fmt.Println("credential-channel-ready")
 	sessionOpts.GitHub.TokenProvider = func(args copilot.GitHubTokenProviderArgs) (*copilot.GitHubTokenProviderResult, error) {
 		credentials.Add(1)
 		switch args.Host {
@@ -151,11 +184,16 @@ func run() error {
 		default:
 			reasonClass.Store("other")
 		}
-		result, err := adapter.SyntheticTokenProvider(args)
-		if err == nil && result != nil && result.Token != nil {
-			delivered.Add(1)
+		if args.Host != "github.com" && args.Host != "https://github.com" {
+			return nil, errors.New("synthetic credential host denied")
 		}
-		return result, err
+		token, expiry, err := credential.Get("github.com", string(args.Reason))
+		remaining := int64(time.Until(expiry) / time.Second)
+		if err != nil || remaining <= 3600 {
+			return nil, errors.New("synthetic credential unavailable")
+		}
+		delivered.Add(1)
+		return copilot.GitHubTokenResult(&copilot.GitHubToken{AccessToken: token, ExpiresIn: remaining}), nil
 	}
 	proxyBeforeSession := proxyRequests.Load()
 	session, err := client.CreateSession(ctx, sessionOpts)

@@ -201,10 +201,15 @@ paths use read-only binds to systemd's mode-000 directory, because automatic
 API and private-tmp mounts can override `InaccessiblePaths=`. It checks
 those path restrictions and the root by device and inode
 because a private mount namespace can give it a different pathname.
-The driver uses a fixed synthetic credential and synthetic prompt, with no
-inherited CLI environment or logged-in-user fallback. It denies HTTP and
-WebSocket transfers and probes IPv4 and IPv6 socket restrictions before
-starting the actual runtime.
+The driver requests the fixed synthetic credential over a bounded channel from
+the test-side broker and uses a synthetic prompt, with no inherited CLI
+environment or logged-in-user fallback. The systemd laboratory carries the
+credential frames over its existing stdio pipes, not the production launcher's
+separate fd 4 capability socket. The test broker checks the request binding and
+authorizes one initial delivery. This is a laboratory transport, not proof of
+production channel identity, live custody or authorization. The probe denies
+HTTP and WebSocket transfers and tests IPv4 and IPv6 socket restrictions
+before starting the actual runtime.
 
 The single-threaded `apex-exec-guard.c.txt` opens the pinned in-root CLI,
 duplicates it onto fd 1024 with close-on-exec, lowers the hard and soft
@@ -275,6 +280,16 @@ authentication, discovery, or inference traffic is broker-mediated.
 The actual SDK requested the synthetic credential for `https://github.com`;
 the adapter maps exactly that value and `github.com` to the canonical broker
 host `github.com`. Other hosts and URL forms remain denied.
+
+With the runtime-scope proxy resolver configured to deny every request, the
+actual runtime started, received the fixed synthetic credential and invoked
+the resolver once during session creation. Session creation failed; the
+inference callbacks were not reached. The disconnected test passed, and trace
+`/tmp/cad-apex-proxy.0oJZ1k/runtime.trace` has SHA-256
+`87bf18ce5a0e531556758dc8993509402c56c1d253a3eac28c8b824be4423028`.
+The synthetic token was not found in the trace and the transient service was
+gone afterward. This shows a proxy-resolution callback, not request-level
+authentication mediation or a successful session.
 
 ## Gaia memory-controller investigation
 

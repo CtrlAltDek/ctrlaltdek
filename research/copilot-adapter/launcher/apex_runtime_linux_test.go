@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -338,10 +340,58 @@ func TestApexOfflineSyntheticSession(t *testing.T) {
 	if err := verifyRootFS(root, "opt/ctrlaltdek/probe", manifest); err != nil {
 		t.Fatalf("runtime root changed during service setup: %v", err)
 	}
-	if _, err := parent.Write([]byte("s")); err != nil {
+	req := adapterprotocol.Request{
+		Version: adapterprotocol.Version, RequestID: unit, ProfileID: "apex-synthetic",
+		ProcessorID: "apex-synthetic", CredentialGeneration: "apex-synthetic",
+		DeadlineUnixMS: time.Now().Add(90 * time.Second).UnixMilli(), ModelPolicy: adapterprotocol.ModelAuto,
+		UnknownProcessorPolicy: adapterprotocol.AllowUnknownProcessor,
+		PayloadJSON:            `{"prompt":"synthetic offline test"}`, MaxOutputBytes: 4096,
+	}
+	request, err := adapterprotocol.EncodeRequest(req, time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
-	output, err := io.ReadAll(reader)
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(request)))
+	if _, err := parent.Write(append(append([]byte("s"), header[:]...), request...)); err != nil {
+		t.Fatal(err)
+	}
+	var status bytes.Buffer
+	for _, expected := range []string{"ip-sockets-denied\n", "runtime-started\n", "credential-channel-ready\n"} {
+		line, readErr := reader.ReadString('\n')
+		status.WriteString(line)
+		if readErr != nil || line != expected {
+			t.Fatalf("laboratory probe did not reach credential handoff: %q, %v", status.String(), readErr)
+		}
+	}
+	broker, peer := net.Pipe()
+	defer peer.Close()
+	served := make(chan error, 1)
+	var authorized bool
+	go func() {
+		served <- adapterprotocol.ServeSyntheticCredentials(ctx, broker, req, req.CredentialGeneration,
+			func(_ context.Context, attempt adapterprotocol.CredentialAttempt) error {
+				if attempt.Host != "github.com" || attempt.Reason != "initial" || attempt.Sequence != 1 {
+					return fmt.Errorf("unexpected synthetic credential attempt")
+				}
+				authorized = true
+				return nil
+			})
+	}()
+	if err := relayApexFrame(reader, peer); err != nil {
+		t.Fatal("synthetic broker request unavailable")
+	}
+	if err := relayApexFrame(peer, parent); err != nil {
+		t.Fatal("synthetic broker response unavailable")
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil || !authorized {
+		t.Fatal("synthetic credential was not authorized")
+	}
+	rest, err := io.ReadAll(reader)
+	output := append(status.Bytes(), rest...)
 	waitErr := cmd.Wait()
 	finished = true
 	if err != nil || waitErr != nil {
@@ -356,6 +406,9 @@ func TestApexOfflineSyntheticSession(t *testing.T) {
 	}
 	if !apexNativeMapping.Match(traceBytes) {
 		t.Fatal("trace does not establish executable mapping of the verified native addon")
+	}
+	if bytes.Contains(traceBytes, []byte(adapterprotocol.SyntheticCredential)) {
+		t.Fatal("synthetic credential appeared in trace")
 	}
 	if !bytes.Contains(output, []byte("ip-sockets-denied\nruntime-started\n")) ||
 		!bytes.Contains(output, []byte("\nruntime-stopped\n")) {
@@ -380,6 +433,37 @@ func TestApexOfflineSyntheticSession(t *testing.T) {
 		t.Fatal("laboratory cgroup remains populated")
 	}
 	t.Logf("runtime observed; status %q; trace %s", strings.TrimSpace(string(output)), tracePath)
+}
+
+func relayApexFrame(r io.Reader, w io.Writer) error {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || size > 16<<10 {
+		return fmt.Errorf("synthetic credential frame rejected")
+	}
+	if n, err := w.Write(header[:]); err != nil {
+		return err
+	} else if n != len(header) {
+		return io.ErrShortWrite
+	}
+	_, err := io.CopyN(w, r, int64(size))
+	return err
+}
+
+func TestRelayApexFrame(t *testing.T) {
+	for _, raw := range [][]byte{nil, {0, 0, 0, 0}, {0, 0, 64, 1}, {0, 0, 0, 2, 'a'}} {
+		if err := relayApexFrame(bytes.NewReader(raw), io.Discard); err == nil {
+			t.Fatal("invalid frame accepted")
+		}
+	}
+	raw := []byte{0, 0, 0, 2, 'o', 'k'}
+	var out bytes.Buffer
+	if err := relayApexFrame(bytes.NewReader(raw), &out); err != nil || !bytes.Equal(raw, out.Bytes()) {
+		t.Fatalf("valid frame rejected: %v", err)
+	}
 }
 
 type boundedTrace struct {
