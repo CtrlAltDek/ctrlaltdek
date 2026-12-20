@@ -15,6 +15,7 @@ import (
 	"slices"
 	"syscall"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
 	"github.com/ctrlaltdek/ctrlaltdek/research/copilot-adapter/adapter"
 	copilot "github.com/microsoft/copilot-sdk/go/v2"
@@ -24,6 +25,12 @@ import (
 const (
 	runtimePath = "/opt/ctrlaltdek/exec-guard"
 	stateDir    = "/run/ctrlaltdek"
+)
+
+var (
+	errManagedChannels = errors.New("managed capability setup failed")
+	errManagedProxy    = errors.New("managed proxy setup failed")
+	errManagedExchange = errors.New("managed exchange failed")
 )
 
 type denyTransport struct{}
@@ -145,7 +152,7 @@ func configureRuntime(options *copilot.ClientOptions) error {
 func runManaged(ctx context.Context) (resultErr error) {
 	conns, err := takeCapabilities(3, 4, 5)
 	if err != nil {
-		return err
+		return errManagedChannels
 	}
 	request, credential := conns[0], conns[1]
 	control, err := providerproxy.NewControlClient(conns[2].(*net.UnixConn))
@@ -153,7 +160,7 @@ func runManaged(ctx context.Context) (resultErr error) {
 		for _, conn := range conns {
 			_ = conn.Close()
 		}
-		return err
+		return errManagedChannels
 	}
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -169,7 +176,7 @@ func runManaged(ctx context.Context) (resultErr error) {
 		_ = request.Close()
 		_ = credential.Close()
 		_ = control.Close()
-		return err
+		return errManagedProxy
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, proxy.Close())
@@ -179,7 +186,7 @@ func runManaged(ctx context.Context) (resultErr error) {
 		default:
 		}
 	}()
-	return adapter.ServeBoundOne(sessionCtx, request, credential, func() (*copilot.Client, error) {
+	err = adapter.ServeBoundOne(sessionCtx, request, credential, func() (*copilot.Client, error) {
 		options, err := adapter.ManagedClientOptions(runtimePath, stateDir, proxy)
 		if err != nil {
 			return nil, err
@@ -189,6 +196,10 @@ func runManaged(ctx context.Context) (resultErr error) {
 		}
 		return copilot.NewClient(options), nil
 	})
+	if err != nil {
+		return errManagedExchange
+	}
+	return nil
 }
 
 func main() {
@@ -205,6 +216,15 @@ func main() {
 		err = errors.New("unsupported provider startup mode")
 	}
 	if err != nil {
-		os.Exit(1)
+		switch {
+		case errors.Is(err, errManagedChannels):
+			os.Exit(adapterprotocol.AdapterExitChannels)
+		case errors.Is(err, errManagedProxy):
+			os.Exit(adapterprotocol.AdapterExitProxy)
+		case errors.Is(err, errManagedExchange):
+			os.Exit(adapterprotocol.AdapterExitExchange)
+		default:
+			os.Exit(1)
+		}
 	}
 }

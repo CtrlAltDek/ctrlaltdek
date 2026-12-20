@@ -24,6 +24,11 @@ func supervise(ctx context.Context, control *net.UnixConn, path string, args ...
 		return errors.New("supervisor control unavailable")
 	}
 	defer control.Close()
+	status := adapterprotocol.SupervisorStatusHandshake
+	defer func() {
+		_ = control.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+		_, _ = control.Write([]byte{status})
+	}()
 	handshakeCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	files, err := adapterprotocol.ReceiveCapabilities(handshakeCtx, control)
 	cancel()
@@ -38,6 +43,7 @@ func supervise(ctx context.Context, control *net.UnixConn, path string, args ...
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = []string{}
 	cmd.ExtraFiles = files[:]
+	status = adapterprotocol.SupervisorStatusSpawn
 	if err := cmd.Start(); err != nil {
 		return errors.New("provider adapter failed to start")
 	}
@@ -45,9 +51,26 @@ func supervise(ctx context.Context, control *net.UnixConn, path string, args ...
 		_ = file.Close()
 	}
 	if err := cmd.Wait(); err != nil {
+		status = adapterExitStatus(err)
 		return errors.New("provider adapter failed")
 	}
+	status = adapterprotocol.SupervisorStatusExited
 	return nil
+}
+
+func adapterExitStatus(err error) byte {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		switch exit.ExitCode() {
+		case adapterprotocol.AdapterExitChannels:
+			return adapterprotocol.SupervisorStatusChannels
+		case adapterprotocol.AdapterExitProxy:
+			return adapterprotocol.SupervisorStatusProxy
+		case adapterprotocol.AdapterExitExchange:
+			return adapterprotocol.SupervisorStatusExchange
+		}
+	}
+	return adapterprotocol.SupervisorStatusOther
 }
 
 func waitForCleanup(ctx context.Context, err error) error {

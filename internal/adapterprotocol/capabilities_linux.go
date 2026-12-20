@@ -14,6 +14,22 @@ import (
 
 const capabilityCount = 3
 
+// Supervisor status is advisory process-lifecycle evidence, not proof of
+// credential delivery, transfer outcome, or isolation.
+const (
+	SupervisorStatusHandshake byte = 'H'
+	SupervisorStatusSpawn     byte = 'S'
+	SupervisorStatusChannels  byte = 'C'
+	SupervisorStatusProxy     byte = 'P'
+	SupervisorStatusExchange  byte = 'E'
+	SupervisorStatusOther     byte = 'X'
+	SupervisorStatusExited    byte = 'O'
+
+	AdapterExitChannels = 10
+	AdapterExitProxy    = 11
+	AdapterExitExchange = 12
+)
+
 // SendCapabilities transfers the request, credential and managed-egress
 // socket endpoints to a separately verified supervisor. Control is an
 // authenticated private Unix stream; possession alone does not establish

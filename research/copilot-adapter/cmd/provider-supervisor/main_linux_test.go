@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
+	"strconv"
 	"testing"
 	"time"
 
@@ -71,6 +73,10 @@ func TestSupervisorPassesSeparateCapabilitiesAndClosesCopies(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	var status [1]byte
+	if _, err := io.ReadFull(control, status[:]); err != nil || status[0] != adapterprotocol.SupervisorStatusExited {
+		t.Fatal("supervisor did not report bounded child status")
+	}
 	for _, peer := range peers {
 		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatalf("supervisor retained capability after child exit: %v", err)
@@ -88,9 +94,39 @@ func TestWaitForCleanupPreservesChildOutcome(t *testing.T) {
 			t.Fatal("supervisor exited before cleanup")
 		default:
 		}
+
 		cancel()
 		if err := <-done; !errors.Is(err, childErr) {
 			t.Fatalf("child outcome changed: %v", err)
+		}
+	}
+}
+
+func TestExitStatusChild(t *testing.T) {
+	if os.Getenv("CAD_EXIT_CHILD") != "1" {
+		t.Skip("helper process")
+	}
+	code, err := strconv.Atoi(os.Args[len(os.Args)-1])
+	if err != nil {
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+
+func TestAdapterExitStatusIsBounded(t *testing.T) {
+	for _, test := range []struct {
+		code int
+		want byte
+	}{
+		{adapterprotocol.AdapterExitChannels, adapterprotocol.SupervisorStatusChannels},
+		{adapterprotocol.AdapterExitProxy, adapterprotocol.SupervisorStatusProxy},
+		{adapterprotocol.AdapterExitExchange, adapterprotocol.SupervisorStatusExchange},
+		{99, adapterprotocol.SupervisorStatusOther},
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestExitStatusChild$", "--", strconv.Itoa(test.code))
+		cmd.Env = []string{"CAD_EXIT_CHILD=1"}
+		if got := adapterExitStatus(cmd.Run()); got != test.want {
+			t.Fatalf("exit %d reported status %q", test.code, got)
 		}
 	}
 }

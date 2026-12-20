@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -217,6 +218,22 @@ func TestApexSyntheticBrokerAndDenyProxy(t *testing.T) {
 				return adapterprotocol.Response{}, errors.New("synthetic credential unavailable")
 			}
 			_ = c.Close()
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for {
+				released := false
+				for _, record := range log.List(100) {
+					released = released || record.Kind == "model.credential.outcome" && record.Outcome == "released"
+				}
+				if released {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return adapterprotocol.Response{}, errors.New("synthetic credential audit unavailable")
+				case <-ticker.C:
+				}
+			}
 			p, err := providerproxy.NewControlClient(peerControl.(*net.UnixConn))
 			if err != nil {
 				return adapterprotocol.Response{}, err
@@ -280,6 +297,33 @@ func checkSyntheticAudit(t *testing.T, log *audit.Log) {
 	if err := log.Verify(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func logSyntheticSupervisorStatus(t *testing.T, control *net.UnixConn) {
+	t.Helper()
+	if err := control.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Log("synthetic supervisor status unavailable")
+		return
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(control, status[:]); err != nil {
+		t.Log("synthetic supervisor status unavailable")
+		return
+	}
+	labels := map[byte]string{
+		adapterprotocol.SupervisorStatusHandshake: "capability-handshake",
+		adapterprotocol.SupervisorStatusSpawn:     "adapter-spawn",
+		adapterprotocol.SupervisorStatusChannels:  "adapter-channels",
+		adapterprotocol.SupervisorStatusProxy:     "adapter-proxy-setup",
+		adapterprotocol.SupervisorStatusExchange:  "adapter-exchange",
+		adapterprotocol.SupervisorStatusOther:     "adapter-other",
+		adapterprotocol.SupervisorStatusExited:    "adapter-exited",
+	}
+	label, ok := labels[status[0]]
+	if !ok {
+		label = "invalid"
+	}
+	t.Logf("synthetic supervisor advisory status: %s", label)
 }
 
 func TestApexSystemdManagedSyntheticRuntime(t *testing.T) {
@@ -376,6 +420,7 @@ func TestApexSystemdManagedSyntheticRuntime(t *testing.T) {
 			_ = file.Close()
 		}
 		resp, err := adapter.ExchangeWithManagedEgress(ctx, syntheticPrompt, peers[0], peers[1], peers[2], manager, proxy)
+		logSyntheticSupervisorStatus(t, process.Control)
 		if err == nil && resp.Outcome == adapterprotocol.OutcomeCompleted {
 			return errors.New("unexpected completed provider turn")
 		}
@@ -384,15 +429,17 @@ func TestApexSystemdManagedSyntheticRuntime(t *testing.T) {
 		}
 		return nil
 	})
+	var transfer, credentialHandoff, credentialReleased, credentialUnknown, outcomeUnknown bool
+	for _, record := range log.List(100) {
+		transfer = transfer || record.Kind == "model.transfer"
+		credentialHandoff = credentialHandoff || record.Kind == "model.credential.handoff"
+		credentialReleased = credentialReleased || (record.Kind == "model.credential.outcome" && record.Outcome == "released")
+		credentialUnknown = credentialUnknown || (record.Kind == "model.credential.outcome" && record.Outcome == "unknown")
+		outcomeUnknown = outcomeUnknown || (record.Kind == "model.adapter.outcome" && record.Outcome == "unknown")
+	}
+	t.Logf("synthetic audit indicators (not correlation proof): transfer=%t credential-handoff=%t credential-released=%t credential-unknown=%t adapter-unknown=%t",
+		transfer, credentialHandoff, credentialReleased, credentialUnknown, outcomeUnknown)
 	if err != nil {
-		var transfer, credentialReleased, outcomeUnknown bool
-		for _, record := range log.List(100) {
-			transfer = transfer || record.Kind == "model.transfer"
-			credentialReleased = credentialReleased || (record.Kind == "model.credential.outcome" && record.Outcome == "released")
-			outcomeUnknown = outcomeUnknown || (record.Kind == "model.adapter.outcome" && record.Outcome == "unknown")
-		}
-		t.Logf("synthetic audit indicators (not correlation proof): transfer=%t credential-released=%t adapter-unknown=%t",
-			transfer, credentialReleased, outcomeUnknown)
 		t.Fatalf("synthetic runtime or cleanup failed: %v", err)
 	}
 	checkSyntheticAudit(t, log)
