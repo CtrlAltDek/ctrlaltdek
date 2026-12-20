@@ -227,6 +227,15 @@ The synthetic guard test runs independently on Apex x64:
 CAD_APEX_GUARD_TEST=1 go test -count=1 -run '^TestApexGuardSynthetic$' ./launcher
 ```
 
+The experimental `CAD_PRIVATE_LOOPBACK_PROXY` build permits IPv4 socket
+creation for a namespace-local proxy; IPv6 and non-Unix/non-IPv4 families
+remain denied. Seccomp does **not** limit IPv4 to loopback. This variant must
+never run with credentials or approved data unless a separate private network
+namespace and its lack of external routes are verified. The offline default
+still denies IPv4. Both variants passed their unprivileged synthetic exec and
+socket-family probes on Apex x64; this did not exercise the Copilot runtime,
+the managed relay, a private namespace, or external traffic.
+
 The runtime test requires explicit `CAD_APEX_LAB=1`, a root-owned rootfs and
 manifest, the separately supplied manifest digest, and a new private trace
 path. It remains skipped in ordinary tests and needs separately authorized

@@ -27,7 +27,13 @@ int main(void) {
     if (fcntl(fd, F_DUPFD, 1024) != -1) return 3;
     struct rlimit limits = {1025, 1025};
     if (setrlimit(RLIMIT_NOFILE, &limits) != -1) return 4;
+#ifdef CAD_PRIVATE_LOOPBACK_PROXY
+    int inet_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (inet_fd < 0) return 5;
+    close(inet_fd);
+#else
     if (!denied(socket(AF_INET, SOCK_STREAM, 0))) return 5;
+#endif
     if (!denied(socket(AF_INET6, SOCK_STREAM, 0))) return 6;
     if (!denied(syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0))) return 7;
     if (!denied(syscall(SYS_io_uring_setup, 1, NULL))) return 8;

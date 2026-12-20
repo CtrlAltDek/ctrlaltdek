@@ -67,9 +67,16 @@ int main(int argc, char **argv, char **envp) {
         STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         STMT(BPF_RET | BPF_K, DENY),
         JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0),
+#ifdef CAD_PRIVATE_LOOPBACK_PROXY
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 4),
+        STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 2, 0),
+        JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0),
+#else
         JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 3),
         STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
         JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0),
+#endif
         STMT(BPF_RET | BPF_K, DENY),
         STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
