@@ -291,6 +291,17 @@ The synthetic token was not found in the trace and the transient service was
 gone afterward. This shows a proxy-resolution callback, not request-level
 authentication mediation or a successful session.
 
+The subsequent broker-handoff test used the actual runtime and delivered the
+fixed synthetic credential from the separately running test-side broker after
+checking the request binding and authorizing the initial callback. The
+runtime then invoked the denying proxy resolver; session creation failed and
+neither inference callback was reached. Trace
+`/tmp/cad-apex-broker.AVmKw7/runtime.trace` has SHA-256
+`bde8818ca321b6725e9eea4c59c7179f1c45d5420482c7feea94a205d8f620ae`.
+The synthetic token was absent from the trace, and no laboratory service
+remained. This tests credential delivery, not brokerage of the runtime's
+authentication exchange, real credentials or inference.
+
 ## Gaia memory-controller investigation
 
 The running ARM64 kernel `6.12.115+rpt-rpi-v8` reports `CONFIG_MEMCG=y`,
