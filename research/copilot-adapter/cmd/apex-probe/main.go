@@ -10,7 +10,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/research/copilot-adapter/adapter"
 	copilot "github.com/microsoft/copilot-sdk/go/v2"
 )
@@ -40,7 +39,8 @@ func main() {
 	}
 	opts.Runtime = copilot.SpawnedStdioConnection{
 		Path: "/opt/ctrlaltdek/exec-guard", BaseDirectory: dir, WorkingDirectory: dir,
-		Env: []string{"HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir, "XDG_DATA_HOME=" + dir},
+		Env: []string{"HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir, "XDG_DATA_HOME=" + dir,
+			"COPILOT_PKG_CACHE_HOME=/opt/ctrlaltdek/cache"},
 	}
 	fmt.Println("ready-for-independent-inspection")
 	var signal [1]byte
@@ -57,17 +57,10 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("runtime-started")
-	req := adapterprotocol.Request{
-		Version: adapterprotocol.Version, RequestID: "apex-synthetic-request",
-		ProfileID: "apex-synthetic-profile", ProcessorID: "apex-synthetic-processor",
-		CredentialGeneration: "apex-synthetic-generation", DeadlineUnixMS: time.Now().Add(45 * time.Second).UnixMilli(),
-		ModelPolicy: adapterprotocol.ModelAuto, UnknownProcessorPolicy: adapterprotocol.AllowUnknownProcessor,
-		PayloadJSON: `{"message":"synthetic laboratory test"}`, MaxOutputBytes: 1024,
-	}
-	response, err := adapter.RunAutoSession(ctx, client, adapter.SyntheticTokenProvider, req)
-	if err != nil {
-		fmt.Println("synthetic-session-failed")
+	if err := client.Stop(); err != nil {
+		client.ForceStop()
+		fmt.Println("runtime-stop-failed")
 		os.Exit(1)
 	}
-	fmt.Printf("synthetic-session-outcome=%s code=%s\n", response.Outcome, response.ErrorCode)
+	fmt.Println("runtime-stopped")
 }

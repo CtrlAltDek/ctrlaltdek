@@ -27,6 +27,82 @@ import (
 
 const apexCLIHash = "d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3"
 
+const apexPackageDir = "opt/ctrlaltdek/cache/pkg/linux-x64/1.0.129/"
+
+var apexPackageHashes = map[string]string{
+	".extraction-complete":                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"app.js":                              "f9c7ccd05ed044ae5da76aef9347cec40bf7ed77c054a49c4c8baff321b5995d",
+	"cli-main.js":                         "1bfee646df407d65eefaa953eada625e2d0cbf20bf7341763f1578baee2d3ff0",
+	"index.js":                            "f11e2451a0678348b9d7830325c0ffe239554caf351f12e6d1e6a13c6b93b9ef",
+	"restart-supervisor.js":               "8b24c520e61f5235f11a5df616ff11ff78d4d85f768ae9b324c2d33157e57cfc",
+	"prebuilds/linux-x64/cli-native.node": "927d9bfa11b44d2deb49d6ca6caf063610015a0f940cae4c2e9cba9e490e858e",
+	"prebuilds/linux-x64/runtime.node":    "5ed825be285326462830f01a1442b865f299e8662289e81044217f92f61b2aeb",
+}
+
+var apexNativeMapping = regexp.MustCompile(`mmap\([^\n]*PROT_EXEC[^\n]*</opt/ctrlaltdek/cache/pkg/linux-x64/1\.0\.129/prebuilds/linux-x64/cli-native\.node>[^\n]*\) += 0x[0-9a-f]+`)
+
+func validateApexPackage(manifest []RootFile) error {
+	found := make(map[string]bool)
+	for _, entry := range manifest {
+		if !strings.HasPrefix(entry.Path, "opt/ctrlaltdek/cache/") {
+			continue
+		}
+		name := strings.TrimPrefix(entry.Path, apexPackageDir)
+		hash, ok := apexPackageHashes[name]
+		if !strings.HasPrefix(entry.Path, apexPackageDir) || !ok || found[name] ||
+			entry.Executable || entry.SHA256 != hash {
+			return fmt.Errorf("unapproved Apex package file %q", entry.Path)
+		}
+		found[name] = true
+	}
+	if len(found) != len(apexPackageHashes) {
+		return fmt.Errorf("Apex package is incomplete")
+	}
+	return nil
+}
+
+func TestValidateApexPackage(t *testing.T) {
+	var valid []RootFile
+	for name, hash := range apexPackageHashes {
+		valid = append(valid, RootFile{Path: apexPackageDir + name, SHA256: hash})
+	}
+	if err := validateApexPackage(valid); err != nil {
+		t.Fatal(err)
+	}
+	missing := append([]RootFile(nil), valid[1:]...)
+	modified := append([]RootFile(nil), valid...)
+	modified[0].SHA256 = strings.Repeat("0", 64)
+	executable := append([]RootFile(nil), valid...)
+	executable[0].Executable = true
+	extra := append(append([]RootFile(nil), valid...), RootFile{Path: apexPackageDir + "extra"})
+	duplicate := append(append([]RootFile(nil), valid...), valid[0])
+	for name, entries := range map[string][]RootFile{
+		"missing": missing, "modified": modified, "executable": executable, "extra": extra, "duplicate": duplicate,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateApexPackage(entries); err == nil {
+				t.Fatal("invalid package accepted")
+			}
+		})
+	}
+}
+
+func TestApexNativeMapping(t *testing.T) {
+	const successful = `mmap(0x1000, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE, 18</opt/ctrlaltdek/cache/pkg/linux-x64/1.0.129/prebuilds/linux-x64/cli-native.node>, 0) = 0x2000`
+	if !apexNativeMapping.MatchString(successful) {
+		t.Fatal("verified addon mapping rejected")
+	}
+	for _, invalid := range []string{
+		strings.Replace(successful, " = 0x2000", " = -1 EPERM", 1),
+		strings.Replace(successful, "/opt/ctrlaltdek/cache/", "/run/", 1),
+		strings.Replace(successful, "PROT_READ|PROT_EXEC", "PROT_READ", 1),
+	} {
+		if apexNativeMapping.MatchString(invalid) {
+			t.Fatal("unverified addon mapping accepted")
+		}
+	}
+}
+
 // TestApexOfflineRuntime is explicitly operator-enabled and is never part of
 // ordinary tests. Its root, manifest and trace path are prepared separately.
 func TestApexOfflineRuntime(t *testing.T) {
@@ -68,6 +144,9 @@ func TestApexOfflineRuntime(t *testing.T) {
 	}
 	if !pinned {
 		t.Fatal("the operator-approved CLI is not pinned")
+	}
+	if err := validateApexPackage(manifest); err != nil {
+		t.Fatal(err)
 	}
 	if err := verifyRootFS(root, "opt/ctrlaltdek/probe", manifest); err != nil {
 		t.Fatal(err)
@@ -171,8 +250,11 @@ func TestApexOfflineRuntime(t *testing.T) {
 	if err != nil || !regexp.MustCompile(`execveat\(1024(?:<[^>]*>)?, "",.*\) += 0`).Match(traceBytes) {
 		t.Fatal("trace does not establish successful guarded runtime execution")
 	}
-	if !bytes.Contains(output, []byte("runtime-started\n")) {
-		t.Fatalf("runtime did not establish the SDK connection: %q", output)
+	if !apexNativeMapping.Match(traceBytes) {
+		t.Fatal("trace does not establish executable mapping of the verified native addon")
+	}
+	if !bytes.Contains(output, []byte("runtime-started\nruntime-stopped\n")) {
+		t.Fatalf("runtime did not establish and close the SDK connection: %q", output)
 	}
 	events, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", group, "cgroup.events"))
 	if err != nil && !os.IsNotExist(err) {

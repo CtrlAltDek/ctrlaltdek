@@ -201,7 +201,7 @@ paths use read-only binds to systemd's mode-000 directory, because automatic
 API and private-tmp mounts can override `InaccessiblePaths=`. It checks
 those path restrictions and the root by device and inode
 because a private mount namespace can give it a different pathname.
-The driver supplies only a fixed synthetic token and synthetic
+The driver starts and stops the SDK connection without a session or inference
 request, with no inherited CLI environment or logged-in-user fallback.
 
 The single-threaded `apex-exec-guard.c.txt` opens the pinned in-root CLI,
@@ -239,6 +239,25 @@ io_uring attempt was killed by systemd's default seccomp action; the current
 configuration denies it with `EPERM` instead. A 64 MiB tmpfs also ran out of
 space during extraction; the current size is independently verified. No live
 inference occurred. This observation does not establish production containment.
+
+For the offline startup test, the driver selects a root-owned, read-only
+package cache. Its six required files are extracted from the pinned executable's
+embedded gzip tar stream at byte offset 109145740, checked against hashes in
+`validateApexPackage`, and included in the root manifest alongside an empty
+`.extraction-complete` marker. The harness rejects missing, additional,
+modified or executable-mode cache files. The cache is readable from the
+verified read-only root; writable `/run` remains `noexec`.
+
+On Apex, the first read-only-cache attempt mapped the addon but could not load
+`runtime.node` because the root lacked `libutil.so.1`. After adding the
+root-owned host library to a new manifest-verified root, the SDK connection
+started and stopped successfully. Trace
+`/tmp/cad-apex-lab.CqePKYSq/runtime-rocache2.trace` (SHA-256
+`90c35198b0fffb2689d6559ee2f92864e12393292637aaf081da78fdfa56db69`)
+records guarded CLI execution and executable mappings of both native modules
+from the read-only cache. No socket or connection calls appeared in the trace,
+and no laboratory service remained afterward. The test did not create an SDK
+session or make an inference request and is not production-containment proof.
 
 ## Gaia memory-controller investigation
 
