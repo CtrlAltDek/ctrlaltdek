@@ -327,8 +327,9 @@ implemented but is not yet wired to live inference.
 **Personal credential choice:** The operator selected a dedicated expiring
 fine-grained GitHub token instead of registering an OAuth application, and
 accepted that the broker cannot independently verify its complete permissions
-or asserted expiry from the identity response. The token must have no
-GitHub write permissions. The trusted adapter receives the token and may
+or asserted expiry from the identity response. The operator states the token
+has only the Copilot Requests account permission; no operational GitHub writes
+are authorized. The trusted adapter receives the token and may
 use it for opaque traffic at approved destinations until expiry or revocation.
 The credential-manager support is not yet wired to an operator provisioning
 flow or live application; subscription compatibility has not been tested.

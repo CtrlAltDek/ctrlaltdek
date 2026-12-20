@@ -13,7 +13,8 @@ numeric GitHub subject through its fixed identity route and stores the token
 in the selected vault. The operator supplies its expiry; GitHub's identity
 response does not verify that expiry or the token's complete permissions.
 The operator must explicitly accept this limitation and use a dedicated
-expiring token without GitHub write permissions. A compromised trusted
+expiring token without operational GitHub write permissions. Copilot Requests
+is permitted for inference. A compromised trusted
 adapter can use the token at approved destinations until expiry or revocation.
 
 This credential cannot refresh. The manager refuses it when an hour or less
