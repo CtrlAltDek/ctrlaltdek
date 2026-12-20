@@ -141,6 +141,39 @@ CGO_ENABLED=0 CAD_TEST_BWRAP=1 go test -count=1 ./launcher -run TestLauncherComm
 
 ## Apex alternative: privileged transient service (candidate only)
 
+### Read-only preflight (launch disabled)
+
+No managed Apex launch or supervisor capability handoff is wired here.
+`PreflightApexRoot` reuses the trusted-path and manifest/rootfs validation,
+requires both supervisor and adapter executable entries, and checks requested
+limits. The manifest must itself come from a trusted source. This preflight
+does not pin files against later replacement or authenticate the runtime.
+It does not enforce the laboratory's pinned CLI/package versions; that
+test-only approval is not a managed-launch authorization.
+
+`InspectApexProcess` is a read-only, pidfd-guarded diagnostic for the supplied
+UID, process capability/privilege state, distinct network namespace and
+loopback-only interface evidence. It does not inspect routes or establish
+network confinement; even a successful diagnostic does not rule out egress
+or subsequent network changes.
+`InspectApexCgroup` reads limits from an open cgroup-v2 directory, but does not
+bind that directory to the process or ensure limits remain unchanged. Neither
+diagnostic authorizes a handoff, even when it succeeds.
+
+Before any implementation can enable this path, it must securely create and
+own the systemd unit without sudo or ambient manager authority; authenticate
+the waiting supervisor and its executable and bind the pidfd, unit and cgroup
+identities; verify a dedicated UID, group credentials and actual user, network and mount
+namespaces, all routing tables and interfaces; verify the complete curated
+mount tree and root identity, executable chain, descriptor set, seccomp
+policy and bounded volatile storage; bind effective cgroup limits to the
+entire process tree, prevent cgroup migration or limit changes, and make all
+checks resistant to concurrent changes until
+handoff. It must also reliably stop and reap the entire unit/cgroup on every
+failure, cancellation or exit and verify teardown. Rootfs mutation races and
+the absence of a verified manager authorization/cleanup channel remain open.
+Synthetic parser tests do not establish any of these live guarantees.
+
 If Apex rejects the unprivileged user-namespace `uid_map`, do not weaken the
 host setting, try a `userns-try` fallback, or use a setuid bubblewrap binary.
 The current launcher must fail closed there. a candidate is a one-shot
