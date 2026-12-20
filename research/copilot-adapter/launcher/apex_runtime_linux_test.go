@@ -27,20 +27,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const apexCLIHash = "d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3"
-
-const apexPackageDir = "opt/ctrlaltdek/cache/pkg/linux-x64/1.0.129/"
-
-var apexPackageHashes = map[string]string{
-	".extraction-complete":                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-	"app.js":                              "f9c7ccd05ed044ae5da76aef9347cec40bf7ed77c054a49c4c8baff321b5995d",
-	"cli-main.js":                         "1bfee646df407d65eefaa953eada625e2d0cbf20bf7341763f1578baee2d3ff0",
-	"index.js":                            "f11e2451a0678348b9d7830325c0ffe239554caf351f12e6d1e6a13c6b93b9ef",
-	"restart-supervisor.js":               "8b24c520e61f5235f11a5df616ff11ff78d4d85f768ae9b324c2d33157e57cfc",
-	"prebuilds/linux-x64/cli-native.node": "927d9bfa11b44d2deb49d6ca6caf063610015a0f940cae4c2e9cba9e490e858e",
-	"prebuilds/linux-x64/runtime.node":    "5ed825be285326462830f01a1442b865f299e8662289e81044217f92f61b2aeb",
-}
-
 var apexNativeMapping = regexp.MustCompile(`mmap\([^\n]*PROT_EXEC[^\n]*</opt/ctrlaltdek/cache/pkg/linux-x64/1\.0\.129/prebuilds/linux-x64/cli-native\.node>[^\n]*\) += 0x[0-9a-f]+`)
 
 var (
@@ -121,26 +107,6 @@ func inspectApexTrace(trace string) (bool, bool) {
 		}
 	}
 	return probeDenied["AF_INET"] && probeDenied["AF_INET6"], runtimeDenied
-}
-
-func validateApexPackage(manifest []RootFile) error {
-	found := make(map[string]bool)
-	for _, entry := range manifest {
-		if !strings.HasPrefix(entry.Path, "opt/ctrlaltdek/cache/") {
-			continue
-		}
-		name := strings.TrimPrefix(entry.Path, apexPackageDir)
-		hash, ok := apexPackageHashes[name]
-		if !strings.HasPrefix(entry.Path, apexPackageDir) || !ok || found[name] ||
-			entry.Executable || entry.SHA256 != hash {
-			return fmt.Errorf("unapproved Apex package file %q", entry.Path)
-		}
-		found[name] = true
-	}
-	if len(found) != len(apexPackageHashes) {
-		return fmt.Errorf("Apex package is incomplete")
-	}
-	return nil
 }
 
 func TestValidateApexPackage(t *testing.T) {

@@ -27,7 +27,7 @@ func PreflightApexRoot(root string, manifest []RootFile, limits Limits) error {
 		return err
 	}
 	if err := validateTrustedPath(root, true); err != nil {
-		return fmt.Errorf("Apex root path: %w", err)
+		return fmt.Errorf("apex root path: %w", err)
 	}
 	entries := append([]RootFile(nil), manifest...)
 	if err := validateApexManifest(entries); err != nil {
@@ -42,7 +42,7 @@ func validateApexManifest(entries []RootFile) error {
 		return err
 	}
 	if adapter, ok := files[apexAdapter]; !ok || !adapter.Executable {
-		return errors.New("Apex provider adapter must be manifest-listed as executable")
+		return errors.New("apex provider adapter must be manifest-listed as executable")
 	}
 	return nil
 }
