@@ -22,6 +22,26 @@ Neither piece establishes that confinement. The caller must protect the
 control socket, configure and verify the external proxy, and record decisions
 and outcomes without logging secrets or payloads.
 
+## Endpoint planning
+
+GitHub's [Copilot allowlist reference](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)
+describes GitHub.com authentication, Copilot APIs and telemetry, including
+`github.com`, `api.github.com`, `copilot-proxy.githubusercontent.com`,
+`collector.github.com`, and `copilot-telemetry.githubusercontent.com`. It
+also lists wildcard, subscription-specific and service-specific domains.
+This list is not proof of the pinned runtime's exact requirements and does not
+authorize any destination here. In particular, wildcard recommendations cannot
+be supplied to this package's exact-host allowlist.
+
+The operator must separately approve and configure the exact hosts and ports
+needed for the selected authentication, discovery and inference flows, and
+any telemetry that the deployment permits. Unknown destinations fail closed;
+the broker cannot distinguish those flows when they share an encrypted
+destination. Their complete runtime inventory remains unverified. An
+enterprise policy requiring operation-level blocking or inspection must not
+enable this destination-only path unless it supplies that enforcement
+independently.
+
 An optional broker-owned callback can provide a preemptive Basic
 `Proxy-Authorization` value for the HTTPS proxy. The caller must obtain it
 from an approved credential store, honor cancellation and transfer ownership
