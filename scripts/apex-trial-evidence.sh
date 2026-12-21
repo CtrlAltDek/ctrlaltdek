@@ -3,7 +3,7 @@
 # reports only; it never prints matched secret text, only file paths and counts.
 # Usage (as root, on the Apex host):
 #   apex-trial-evidence.sh sample-start <outdir>   # before one live submission
-#   apex-trial-evidence.sh sample-stop  <outdir> <trial.json>
+#   apex-trial-evidence.sh sample-stop  <outdir> <trial.json> [journal-since]
 #   apex-trial-evidence.sh scan <since-timestamp> [extra-dir ...]
 # Limits: a polling sampler (0.1 s) can miss short-lived sockets, and an
 # unmatched pattern is not proof of absence. This is not a containment proof.
@@ -35,6 +35,7 @@ sample-start)
 sample-stop)
 	out=${2:?outdir}
 	cfg=${3:?trial.json}
+	since=${4:-}
 	[ -f "$out/sampler.pid" ] && kill "$(cat "$out/sampler.pid")" 2>/dev/null
 	echo "== trial processes seen (name, transient/unit cgroup class, network namespace differs from host)"
 	host_ns=$(readlink /proc/1/ns/net)
@@ -52,6 +53,14 @@ E
 	grep -E 'ctrlaltdek|node|copilot|adapter|supervisor' "$out/sockets.log" |
 		awk '$3=="ESTAB" || $3=="SYN-SENT" {print $6, $7}' | grep -Ev ':(443|8443) ' | awk '{print $2}' | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//' | sort -u |
 		grep -vxFf "$allowed" | grep -Ev '^(127\.|::1$|\*$|0\.0\.0\.0$|\[::\]$|::$)' || echo "(none)"
+	if [ -n "$since" ]; then
+		echo "== broker peers with no matching egress log line since $since (needs a build with internal/egress)"
+		journalctl -u ctrlaltdek-apex-live.service --since "$since" --no-pager -o cat 2>/dev/null |
+			grep 'msg=egress' | sed -nE 's/.*remote=\[?([0-9a-fA-F.:]+)\]?:[0-9]+.*/\1/p' | sort -u >"$out/egress-peers.txt"
+		echo "egress log peers: $(wc -l <"$out/egress-peers.txt")"
+		grep -E 'ctrlaltdek' "$out/sockets.log" | awk '$3=="ESTAB" || $3=="SYN-SENT" {print $6, $7}' | grep -Ev ':(443|8443) ' |
+			awk '{print $2}' | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//' | sort -u | grep -vxFf "$out/egress-peers.txt" || echo "(none)"
+	fi
 	echo "== distinct ESTAB/SYN remote ports for those processes"
 	grep -E 'ctrlaltdek|node|copilot|adapter|supervisor' "$out/sockets.log" |
 		awk '$3=="ESTAB" || $3=="SYN-SENT" {print $6, $7}' | grep -Ev ':(443|8443) ' | awk '{print $2}' | sed -E 's/.*:([0-9]+)$/\1/' | sort | uniq -c | sort -rn | head

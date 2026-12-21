@@ -233,8 +233,13 @@ source-bound request on the Apex VM produced:
   refresh, but the source was not identified and this is unverified.
 - Because source refreshes and the inference egress proxy share one process,
   this process-level capture cannot prove that only authorised egress
-  occurred. Per-connection attribution (separate proxy identity or egress
-  logging with destination, purpose and unit) remains a gate.
+  occurred. Later builds log every successful outbound connection with its
+  purpose (`source_read`, `provider_call`, `model_inference`,
+  `model_inference_proxy`), `host:port` and connected peer
+  (`internal/egress`), so peers can be matched per connection. That is
+  tested locally, but not yet deployed or captured live; it remains
+  observation, not enforcement, and the gate stays open until a live run
+  shows every peer attributed and none outside policy.
 - No token or bearer patterns were found in the journal, runtime and data
   directories, `/tmp`, `/var/log` or capture logs. The scan does not read the
   OS keychain and cannot show absence of other secret formats.

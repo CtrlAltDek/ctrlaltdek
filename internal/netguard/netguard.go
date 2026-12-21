@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/egress"
 )
 
 // Defaults.
@@ -107,8 +109,14 @@ func New(p Policy) (*Client, error) {
 		},
 	}
 	tr := &http.Transport{
-		Proxy:                  nil,
-		DialContext:            dialer.DialContext,
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err == nil {
+				egress.Record(egress.SourceRead, address, conn.RemoteAddr())
+			}
+			return conn, err
+		},
 		ForceAttemptHTTP2:      true,
 		MaxIdleConns:           16,
 		IdleConnTimeout:        60 * time.Second,

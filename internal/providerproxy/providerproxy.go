@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/egress"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
 )
 
@@ -419,7 +420,11 @@ func (b *Broker) dialDirect(ctx context.Context, destination string) (net.Conn, 
 			return nil
 		},
 	}
-	return dialer.DialContext(ctx, "tcp", destination)
+	conn, err := dialer.DialContext(ctx, "tcp", destination)
+	if err == nil {
+		egress.Record(egress.ModelInference, destination, conn.RemoteAddr())
+	}
+	return conn, err
 }
 
 func contextError(ctx context.Context) error {
@@ -438,6 +443,7 @@ func (b *Broker) dialProxy(ctx context.Context) (net.Conn, error) {
 	for _, address := range b.proxyAddresses {
 		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address.String(), b.proxyPort))
 		if err == nil {
+			egress.Record(egress.ModelInferenceVia, conn.RemoteAddr().String(), conn.RemoteAddr())
 			return conn, nil
 		}
 		lastErr = err

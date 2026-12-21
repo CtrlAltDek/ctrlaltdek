@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/egress"
 )
 
 var (
@@ -217,6 +219,7 @@ func fixedDial(expected string, addresses []netip.Addr) func(context.Context, st
 		for _, ip := range addresses {
 			conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
 			if err == nil {
+				egress.Record(egress.ProviderCall, expected, conn.RemoteAddr())
 				return conn, nil
 			}
 			if ctx.Err() != nil {
