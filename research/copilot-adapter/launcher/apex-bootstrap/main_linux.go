@@ -1,7 +1,7 @@
 //go:build linux
 
 // apex-bootstrap connects to the launcher's private socket before replacing
-// itself with the existing supervisor. It never receives capabilities itself.
+// itself with the supervisor or guarded experimental adapter.
 package main
 
 import (
@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	controlPath    = "/run/ctrlaltdek/supervisor.sock"
-	supervisorPath = "/opt/ctrlaltdek/provider-supervisor"
-	bootstrapPath  = "/opt/ctrlaltdek/apex-bootstrap"
-	connectMillis  = 5000
+	controlPath      = "/run/ctrlaltdek/supervisor.sock"
+	supervisorPath   = "/opt/ctrlaltdek/provider-supervisor"
+	adapterGuardPath = "/opt/ctrlaltdek/adapter-exec-guard"
+	bootstrapPath    = "/opt/ctrlaltdek/apex-bootstrap"
+	connectMillis    = 5000
 )
 
 func main() {
@@ -33,7 +34,7 @@ func main() {
 		}
 		return
 	}
-	if len(args) != 4 {
+	if len(args) != 4 && (len(args) != 5 || args[4] != "--managed-inprocess") {
 		os.Exit(1)
 	}
 	pid, pidErr := strconv.ParseInt(args[1], 10, 32)
@@ -45,7 +46,8 @@ func main() {
 	if err := startWatchdog(seconds); err != nil {
 		os.Exit(1)
 	}
-	if connectAndExec(controlPath, int(pid), uint32(uid), unix.Exec) != nil {
+	inProcess := len(args) == 5
+	if connectAndExecTarget(controlPath, int(pid), uint32(uid), inProcess, unix.Exec) != nil {
 		os.Exit(1)
 	}
 }
@@ -123,6 +125,10 @@ func watchSupervisor(pidfd int, duration time.Duration) error {
 }
 
 func connectAndExec(path string, managerPID int, managerUID uint32, exec func(string, []string, []string) error) error {
+	return connectAndExecTarget(path, managerPID, managerUID, false, exec)
+}
+
+func connectAndExecTarget(path string, managerPID int, managerUID uint32, inProcess bool, exec func(string, []string, []string) error) error {
 	if path == "" || managerPID <= 1 || exec == nil {
 		return errors.New("invalid bootstrap configuration")
 	}
@@ -167,6 +173,9 @@ func connectAndExec(path string, managerPID int, managerUID uint32, exec func(st
 		}
 	} else if err := unix.Dup3(fd, 0, 0); err != nil {
 		return err
+	}
+	if inProcess {
+		return exec(adapterGuardPath, []string{adapterGuardPath, "--managed-inprocess"}, []string{})
 	}
 	return exec(supervisorPath, []string{supervisorPath}, []string{})
 }

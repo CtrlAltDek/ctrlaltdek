@@ -20,24 +20,37 @@ import (
 )
 
 const (
-	processorSlot    = "processor-grant"
-	ModelRequestOp   = "model.request"
-	maxTransferBytes = 128 << 10
-	CopilotProvider  = "github-copilot"
-	ModelPolicyAuto  = "auto"
+	processorSlot              = "processor-grant"
+	ModelRequestOp             = "model.request"
+	maxTransferBytes           = 128 << 10
+	CopilotProvider            = "github-copilot"
+	ModelPolicyAuto            = "auto"
+	MaxCopilotPromptCharacters = 4000
 )
 
 // ErrTransferDenied is the only error exposed at a processor boundary.
 var ErrTransferDenied = errors.New("transfer denied")
 
+// ErrSelectedQueryUnauthorized identifies a denial before model handoff.
+var ErrSelectedQueryUnauthorized = errors.New("selected view query is not authorized for transfer")
+
+// ErrSelectedSourceUnauthorized identifies a source outside current public
+// source metadata consent.
+var ErrSelectedSourceUnauthorized = errors.New("selected source metadata is not authorized for transfer")
+
 // TransferScope is supplied only by trusted fixture wiring. Field names are
 // exact JSON paths, including containers; no wildcard or implicit Public grant.
 type TransferScope struct {
-	ID, Operation               string
-	Workspaces, Sources, Fields []string
-	Ceiling                     source.Classification
-	TTL                         time.Duration
-	MaxItems, MaxFields         int
+	ID, Operation                string
+	Workspaces, Sources, Fields  []string
+	Ceiling                      source.Classification
+	TTL                          time.Duration
+	MaxItems, MaxFields          int
+	SelectedViewOnly             bool `json:"SelectedViewOnly,omitempty"`
+	SelectedViewData             bool `json:"SelectedViewData,omitempty"`
+	SelectedViewSyntheticData    bool `json:"SelectedViewSyntheticData,omitempty"`
+	IncludeSelectedViewQuery     bool `json:"IncludeSelectedViewQuery,omitempty"`
+	SelectedPublicSourceMetadata bool `json:"SelectedPublicSourceMetadata,omitempty"`
 }
 
 func (s TransferScope) clone() TransferScope {
@@ -83,6 +96,7 @@ type LiveTransferConfig struct {
 	Consent                         LiveTransferConsent
 	MaxOutputBytes                  int
 	MaxReleases                     int
+	MaxTotalReleases                int
 	// LiveTrial requires the separately bound NewLiveTrial entrypoint.
 	LiveTrial bool
 }
@@ -106,6 +120,7 @@ type processorTerms struct {
 	AllowCredentialHandoff bool   `json:"AllowCredentialHandoff,omitempty"`
 	MaxOutputBytes         int    `json:"MaxOutputBytes,omitempty"`
 	MaxReleases            int    `json:"MaxReleases,omitempty"`
+	MaxTotalReleases       int    `json:"MaxTotalReleases,omitempty"`
 	Live                   bool   `json:"Live,omitempty"`
 	IssuedAt, ExpiresAt    time.Time
 }
@@ -146,6 +161,7 @@ func (b *Broker) loadTransfers() error {
 			g.Terms.Live && g.Terms.Scope.Operation != ModelRequestOp ||
 			!g.Terms.Live && !transferOperation(g.Terms.Scope.Operation) ||
 			g.Terms.Live && (g.Terms.MaxReleases < 1 || g.Releases > g.Terms.MaxReleases) ||
+			g.Terms.MaxTotalReleases < 0 || g.Terms.MaxTotalReleases > maxTrialSubmissions ||
 			!g.Terms.Live && g.Releases != 0 || latest[id] != digest("processor-state", g) {
 			return errors.New("broker: inconsistent processor ledger")
 		}
@@ -185,7 +201,8 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 		!cfg.Consent.AllowUnknownDownstream || !cfg.Consent.AcceptOpaqueNativeTraffic ||
 		schema.Text("purpose", cfg.Consent.Purpose, 1, 200) != nil || hooks.ContainsSecret(cfg.Consent.Purpose) ||
 		cfg.MaxOutputBytes < 1 || cfg.MaxOutputBytes > 32<<10 ||
-		cfg.MaxReleases < 1 || cfg.MaxReleases > 10000 || cfg.LiveTrial && cfg.MaxReleases > 5 {
+		cfg.MaxReleases < 1 || cfg.MaxReleases > maxTrialSubmissions ||
+		cfg.LiveTrial && (cfg.MaxTotalReleases < 1 || cfg.MaxTotalReleases > maxTrialSubmissions) {
 		return ErrReadOnly
 	}
 	p := cfg.Processor
@@ -200,6 +217,11 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 	}
 	if p.Provider != cfg.Provider || p.Evidence != "verified" && p.Evidence != "operator-asserted" ||
 		cfg.Scope.Operation != ModelRequestOp || schema.Ident("grant", cfg.Scope.ID) != nil ||
+		cfg.Scope.SelectedViewOnly && (!cfg.LiveTrial || len(cfg.Scope.Sources) != 0) ||
+		cfg.Scope.SelectedViewData && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly) ||
+		cfg.Scope.SelectedViewSyntheticData && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly || !cfg.Scope.SelectedViewData) ||
+		cfg.Scope.IncludeSelectedViewQuery && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly) ||
+		cfg.Scope.SelectedPublicSourceMetadata && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly) ||
 		cfg.Scope.TTL <= 0 || cfg.Scope.TTL > 24*time.Hour ||
 		source.ClassificationRank(cfg.Scope.Ceiling) > source.ClassificationRank(source.Restricted) ||
 		cfg.Scope.MaxItems < 1 || cfg.Scope.MaxItems > 200 || cfg.Scope.MaxFields < 1 || cfg.Scope.MaxFields > 8192 ||
@@ -226,6 +248,12 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 			return ErrReadOnly
 		}
 		seenFields[field] = true
+	}
+	selectedSourceFields := []string{"selectedSource", "selectedSource.id", "selectedSource.title", "selectedSource.kind"}
+	for _, field := range selectedSourceFields {
+		if contains(cfg.Scope.Fields, field) != cfg.Scope.SelectedPublicSourceMetadata {
+			return ErrReadOnly
+		}
 	}
 	seenSources := make(map[string]bool, len(cfg.Scope.Sources))
 	if b.items == nil || b.hooks == nil || len(b.handlers) != 0 {
@@ -281,7 +309,7 @@ func (b *Broker) liveTerms() processorTerms {
 		UnknownDownstream:      cfg.Consent.AllowUnknownDownstream,
 		OpaqueNativeTraffic:    cfg.Consent.AcceptOpaqueNativeTraffic,
 		AllowCredentialHandoff: cfg.Consent.AllowCredentialHandoff,
-		MaxOutputBytes:         cfg.MaxOutputBytes, MaxReleases: cfg.MaxReleases,
+		MaxOutputBytes:         cfg.MaxOutputBytes, MaxReleases: cfg.MaxReleases, MaxTotalReleases: cfg.MaxTotalReleases,
 		Live: true, IssuedAt: cfg.Consent.ApprovedAt.UTC(),
 		ExpiresAt: cfg.Consent.ApprovedAt.UTC().Add(cfg.Scope.TTL),
 	}
@@ -482,12 +510,13 @@ func (b *Broker) saveTransferLocked(g processorGrant, r audit.Record, checks []w
 
 // TransferSink is bound in trusted code, not from a wire processor or grant ID.
 type TransferSink struct {
-	selected    *view.View
-	b           *Broker
-	id          string
-	views       *view.Service
-	validate    func([]byte) error
-	correlation *audit.Record
+	selected         *view.View
+	selectedSourceID string
+	b                *Broker
+	id               string
+	views            *view.Service
+	validate         func([]byte) error
+	correlation      *audit.Record
 }
 
 func (b *Broker) TransferTo(id string, views *view.Service) TransferSink {
@@ -531,7 +560,7 @@ func (s TransferSink) currentLocked(ws, op string) *processorGrant {
 	if t.MaxReleases > 0 && g.Releases >= t.MaxReleases {
 		return nil
 	}
-	if t.Live && b.trial != nil && b.trial.Submissions >= maxTrialSubmissions {
+	if t.Live && b.trial != nil && t.MaxTotalReleases > 0 && b.trial.Submissions >= t.MaxTotalReleases {
 		return nil
 	}
 	return g
@@ -571,8 +600,15 @@ func (d *disclosure) release(ctx context.Context, payload any, deliver func([]by
 	s := d.sink
 	b := s.b
 	raw, err := json.Marshal(payload)
-	if err != nil || ctx.Err() != nil || source.ClassificationRank(d.class) > source.ClassificationRank(d.terms.Scope.Ceiling) || !d.inspect(raw) {
+	if err != nil || ctx.Err() != nil || source.ClassificationRank(d.class) > source.ClassificationRank(d.terms.Scope.Ceiling) {
 		return s.deny()
+	}
+	if !d.inspect(raw) {
+		err := s.deny()
+		if d.deniedViewQuery {
+			return errors.Join(err, ErrSelectedQueryUnauthorized)
+		}
+		return err
 	}
 	if s.validate != nil && s.validate(raw) != nil {
 		return s.deny()
@@ -717,7 +753,7 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 	var trialNext *trialBudget
 	if g.Terms.Live {
 		if b.trial != nil {
-			if b.trial.Submissions >= maxTrialSubmissions {
+			if b.trial.Submissions >= g.Terms.MaxTotalReleases {
 				return nil, ErrTransferDenied
 			}
 			t := *b.trial

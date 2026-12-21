@@ -87,6 +87,50 @@ func TestBrokerAdapterExchangeExactPayloadAndOutcome(t *testing.T) {
 	}
 }
 
+func TestCopilotAdapterAcceptsBoundedOrdinaryPrompt(t *testing.T) {
+	b := newLiveBroker(t, adapterConfig())
+	a, ok := b.CopilotAutoTransfer()
+	if !ok {
+		t.Fatal("live transfer unavailable")
+	}
+	prompt := strings.Repeat("x", broker.MaxCopilotPromptCharacters)
+	called := false
+	if err := a.Release(t.Context(), prompt, func(req broker.CopilotAutoRequest) {
+		called = true
+		if req.Prompt != prompt {
+			t.Fatal("broker changed the authorized prompt")
+		}
+	}); err != nil || !called {
+		t.Fatalf("bounded prompt was not released: called=%v err=%v", called, err)
+	}
+}
+
+func TestBrokerAdapterAuditsValidatedFailureCode(t *testing.T) {
+	cfg := adapterConfig()
+	b := newLiveBroker(t, cfg)
+	a, _ := b.CopilotAutoTransfer()
+	client, server := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- adapterprotocol.ServeOne(t.Context(), server, func(_ context.Context, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+			resp := correlated(req)
+			resp.Outcome, resp.ResultJSON, resp.ErrorCode = adapterprotocol.OutcomeFailed, "", "unavailable"
+			return resp, nil
+		})
+	}()
+	resp, err := a.Exchange(t.Context(), "Synthetic prompt.", client)
+	if err != nil || resp.Outcome != adapterprotocol.OutcomeFailed || resp.ErrorCode != "unavailable" {
+		t.Fatalf("unexpected failed exchange: %+v %v", resp, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	r := liveAudit(t, cfg).List(1)[0]
+	if r.Kind != "model.adapter.outcome" || r.Outcome != "failed" || r.AdapterErrorCode != "unavailable" {
+		t.Fatalf("missing failure code: %+v", r)
+	}
+}
+
 func TestBrokerAdapterResponseGuidanceRequiresDisclosureScope(t *testing.T) {
 	cfg := adapterConfig()
 	cfg.LiveTransfer.Scope.Fields = slices.DeleteFunc(cfg.LiveTransfer.Scope.Fields, func(field string) bool {

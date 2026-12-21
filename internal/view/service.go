@@ -124,7 +124,7 @@ func (s *Service) ws(ws string) (map[string]*entry, error) {
 
 func validActor(actor string) error {
 	switch {
-	case actor == "operator", actor == "system:expiry", actor == "system:fixture":
+	case actor == "operator", actor == "system:expiry", actor == "system:fixture", actor == "system:live", actor == "system:apex-trial":
 		return nil
 	case len(actor) > 6 && actor[:6] == "agent:":
 		return schema.Ident("actor", actor[6:])

@@ -1,6 +1,7 @@
 // Package httpsrc implements the generic read-only HTTP/API connector. Endpoints,
-// formats and field mappings come only from an operator-owned configuration file;
-// views, prompts and agents cannot supply URLs, methods or mappings. Requests are
+// formats and field mappings come only from operator configuration or the
+// authenticated operator control plane; views, prompts and agents cannot supply
+// URLs, methods or mappings. Requests are
 // always GET through netguard (allowlisted host, HTTPS, public addresses only,
 // same-origin redirects, size and time limits).
 package httpsrc

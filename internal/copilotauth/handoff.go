@@ -41,6 +41,9 @@ func ServeBoundHandoff(ctx context.Context, conn net.Conn, request adapterprotoc
 				return ErrUnavailable
 			}
 			err = manager.WithBoundAccess(ctx, attempt.CredentialGeneration, func(secret Secret, expires time.Time) error {
+				if limit := time.Now().Add(23 * time.Hour); expires.After(limit) {
+					expires = limit
+				}
 				attempt.ExpiresUnixMS = expires.UnixMilli()
 				return guard(ctx, attempt, func() error { return send(secret, expires) })
 			})

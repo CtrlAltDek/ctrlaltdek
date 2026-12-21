@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
@@ -75,19 +76,38 @@ func runCredentialAutoSession(ctx context.Context, client sessionClient, credent
 		return adapterprotocol.Response{}, errors.New("credential channel unavailable")
 	}
 	defer channel.Close()
+	var callbackFailure atomic.Int32
 	provider := func(args copilot.GitHubTokenProviderArgs) (*copilot.GitHubTokenProviderResult, error) {
 		host, err := githubTokenHost(args.Host)
 		if err != nil {
+			callbackFailure.CompareAndSwap(0, 1)
 			return nil, errors.New("credential unavailable")
 		}
 		token, expiry, err := channel.Get(host, string(args.Reason))
 		remaining := int64(time.Until(expiry) / time.Second)
-		if err != nil || sessionCtx.Err() != nil || remaining <= 3600 {
+		if err != nil || sessionCtx.Err() != nil {
+			callbackFailure.CompareAndSwap(0, 2)
 			return nil, errors.New("credential unavailable")
 		}
+		if remaining <= 3600 {
+			callbackFailure.CompareAndSwap(0, 3)
+			return nil, errors.New("credential unavailable")
+		}
+		callbackFailure.Store(0)
 		return copilot.GitHubTokenResult(&copilot.GitHubToken{AccessToken: token, ExpiresIn: remaining}), nil
 	}
-	return runAutoSession(sessionCtx, client, provider, req)
+	resp, err := runAutoSession(sessionCtx, client, provider, req)
+	if err == nil && resp.Outcome == adapterprotocol.OutcomeFailed {
+		switch callbackFailure.Load() {
+		case 1:
+			resp.ErrorCode = "session_auth_host"
+		case 2:
+			resp.ErrorCode = "session_auth_callback"
+		case 3:
+			resp.ErrorCode = "session_auth_expiry"
+		}
+	}
+	return resp, err
 }
 
 type sessionClient interface {
@@ -96,8 +116,47 @@ type sessionClient interface {
 }
 
 type sdkSessionClient struct {
-	client *copilot.Client
-	report func(string)
+	client         *copilot.Client
+	report         func(string)
+	networkFailure func() string
+}
+
+type sessionStartFailure string
+
+func (sessionStartFailure) Error() string { return "provider session startup failed" }
+
+func sessionFailureCode(err error) string {
+	if err == nil {
+		return "session_other"
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "proxy"):
+		return "session_proxy"
+	case strings.Contains(text, "401"):
+		return "session_auth_401"
+	case strings.Contains(text, "403"):
+		return "session_auth_403"
+	case strings.Contains(text, "entitlement"), strings.Contains(text, "subscription"):
+		return "session_auth_entitlement"
+	case (strings.Contains(text, "auth") || strings.Contains(text, "credential") || strings.Contains(text, "token")) &&
+		(strings.Contains(text, "expir") || strings.Contains(text, "expiresin")):
+		return "session_auth_expiry"
+	case (strings.Contains(text, "auth") || strings.Contains(text, "credential") || strings.Contains(text, "token")) &&
+		(strings.Contains(text, "scope") || strings.Contains(text, "permission")):
+		return "session_auth_permission"
+	case strings.Contains(text, "network"), strings.Contains(text, "dns"), strings.Contains(text, "resolve"),
+		strings.Contains(text, "connect"), strings.Contains(text, "tls"):
+		return "session_network"
+	case strings.Contains(text, "unauthorized"), strings.Contains(text, "authentication"),
+		strings.Contains(text, "credential"), strings.Contains(text, "token"):
+		return "session_auth"
+	case strings.Contains(text, "config"), strings.Contains(text, "invalid"), strings.Contains(text, "unsupported"),
+		strings.Contains(text, "permission"), strings.Contains(text, "sandbox"):
+		return "session_config"
+	default:
+		return "session_other"
+	}
 }
 
 func (c sdkSessionClient) create(ctx context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
@@ -105,17 +164,24 @@ func (c sdkSessionClient) create(ctx context.Context, options *copilot.CreateSes
 		if c.report != nil {
 			c.report(runtimeFailureClass(err))
 		}
-		return nil, err
+		return nil, sessionStartFailure("runtime_start")
 	}
 	s, err := c.client.CreateSession(ctx, options)
 	if err != nil {
 		if c.report != nil {
 			c.report("session")
 		}
-		return nil, err
+		code := sessionFailureCode(err)
+		if code == "session_network" && c.networkFailure != nil {
+			switch detail := c.networkFailure(); detail {
+			case "session_network_no_resolve", "session_network_no_connect", "session_network_no_tunnel", "session_network_tunnel":
+				code = detail
+			}
+		}
+		return nil, sessionStartFailure(code)
 	}
 	if s == nil {
-		return nil, errors.New("provider session unavailable")
+		return nil, sessionStartFailure("session_other")
 	}
 	return s, nil
 }
@@ -173,6 +239,10 @@ func runAutoSession(ctx context.Context, client sessionClient, tokenProvider cop
 	session, err := client.create(sessionCtx, autoSessionOptions(tokenProvider))
 	if err != nil || session == nil {
 		response.ErrorCode = "unavailable"
+		var failure sessionStartFailure
+		if errors.As(err, &failure) {
+			response.ErrorCode = string(failure)
+		}
 		if sessionCtx.Err() != nil {
 			response.ErrorCode = "cancelled"
 		}

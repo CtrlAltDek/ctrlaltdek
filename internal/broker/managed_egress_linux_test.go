@@ -103,7 +103,9 @@ func TestManagedEgressAuditedHandoffAndCleanup(t *testing.T) {
 	defer cancel()
 	serverDone := make(chan error, 1)
 	go func() {
-		serverDone <- adapterprotocol.ServeOne(ctx, requestPeer, func(ctx context.Context, req adapterprotocol.Request) (adapterprotocol.Response, error) {
+		controlClient := syntheticControlClient(t, controlPeer)
+		defer controlClient.Close()
+		err := adapterprotocol.ServeOne(ctx, requestPeer, func(ctx context.Context, req adapterprotocol.Request) (adapterprotocol.Response, error) {
 			client, err := adapterprotocol.NewCredentialClient(ctx, credentialPeer, req)
 			if err != nil {
 				return adapterprotocol.Response{}, err
@@ -113,7 +115,7 @@ func TestManagedEgressAuditedHandoffAndCleanup(t *testing.T) {
 				return adapterprotocol.Response{}, errors.New("synthetic credential handoff failed")
 			}
 			_ = client.Close()
-			stream, err := syntheticControlClient(t, controlPeer).Dial(ctx, syntheticDestination)
+			stream, err := controlClient.Dial(ctx, syntheticDestination)
 			if err != nil {
 				return adapterprotocol.Response{}, err
 			}
@@ -127,6 +129,10 @@ func TestManagedEgressAuditedHandoffAndCleanup(t *testing.T) {
 			}
 			return correlated(req), nil
 		})
+		if err == nil {
+			err = controlClient.WaitForPeerClose(ctx)
+		}
+		serverDone <- err
 	}()
 	resp, err := a.ExchangeWithManagedEgress(ctx, "Synthetic managed request.", request, credentials, control, manager, proxy)
 	if err != nil || resp.Outcome != adapterprotocol.OutcomeCompleted {
@@ -229,7 +235,7 @@ func TestManagedEgressDeniedRequestNeverStartsProxy(t *testing.T) {
 }
 
 func TestManagedEgressDenialsAndControlErrorsFailClosed(t *testing.T) {
-	for _, mode := range []string{"unlisted", "proxy-rejected", "control-closed", "control-closed-immediate"} {
+	for _, mode := range []string{"unlisted", "unlisted-github", "proxy-rejected", "control-closed", "control-closed-immediate"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := adapterConfig()
 			manager := credentialManager(t, &cfg)
@@ -259,6 +265,8 @@ func TestManagedEgressDenialsAndControlErrorsFailClosed(t *testing.T) {
 					destination := syntheticDestination
 					if mode == "unlisted" {
 						destination = "other.provider.com:443"
+					} else if mode == "unlisted-github" {
+						destination = "github.com:443"
 					}
 					stream, err := syntheticControlClient(t, controlPeer).Dial(ctx, destination)
 					if stream != nil {
@@ -278,6 +286,22 @@ func TestManagedEgressDenialsAndControlErrorsFailClosed(t *testing.T) {
 				t.Fatalf("managed proxy failure returned %v", err)
 			}
 			<-serverDone
+			expectedCode := map[string]string{
+				"unlisted": "destination_denied", "unlisted-github": "destination_denied_github_com",
+				"proxy-rejected": "proxy_rejected",
+			}[mode]
+			if expectedCode != "" {
+				var got string
+				for _, record := range liveAudit(t, cfg).List(100) {
+					if record.Kind == "model.adapter.outcome" {
+						got = record.EgressErrorCode
+						break
+					}
+				}
+				if got != expectedCode {
+					t.Fatalf("egress diagnostic = %q, want %q", got, expectedCode)
+				}
+			}
 			select {
 			case <-contacted:
 				if mode != "proxy-rejected" {

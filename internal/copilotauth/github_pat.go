@@ -2,6 +2,7 @@ package copilotauth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,30 @@ import (
 // FineGrainedClientID distinguishes this operator-provisioned credential
 // from an OAuth application's client ID in the manager's binding.
 const FineGrainedClientID = "fine-grained-pat"
+
+// ErrTokenExpiry means GitHub did not supply a usable token expiration.
+// Browser provisioning returns this before changing custody or trial selection.
+var ErrTokenExpiry = errors.New("copilotauth: GitHub token expiration unavailable or too close")
+
+type ProvisionStage string
+
+const (
+	ProvisionRoute     ProvisionStage = "route"
+	ProvisionIdentity  ProvisionStage = "identity"
+	ProvisionSelection ProvisionStage = "selection"
+	ProvisionCustody   ProvisionStage = "custody"
+	ProvisionAcquire   ProvisionStage = "acquire"
+	ProvisionAudit     ProvisionStage = "audit"
+)
+
+// ProvisionError identifies a safe diagnostic stage without exposing its cause.
+type ProvisionError struct {
+	Stage ProvisionStage
+	Cause error
+}
+
+func (*ProvisionError) Error() string   { return "copilotauth: credential setup failed" }
+func (e *ProvisionError) Unwrap() error { return e.Cause }
 
 // GitHubFineGrainedProvider accepts an explicitly provisioned token. GitHub's
 // identity endpoint does not verify its permissions or its asserted expiry.

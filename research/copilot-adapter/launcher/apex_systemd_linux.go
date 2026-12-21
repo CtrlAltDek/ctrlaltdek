@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const apexBootstrap = "opt/ctrlaltdek/apex-bootstrap"
+const (
+	apexBootstrap           = "opt/ctrlaltdek/apex-bootstrap"
+	apexPolicyProperties    = "--property=RootDirectory,PrivateDevices,PrivateIPC,InaccessiblePaths,ProtectSystem,ProtectHome,ProtectKernelTunables,ProtectKernelModules,ProtectKernelLogs,NoNewPrivileges,CapabilityBoundingSet,AmbientCapabilities,RestrictNamespaces,SystemCallArchitectures,ProtectControlGroups,RestrictSUIDSGID,LockPersonality,ProtectProc,ProcSubset,TimeoutStopUSec,KillMode,SendSIGKILL,CollectMode"
+	apexCollectedProperties = "--property=LoadState,ActiveState,MainPID,ControlGroup,Job,InvocationID"
+	apexInaccessiblePaths   = "/sys /tmp /var/tmp /dev/shm /dev/mqueue /dev/hugepages /dev/pts"
+	apexPrivateMounts       = " /tmp:ro,nosuid,nodev,noexec,size=4K,mode=0000 /var/tmp:ro,nosuid,nodev,noexec,size=4K,mode=0000" +
+		" /dev/shm:rw,nosuid,nodev,noexec,size=16M,mode=1777 /dev/mqueue:ro,nosuid,nodev,noexec,size=4K,mode=0000" +
+		" /dev/hugepages:ro,nosuid,nodev,noexec,size=4K,mode=0000 /dev/pts:ro,nosuid,nodev,noexec,size=4K,mode=0000"
+)
 
 // ErrApexStartUnknown means a manager job may start or remain after cleanup.
 // In particular, it is not evidence that the unit or cgroup is gone.
@@ -29,14 +38,22 @@ var ErrApexStartUnknown = errors.New("transient unit start or cleanup outcome is
 
 // ApexSystemdConfig contains trusted installation paths, not provider data.
 type ApexSystemdConfig struct {
-	SystemdRun        string
-	Systemctl         string
-	SocketDir         string
-	Root              string
-	Manifest          []RootFile
-	Limits            Limits
-	Runtime           time.Duration
+	SystemdRun string
+	Systemctl  string
+	SocketDir  string
+	Root       string
+	Manifest   []RootFile
+	Limits     Limits
+	Runtime    time.Duration
+	// ManagedLoopback permits the adapter's broker-controlled loopback relay
+	// inside the private network namespace; it does not enable live handoff.
+	ManagedLoopback   bool
+	InProcess         bool
 	syntheticLoopback bool
+}
+
+func (c ApexSystemdConfig) loopback() bool {
+	return c.ManagedLoopback || c.syntheticLoopback
 }
 
 type apexSystemdOps struct {
@@ -88,9 +105,8 @@ func NewApexSystemdUnit(cfg ApexSystemdConfig) (*ApexSystemdUnit, error) {
 	if err := validateCgroupPath(cfg.SocketDir); err != nil {
 		return nil, fmt.Errorf("socket directory: %w", err)
 	}
-	dir, err := os.Stat(cfg.SocketDir)
-	if err != nil || !ownedBy(dir, uint32(os.Geteuid())) || dir.Mode().Perm()&0001 == 0 {
-		return nil, errors.New("socket directory must be service-user owned and searchable")
+	if err := checkApexSocketDir(cfg.SocketDir); err != nil {
+		return nil, err
 	}
 	runFile, err := openApexSystemdExecutable(cfg.SystemdRun)
 	if err != nil {
@@ -124,7 +140,7 @@ func NewApexSystemdUnit(cfg ApexSystemdConfig) (*ApexSystemdUnit, error) {
 		events:   func(group *os.File) (string, error) { return readCgroupFile(int(group.Fd()), "cgroup.events") },
 		check: func(ctx context.Context, process ApexUnitProcess, config ApexSystemdConfig) error {
 			return runApexChecks(ctx, process, ApexLifecycleConfig{
-				Root: config.Root, Manifest: config.Manifest, Limits: config.Limits,
+				Root: config.Root, Manifest: config.Manifest, Limits: config.Limits, InProcess: config.InProcess,
 			}, defaultApexChecks())
 		},
 	}
@@ -154,6 +170,9 @@ func validateApexSystemdConfig(cfg ApexSystemdConfig) error {
 	}
 	if !found {
 		return errors.New("bootstrap executable must be included in the root manifest")
+	}
+	if cfg.InProcess && (!cfg.loopback() || validateApexInProcessManifest(cfg.Manifest) != nil) {
+		return errors.New("in-process adapter requires a complete managed runtime manifest")
 	}
 	return nil
 }
@@ -288,20 +307,28 @@ func readApexSystemdUID(pid int) (uint32, error) {
 }
 
 func (u *ApexSystemdUnit) startArgs() []string {
+	return u.startArgsFor(os.Getpid(), os.Geteuid())
+}
+
+func (u *ApexSystemdUnit) startArgsFor(managerPID, managerUID int) []string {
 	l := u.cfg.Limits
 	families := "AF_UNIX"
 	stateMount := "--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=512M,mode=0755"
-	if u.cfg.syntheticLoopback {
+	if u.cfg.loopback() {
 		families = "AF_UNIX AF_INET"
 		stateMount += " /run/ctrlaltdek:rw,nosuid,nodev,noexec,size=64M,mode=0777"
 	}
-	return []string{
-		"--system", "--quiet", "--no-ask-password", "--unit=" + u.name, "--service-type=exec",
+	stateMount += apexPrivateMounts
+	args := []string{
+		"--system", "--quiet", "--collect", "--no-ask-password", "--unit=" + u.name, "--service-type=exec",
 		"--property=Description=ctrlaltdek-apex:" + u.name,
 		"--property=Slice=system.slice",
 		"--property=RootDirectory=" + u.cfg.Root,
 		"--property=DynamicUser=yes", "--property=PrivateNetwork=yes",
-		"--property=PrivateDevices=yes", "--property=ProtectSystem=strict",
+		"--property=PrivateDevices=yes", "--property=PrivateIPC=yes",
+		"--property=InaccessiblePaths=" + apexInaccessiblePaths,
+		"--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes", "--property=ProtectKernelLogs=yes",
+		"--property=ProtectSystem=strict",
 		"--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
 		"--property=CapabilityBoundingSet=", "--property=AmbientCapabilities=",
 		"--property=RestrictNamespaces=yes", "--property=RestrictAddressFamilies=" + families,
@@ -323,9 +350,59 @@ func (u *ApexSystemdUnit) startArgs() []string {
 		"--property=Restart=no",
 		"--property=KillMode=control-group", "--property=SendSIGKILL=yes",
 		"--property=StandardInput=null", "--property=StandardOutput=null", "--property=StandardError=null",
-		"/" + apexBootstrap, strconv.Itoa(os.Getpid()), strconv.Itoa(os.Geteuid()),
+		"/" + apexBootstrap, strconv.Itoa(managerPID), strconv.Itoa(managerUID),
 		strconv.FormatInt(int64(u.cfg.Runtime/time.Second), 10),
 	}
+	if u.cfg.InProcess {
+		args = append(args, "--managed-inprocess")
+	}
+	return args
+}
+
+// ValidateApexManagerStart compares a request with the exact unit constructed
+// from privileged, installation-owned configuration and the verified peer.
+func ValidateApexManagerStart(cfg ApexSystemdConfig, name string, managerPID, managerUID int, args []string) error {
+	const prefix, suffix = "ctrlaltdek-apex-", ".service"
+	if managerPID <= 1 || managerUID <= 0 || !cfg.ManagedLoopback ||
+		!strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+		return errors.New("invalid privileged manager request")
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+	if !validApexInvocation(id) || validateApexSystemdConfig(cfg) != nil {
+		return errors.New("invalid privileged manager request")
+	}
+	unit := &ApexSystemdUnit{cfg: cfg, name: name, socket: filepath.Join(cfg.SocketDir, "cad-"+id+".sock")}
+	if !slices.Equal(args, unit.startArgsFor(managerPID, managerUID)) {
+		return errors.New("altered privileged manager request")
+	}
+	return nil
+}
+
+// ValidateApexManagerControl accepts only read and cleanup operations on the
+// specified reserved unit. The privileged caller must authenticate its peer.
+func ValidateApexManagerControl(name string, args []string) error {
+	const prefix, suffix = "ctrlaltdek-apex-", ".service"
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) ||
+		!validApexInvocation(strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)) {
+		return errors.New("invalid privileged unit")
+	}
+	base := []string{"--system", "--no-ask-password", "--no-pager"}
+	for _, tail := range [][]string{
+		{"show", "--property=Version", "--value"},
+		{"--all", "show", name, "--property=LoadState,ActiveState,Job,ControlGroup,InvocationID"},
+		{"--all", "show", name, "--property=LoadState,ActiveState,MainPID,ControlGroup,RuntimeMaxUSec,RuntimeRandomizedExtraUSec,Description,Type,DynamicUser,Job,InvocationID,Restart,PrivateNetwork,RestrictAddressFamilies"},
+		{"--all", "show", name, apexPolicyProperties},
+		{"--all", "show", name, apexCollectedProperties},
+		{"--all", "show", name, "--property=LoadState,Description,ControlGroup,InvocationID"},
+		{"--all", "show", name, "--property=LoadState,ActiveState,MainPID,ControlGroup,Restart,Job,Description,InvocationID"},
+		{"kill", "--kill-whom=all", "--signal=KILL", name},
+		{"stop", name},
+	} {
+		if slices.Equal(args, append(slices.Clone(base), tail...)) {
+			return nil
+		}
+	}
+	return errors.New("invalid privileged manager control")
 }
 
 func parseApexSystemdProperties(value string, required ...string) (map[string]string, error) {
@@ -369,6 +446,36 @@ func validApexAddressFamilies(value string, loopback bool) bool {
 	return len(families) == 2 &&
 		(families[0] == "AF_UNIX" && families[1] == "AF_INET" ||
 			families[0] == "AF_INET" && families[1] == "AF_UNIX")
+}
+
+// checkApexUnitPolicy verifies manager-reported restrictions; it does not
+// establish mount contents, descriptor isolation, or filter behavior.
+func (u *ApexSystemdUnit) checkApexUnitPolicy(ctx context.Context) error {
+	output, err := u.ops.run(ctx, "ctl", "--system", "--no-ask-password", "--no-pager",
+		"--all", "show", u.name, apexPolicyProperties)
+	if err != nil {
+		return fmt.Errorf("read unit isolation policy: %w", err)
+	}
+	required := map[string]string{
+		"RootDirectory": u.cfg.Root, "PrivateDevices": "yes", "PrivateIPC": "yes",
+		"InaccessiblePaths": apexInaccessiblePaths, "ProtectSystem": "strict",
+		"ProtectKernelTunables": "yes", "ProtectKernelModules": "yes", "ProtectKernelLogs": "yes",
+		"ProtectHome": "yes", "NoNewPrivileges": "yes", "CapabilityBoundingSet": "",
+		"AmbientCapabilities": "", "RestrictNamespaces": "yes", "SystemCallArchitectures": "native",
+		"ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+		"ProtectProc": "invisible", "ProcSubset": "pid", "TimeoutStopUSec": "5s",
+		"KillMode": "control-group", "SendSIGKILL": "yes", "CollectMode": "inactive-or-failed",
+	}
+	properties, err := parseApexSystemdProperties(output)
+	if err != nil || len(properties) != len(required) {
+		return errors.Join(errors.New("unit isolation policy unavailable"), err)
+	}
+	for name, want := range required {
+		if got, ok := properties[name]; !ok || got != want {
+			return fmt.Errorf("unit isolation policy %s unavailable or mismatched", name)
+		}
+	}
+	return nil
 }
 
 // Start submits one credential-free, Unix-only unit with a finite runtime.
@@ -449,10 +556,13 @@ func (u *ApexSystemdUnit) Start(ctx context.Context) (ApexUnitProcess, error) {
 		props["RuntimeMaxUSec"] != strconv.FormatInt(int64(u.cfg.Runtime/time.Second), 10)+"s" ||
 		(props["RuntimeRandomizedExtraUSec"] != "0" && props["RuntimeRandomizedExtraUSec"] != "0s") ||
 		props["Restart"] != "no" || props["PrivateNetwork"] != "yes" ||
-		!validApexAddressFamilies(props["RestrictAddressFamilies"], u.cfg.syntheticLoopback) ||
+		!validApexAddressFamilies(props["RestrictAddressFamilies"], u.cfg.loopback()) ||
 		props["Type"] != "exec" || props["DynamicUser"] != "yes" || !emptyApexJob(props["Job"]) ||
 		!validApexInvocation(props["InvocationID"]) {
 		return ApexUnitProcess{}, errors.Join(ErrApexStartUnknown, errors.New("unit startup or expiry not confirmed"))
+	}
+	if err := u.checkApexUnitPolicy(ctx); err != nil {
+		return ApexUnitProcess{}, errors.Join(ErrApexStartUnknown, err)
 	}
 	u.mu.Lock()
 	u.invocation = props["InvocationID"]
@@ -558,6 +668,16 @@ func (u *ApexSystemdUnit) KillTree(ctx context.Context) error {
 		return nil
 	}
 	if err := u.verifyCleanupOwner(ctx); err != nil {
+		if !uncertain {
+			collected, checkErr := u.confirmCollected(ctx, group)
+			if collected && checkErr == nil {
+				u.mu.Lock()
+				u.treeEmpty = true
+				u.mu.Unlock()
+				return nil
+			}
+			err = errors.Join(err, checkErr)
+		}
 		return u.markUnknown(err)
 	}
 	if group == nil {
@@ -586,6 +706,32 @@ func (u *ApexSystemdUnit) KillTree(ctx context.Context) error {
 	u.treeEmpty = true
 	u.mu.Unlock()
 	return nil
+}
+
+// A collected unit is accepted only after a confirmed start and removal of
+// the pinned cgroup; a merely absent name cannot resolve an uncertain start.
+func (u *ApexSystemdUnit) confirmCollected(ctx context.Context, group *os.File) (bool, error) {
+	u.mu.Lock()
+	invocation, uncertain := u.invocation, u.uncertain
+	u.mu.Unlock()
+	if uncertain || !validApexInvocation(invocation) || !removedApexSystemdGroup(group, u.name) {
+		return false, nil
+	}
+	show, err := u.ops.run(ctx, "ctl", "--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,
+		apexCollectedProperties)
+	if err != nil {
+		return false, err
+	}
+	return validateApexCollectedState(show)
+}
+
+func validateApexCollectedState(show string) (bool, error) {
+	p, err := parseApexSystemdProperties(show, "LoadState", "ActiveState", "MainPID", "ControlGroup", "Job", "InvocationID")
+	if err != nil {
+		return false, err
+	}
+	return p["LoadState"] == "not-found" && p["ActiveState"] == "inactive" && p["MainPID"] == "0" &&
+		p["ControlGroup"] == "" && emptyApexJob(p["Job"]) && p["InvocationID"] == "", nil
 }
 
 func (u *ApexSystemdUnit) killTreeThroughSystemd(ctx context.Context, group *os.File) error {
@@ -622,15 +768,21 @@ func removedApexSystemdGroup(group *os.File, name string) bool {
 }
 
 func (u *ApexSystemdUnit) Stop(ctx context.Context) error {
-	issued, uncertain, _ := u.cleanupState()
+	issued, uncertain, group := u.cleanupState()
 	if !issued {
 		return nil
 	}
 	if err := u.verifyStopTarget(ctx, uncertain); err != nil {
+		if collected, checkErr := u.confirmCollected(ctx, group); collected && checkErr == nil {
+			return nil
+		}
 		return u.markUnknown(err)
 	}
 	_, err := u.ops.run(ctx, "ctl", "--system", "--no-ask-password", "--no-pager", "stop", u.name)
 	if err != nil {
+		if collected, checkErr := u.confirmCollected(ctx, group); collected && checkErr == nil {
+			return nil
+		}
 		return u.markUnknown(err)
 	}
 	return err
@@ -694,7 +846,7 @@ func (u *ApexSystemdUnit) Wait(ctx context.Context) error {
 	if ctx == nil || ctx.Err() != nil {
 		return errors.New("active cleanup context required")
 	}
-	issued, uncertain, _ := u.cleanupState()
+	issued, uncertain, group := u.cleanupState()
 	if !issued {
 		return nil
 	}
@@ -707,6 +859,11 @@ func (u *ApexSystemdUnit) Wait(ctx context.Context) error {
 		return u.markUnknown(err)
 	}
 	props, err := parseApexSystemdProperties(show, "LoadState", "ActiveState", "MainPID", "ControlGroup", "Restart", "Job", "Description", "InvocationID")
+	if err == nil && props["LoadState"] == "not-found" {
+		if collected, checkErr := u.confirmCollected(ctx, group); collected && checkErr == nil {
+			return u.WaitEmpty(ctx)
+		}
+	}
 	u.mu.Lock()
 	invocation := u.invocation
 	u.mu.Unlock()
@@ -737,3 +894,24 @@ func (u *ApexSystemdUnit) Close() error {
 
 var _ io.Writer = (*apexBoundedOutput)(nil)
 var _ ApexTransientUnit = (*ApexSystemdUnit)(nil)
+
+// checkApexSocketDir reports why the socket directory is refused. The path,
+// numeric owner and mode are not secret and are what an operator must fix.
+func checkApexSocketDir(path string) error {
+	dir, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("socket directory %s is unavailable: %w", path, err)
+	}
+	uid := uint32(os.Geteuid())
+	if !dir.IsDir() {
+		return fmt.Errorf("socket directory %s is not a directory", path)
+	}
+	if !ownedBy(dir, uid) {
+		owner, _ := fileUID(dir)
+		return fmt.Errorf("socket directory %s must be owned by the service user (uid %d), found uid %d", path, uid, owner)
+	}
+	if dir.Mode().Perm()&0001 == 0 {
+		return fmt.Errorf("socket directory %s must be searchable by the dynamic service user, found mode %04o", path, dir.Mode().Perm())
+	}
+	return nil
+}

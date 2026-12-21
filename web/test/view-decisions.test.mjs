@@ -5,6 +5,7 @@ import * as V from "../static/assets/view-decisions.js";
 const proposal = {
   ID: "adapter-" + "a".repeat(32), Digest: "b".repeat(64), ModelRequestID: "audited-request",
   SelectedSnapshotDigest: "snapshot", PolicyDigest: "policy", TermsDigest: "terms", RequiredHooks: ["view-check"],
+  selectedSourceId: "blog-posts",
   ExpiresAt: "2030-01-01T00:00:00Z",
   Patch: { workspaceId: "personal", viewId: "selected", baseRevision: 1, ops: [{ op: "setTitle", title: "<script>untrusted()</script>" }] },
   actions: [{ tool: "exec", args: "untrusted" }],
@@ -85,5 +86,5 @@ test("trusted consent card uses fixed accessible elements, exact text patch, and
   assert.equal(status.attrs["aria-live"], "polite");
   assert.match(status.children[0], /Do not retry/);
   const text = JSON.stringify(card);
-  for (const fact of ["audited-request", "snapshot", "policy", "terms", "view-check"]) assert.ok(text.includes(fact));
+  for (const fact of ["audited-request", "snapshot", "policy", "terms", "view-check", "blog-posts"]) assert.ok(text.includes(fact));
 });

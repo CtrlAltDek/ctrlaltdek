@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -15,6 +16,7 @@ type copilotAutoRequest struct {
 	Workspace string `json:"workspace"`
 	ViewID    string `json:"viewId"`
 	Revision  int64  `json:"revision"`
+	SourceID  string `json:"sourceId,omitempty"`
 }
 
 type copilotAutoResult struct {
@@ -28,8 +30,10 @@ func (s *Server) copilotAutoAvailability(w http.ResponseWriter, r *http.Request)
 }
 
 type copilotAutoAvailability struct {
-	Available bool   `json:"available"`
-	Reason    string `json:"reason,omitempty"`
+	Available     bool                `json:"available"`
+	Reason        string              `json:"reason,omitempty"`
+	Experimental  bool                `json:"experimental,omitempty"`
+	PublicSources []broker.SourceInfo `json:"publicSources,omitempty"`
 }
 
 func (s *Server) copilotAuto(w http.ResponseWriter, r *http.Request) error {
@@ -43,7 +47,7 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 	if err := decode(r, &req); err != nil {
 		return err
 	}
-	if err := schema.MultilineText("prompt", req.Prompt, 1, 1000); err != nil {
+	if err := schema.MultilineText("prompt", req.Prompt, 1, broker.MaxCopilotPromptCharacters); err != nil {
 		return err
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
@@ -52,11 +56,21 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 	if err := schema.Ident("workspace", req.Workspace); err != nil {
 		return err
 	}
-	if err := schema.Ident("viewId", req.ViewID); err != nil {
-		return err
+	if req.ViewID != "" || req.Revision != 0 {
+		if err := schema.Ident("viewId", req.ViewID); err != nil {
+			return err
+		}
+		if req.Revision <= 0 {
+			return schema.Errf("revision", "must be a positive integer")
+		}
 	}
-	if req.Revision <= 0 {
-		return schema.Errf("revision", "must be a positive integer")
+	if req.SourceID != "" {
+		if err := schema.Ident("sourceId", req.SourceID); err != nil {
+			return err
+		}
+		if req.ViewID == "" || req.Revision <= 0 {
+			return schema.Errf("sourceId", "requires a selected view revision")
+		}
 	}
 	if s.app == nil || s.app.Profile.Mode != profile.Live {
 		writeErr(w, http.StatusServiceUnavailable, "Copilot Auto request unavailable or not confirmed; do not retry automatically")
@@ -64,6 +78,21 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 	}
 	result, err := run(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, broker.ErrSelectedQueryUnauthorized) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "selected_query_scope",
+				"error": "Selected view filters are not authorized for model transfer; the request was not sent.",
+			})
+			return nil
+		}
+		if errors.Is(err, broker.ErrSelectedSourceUnauthorized) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "selected_source_scope",
+				"error": "Selected view or source is outside the current authorized transfer scope; the request was not sent.",
+			})
+			return nil
+		}
+		s.log.Warn("copilot auto request not confirmed", "error", err.Error())
 		writeErr(w, http.StatusServiceUnavailable, "Copilot Auto request unavailable or not confirmed; do not retry automatically")
 		return nil
 	}

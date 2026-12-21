@@ -5,6 +5,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"os"
 
 	copilot "github.com/microsoft/copilot-sdk/go/v2"
 )
@@ -35,8 +36,25 @@ func ManagedClientOptions(runtimePath, stateDir string, proxy *LoopbackProxy) (*
 		case <-proxy.done:
 			return "", errors.New("managed provider relay unavailable")
 		default:
+			proxy.resolved.Add(1)
 			return "PROXY " + proxy.listener.Addr().String(), nil
 		}
 	}
+	return options, nil
+}
+
+// ManagedInProcessClientOptions is an experimental configuration. The caller
+// must verify the runtime library, sanitize the process environment and
+// establish confinement before using it. The SDK reads COPILOT_CLI_PATH from
+// the process environment rather than InProcessConnection.
+func ManagedInProcessClientOptions(runtimePath, stateDir string, proxy *LoopbackProxy) (*copilot.ClientOptions, error) {
+	if os.Getenv("COPILOT_CLI_PATH") != runtimePath {
+		return nil, errors.New("in-process runtime path does not match the process environment")
+	}
+	options, err := ManagedClientOptions(runtimePath, stateDir, proxy)
+	if err != nil {
+		return nil, err
+	}
+	options.Runtime = copilot.InProcessConnection{BaseDirectory: stateDir}
 	return options, nil
 }

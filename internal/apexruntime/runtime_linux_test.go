@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/copilotauth"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
 )
@@ -70,7 +71,12 @@ func TestRuntimeDisabledWithoutSideEffects(t *testing.T) {
 		t.Fatal("disabled runtime released data")
 		return adapterprotocol.Response{}, nil
 	}}
-	if _, err := r.Run(t.Context(), "synthetic"); !errors.Is(err, ErrDisabled) || lifecycle.called {
+	_, err := r.Run(t.Context(), "synthetic")
+	wantErr := ErrDisabled
+	if Enabled() {
+		wantErr = broker.ErrTransferDenied
+	}
+	if !errors.Is(err, wantErr) || lifecycle.called {
 		t.Fatalf("disabled runtime was started: %v", err)
 	}
 }
@@ -174,9 +180,6 @@ func TestRuntimeRejectsLateLifecycleCallback(t *testing.T) {
 }
 
 func TestSelectedRuntimeForwardsExactSelectionAndRejectsInvalid(t *testing.T) {
-	if Enabled() {
-		t.Fatal("disabled runtime reported enabled")
-	}
 	lifecycle := &fakeLifecycle{}
 	calls := 0
 	r := &Runner{lifecycle: lifecycle, credentials: &copilotauth.Manager{}, proxy: &providerproxy.Broker{},
@@ -189,7 +192,14 @@ func TestSelectedRuntimeForwardsExactSelectionAndRejectsInvalid(t *testing.T) {
 			}
 			return adapterprotocol.Response{Outcome: adapterprotocol.OutcomeCompleted}, nil
 		}}
-	if _, err := r.RunSelected(t.Context(), "synthetic", "personal", "selected", 7); !errors.Is(err, ErrDisabled) || lifecycle.called {
+	if Enabled() {
+		probe := *r
+		probe.lifecycle = &fakeLifecycle{}
+		if _, err := probe.RunSelected(t.Context(), "synthetic", "personal", "selected", 7); err != nil {
+			t.Fatalf("enabled runtime rejected a valid selected request: %v", err)
+		}
+		calls = 0
+	} else if _, err := r.RunSelected(t.Context(), "synthetic", "personal", "selected", 7); !errors.Is(err, ErrDisabled) || lifecycle.called {
 		t.Fatal("selected runtime bypassed the disabled gate")
 	}
 	for _, selection := range []struct {

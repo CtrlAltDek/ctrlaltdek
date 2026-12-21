@@ -16,12 +16,40 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/copilotauth"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/netguard"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
 )
 
 type adapterWait struct {
 	grant  string
 	cancel context.CancelFunc
+}
+
+func egressFailureCode(err error) string {
+	if class := providerproxy.DeniedDestinationClass(err); class != "" {
+		return "destination_denied_" + class
+	}
+	for _, entry := range []struct {
+		err  error
+		code string
+	}{
+		{providerproxy.ErrDestinationDenied, "destination_denied"},
+		{providerproxy.ErrPrivateAddress, "private_address"},
+		{providerproxy.ErrCapacity, "capacity"},
+		{providerproxy.ErrDirectUnavailable, "direct_unavailable"},
+		{providerproxy.ErrProxyUnavailable, "proxy_unavailable"},
+		{providerproxy.ErrProxyTLS, "proxy_tls"},
+		{providerproxy.ErrMalformedCONNECT, "proxy_malformed"},
+		{providerproxy.ErrProxyRejected, "proxy_rejected"},
+		{providerproxy.ErrByteLimit, "byte_limit"},
+		{providerproxy.ErrTunnelFailed, "tunnel_failed"},
+		{netguard.ErrProxyConfigured, "network_policy"},
+	} {
+		if errors.Is(err, entry.err) {
+			return entry.code
+		}
+	}
+	return "control_unconfirmed"
 }
 
 func newAdapterRequestID(random io.Reader) (string, error) {
@@ -68,6 +96,20 @@ func (a CopilotAutoAdapter) ExchangeSelected(ctx context.Context, prompt, worksp
 	return selected.Exchange(ctx, prompt, conn)
 }
 
+// ExchangeSelectedSource is trusted-only wiring for exercising the same
+// metadata projection without the managed provider channels.
+func (a CopilotAutoAdapter) ExchangeSelectedSource(ctx context.Context, prompt, workspace, viewID string, base int64, sourceID string, conn net.Conn) (adapterprotocol.Response, error) {
+	selected, err := a.selectView(workspace, viewID, base)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return adapterprotocol.Response{}, err
+	}
+	selected.transfer.selectedSourceID = sourceID
+	return selected.Exchange(ctx, prompt, conn)
+}
+
 func (a CopilotAutoAdapter) ExchangeSelectedWithCredentials(ctx context.Context, prompt, workspace, viewID string, base int64, conn, credentials net.Conn, manager *copilotauth.Manager) (adapterprotocol.Response, error) {
 	selected, err := a.selectView(workspace, viewID, base)
 	if err != nil {
@@ -92,6 +134,20 @@ func (a CopilotAutoAdapter) ExchangeSelectedWithManagedEgress(ctx context.Contex
 		}
 		return adapterprotocol.Response{}, err
 	}
+	return selected.ExchangeWithManagedEgress(ctx, prompt, conn, credentials, control, manager, proxy)
+}
+
+// ExchangeSelectedSourceWithManagedEgress adds only a broker-resolved public
+// source descriptor to a selected-view request; source items are not included.
+func (a CopilotAutoAdapter) ExchangeSelectedSourceWithManagedEgress(ctx context.Context, prompt, workspace, viewID string, base int64, sourceID string, conn, credentials, control net.Conn, manager *copilotauth.Manager, proxy *providerproxy.Broker) (adapterprotocol.Response, error) {
+	selected, err := a.selectView(workspace, viewID, base)
+	if err != nil {
+		for _, channel := range []net.Conn{conn, credentials, control} {
+			closeManagedChannel(channel)
+		}
+		return adapterprotocol.Response{}, err
+	}
+	selected.transfer.selectedSourceID = sourceID
 	return selected.ExchangeWithManagedEgress(ctx, prompt, conn, credentials, control, manager, proxy)
 }
 
@@ -222,6 +278,7 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 	var proxyDone chan struct{}
 	var proxyCancel context.CancelFunc
 	var proxyFailed atomic.Bool
+	var proxyFailure atomic.Pointer[string]
 	if egress != nil && sendErr == nil && ctx.Err() == nil {
 		proxyCtx, stopProxy := context.WithCancel(ctx)
 		proxyCancel = stopProxy
@@ -233,6 +290,8 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 					(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 					return
 				}
+				code := egressFailureCode(err)
+				proxyFailure.CompareAndSwap(nil, &code)
 				proxyFailed.Store(true)
 				cancel()
 			}
@@ -318,7 +377,15 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 	r.Kind, r.Actor, r.Operation, r.Destination = "model.adapter.outcome", "broker", ModelRequestOp, cfg.Provider
 	r.GrantID, r.Registration, r.ProcessorDigest = cfg.Scope.ID, cfg.Processor.Registration, b.agent.ProcessorDigest
 	r.Outcome, r.PolicyVersion = string(outcome), b.org.Version
+	if code := proxyFailure.Load(); code != nil {
+		r.EgressErrorCode = *code
+	} else if proxyFailed.Load() {
+		r.EgressErrorCode = "control_unconfirmed"
+	}
 	if err == nil {
+		if resp.Outcome == adapterprotocol.OutcomeFailed {
+			r.AdapterErrorCode = resp.ErrorCode
+		}
 		r.AdapterEvidenceAdvisory = resp.Usage != nil || resp.Attribution != nil
 		if resp.Usage != nil {
 			r.InputTokens, r.OutputTokens = resp.Usage.InputTokens, resp.Usage.OutputTokens
@@ -363,7 +430,8 @@ func (a CopilotAutoAdapter) exchange(ctx context.Context, prompt string, conn, c
 				b.modelReceipts[req.RequestID] = modelReceipt{RequestID: req.RequestID, GrantID: cfg.Scope.ID,
 					Workspace: cfg.Processor.Workspace, Profile: cfg.ProfileID, Result: resp.ResultJSON,
 					TermsDigest: digest("processor-terms", b.liveTerms()), SelectedSnapshot: projection.SelectedView,
-					ExpiresAt: b.now().Add(5 * time.Minute)}
+					SelectedSource: projection.SelectedSource,
+					ExpiresAt:      b.now().Add(5 * time.Minute)}
 			}
 		}
 		b.mu.Unlock()

@@ -19,6 +19,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/events"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
@@ -33,7 +34,11 @@ const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 's
 type Options struct {
 	// AllowedHosts lists exact Host header values (host:port) accepted.
 	AllowedHosts []string
-	Logger       *slog.Logger
+	// TLSOnly accepts only direct TLS requests and HTTPS origins.
+	TLSOnly bool
+	Logger  *slog.Logger
+	// CopilotCredentials is trusted process-local provisioning authority.
+	CopilotCredentials CopilotCredentials
 }
 
 // Route describes one registered endpoint for the activity/egress manifest.
@@ -49,27 +54,31 @@ type Route struct {
 
 // Server is the HTTP front end.
 type Server struct {
-	app     *app.App
-	auth    *auth
-	hosts   map[string]bool
-	origins map[string]bool
-	mux     *http.ServeMux
-	static  fs.FS
-	log     *slog.Logger
-	routes  []Route
-	apex    copilotAutoBinding
+	app         *app.App
+	auth        *auth
+	hosts       map[string]bool
+	origins     map[string]bool
+	mux         *http.ServeMux
+	static      fs.FS
+	log         *slog.Logger
+	routes      []Route
+	apex        copilotAutoBinding
+	tlsOnly     bool
+	credentials CopilotCredentials
 }
 
 // New builds a server.
 func New(a *app.App, static fs.FS, opts Options) *Server {
-	s := &Server{app: a, auth: newAuth(), hosts: map[string]bool{}, origins: map[string]bool{}, mux: http.NewServeMux(), static: static, log: opts.Logger}
+	s := &Server{app: a, auth: newAuth(), hosts: map[string]bool{}, origins: map[string]bool{}, mux: http.NewServeMux(), static: static, log: opts.Logger, tlsOnly: opts.TLSOnly, credentials: opts.CopilotCredentials}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
 	for _, h := range opts.AllowedHosts {
 		h = strings.ToLower(h)
 		s.hosts[h] = true
-		s.origins["http://"+h] = true
+		if !opts.TLSOnly {
+			s.origins["http://"+h] = true
+		}
 		s.origins["https://"+h] = true
 	}
 	s.register()
@@ -153,6 +162,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(start).Milliseconds())
 	}()
 
+	if s.tlsOnly && r.TLS == nil {
+		writeErr(rec, http.StatusBadRequest, "TLS required")
+		return
+	}
 	// DNS-rebinding defence: only exact configured Host values.
 	if !s.hosts[strings.ToLower(r.Host)] {
 		writeErr(rec, http.StatusMisdirectedRequest, "unrecognised host")
@@ -402,6 +415,9 @@ func (s *Server) register() {
 	// Inference family (model transfer).
 	s.handle("GET", "/v1/agent/copilot-auto", "inference", "Copilot Auto selected-view availability", sess, s.copilotAutoAvailability)
 	s.handle("POST", "/v1/agent/copilot-auto", "inference", "Submit an operator prompt for a selected view to Copilot Auto", sess, s.copilotAuto)
+	s.handle("GET", "/v1/agent/copilot-credential", "credential", "Copilot credential setup availability", sess, s.copilotCredentialAvailability)
+	s.handle("POST", "/v1/agent/copilot-credential", "credential", "Provision a Copilot credential", sess, s.copilotCredentialProvision)
+	s.handle("POST", "/v1/agent/copilot-credential/revoked", "credential", "Acknowledge externally revoked Copilot credential", sess, s.copilotCredentialRevoked)
 	s.handle("POST", "/v1/inference/agent", "inference", "Submit an operator prompt to the configured agent", sess, func(w http.ResponseWriter, r *http.Request) error {
 		var body struct {
 			WorkspaceID string `json:"workspaceId"`
@@ -503,6 +519,23 @@ func (s *Server) register() {
 			return err
 		}
 		writeJSON(w, 200, c)
+		return nil
+	})
+	s.handle("POST", "/v1/admin/http-sources", "admin", "Register an approved read-only HTTPS source", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			Approved bool             `json:"approved"`
+			Source   httpsrc.Endpoint `json:"source"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		if !body.Approved {
+			return schema.Errf("approved", "explicit destination approval is required")
+		}
+		if err := s.app.AddHTTPSource(body.Source); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusCreated, body.Source.Descriptor())
 		return nil
 	})
 	s.handle("POST", "/v1/admin/pairing", "admin", "Issue a single-use pairing token for another browser", sess, func(w http.ResponseWriter, r *http.Request) error {

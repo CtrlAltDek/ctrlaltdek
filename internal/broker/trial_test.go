@@ -76,6 +76,7 @@ func trialEnvironment(t *testing.T) (broker.Config, *trialTestStore, profile.Ide
 	}
 	cfg.LiveTransfer.ProfileID = string(id.Profile)
 	cfg.LiveTransfer.MaxReleases = 5
+	cfg.LiveTransfer.MaxTotalReleases = 5
 	cfg.LiveTransfer.LiveTrial = true
 	return cfg, storage, id
 }
@@ -218,6 +219,52 @@ func TestTrialBudgetSurvivesGrantReplacementAndBrokerRestart(t *testing.T) {
 	}
 	if used != 5 {
 		t.Fatalf("expected five committed submissions, got %d", used)
+	}
+}
+
+func TestNewConsentAllowsFiveAdditionalSubmissionsWithoutResettingGlobalLedger(t *testing.T) {
+	cfg, _, id := trialEnvironment(t)
+	cfg.LiveTransfer.MaxReleases = 2
+	cfg.LiveTransfer.MaxTotalReleases = 10
+	b := openTrial(t, cfg, id)
+	for i := 0; i < 2; i++ {
+		if err := trialRelease(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replacement := *cfg.LiveTransfer
+	replacement.Scope.ID = "additional-consent-scope"
+	replacement.Consent.ID = "additional-consent"
+	replacement.MaxReleases = 5
+	cfg.LiveTransfer = &replacement
+	for i := 0; i < 5; i++ {
+		if err := trialRelease(openTrial(t, cfg, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := trialRelease(openTrial(t, cfg, id)); !errors.Is(err, broker.ErrTransferDenied) {
+		t.Fatalf("sixth submission under the new consent was accepted: %v", err)
+	}
+	log, err := audit.Open(cfg.Persist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, lastSubmission := 0, 0
+	seen := map[int]bool{}
+	for _, record := range log.List(100) {
+		if record.Kind == "model.transfer" {
+			used++
+			if record.TrialSubmission < 1 || record.TrialSubmission > 7 || seen[record.TrialSubmission] {
+				t.Fatalf("global trial counter reset or duplicated: %d", record.TrialSubmission)
+			}
+			seen[record.TrialSubmission] = true
+			if record.TrialSubmission > lastSubmission {
+				lastSubmission = record.TrialSubmission
+			}
+		}
+	}
+	if used != 7 || lastSubmission != 7 {
+		t.Fatalf("expected the original two plus five additional submissions, got %d", used)
 	}
 }
 

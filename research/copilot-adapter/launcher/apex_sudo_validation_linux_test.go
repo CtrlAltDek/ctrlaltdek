@@ -76,6 +76,8 @@ func TestApexSyntheticSudoCommandsAreExactAndUnitBound(t *testing.T) {
 			"--property=LoadState,ActiveState,Job,ControlGroup,InvocationID"}},
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,
 			"--property=LoadState,ActiveState,MainPID,ControlGroup,RuntimeMaxUSec,RuntimeRandomizedExtraUSec,Description,Type,DynamicUser,Job,InvocationID,Restart,PrivateNetwork,RestrictAddressFamilies"}},
+		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name, apexPolicyProperties}},
+		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name, apexCollectedProperties}},
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,
 			"--property=LoadState,Description,ControlGroup,InvocationID"}},
 		{"ctl", []string{"--system", "--no-ask-password", "--no-pager", "--all", "show", u.name,

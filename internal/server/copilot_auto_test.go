@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
 )
 
@@ -90,10 +91,12 @@ func TestCopilotAutoRequestValidation(t *testing.T) {
 		`{"prompt":"x","workspace":"personal","viewId":"","revision":1}`,
 		`{"prompt":"x","workspace":"personal","viewId":"selected","revision":0}`,
 		`{"prompt":"x","workspace":"personal","viewId":"selected","revision":1.5}`,
+		`{"prompt":"x","workspace":"personal","sourceId":"public-blog"}`,
+		`{"prompt":"x","workspace":"personal","viewId":"selected","revision":1,"sourceId":"../outside"}`,
 		`{"prompt":"x","workspace":"personal","viewId":"selected","revision":1,"patch":{}}`,
 		`{"prompt":"x","Prompt":"x","workspace":"personal","viewId":"selected","revision":1}`,
 		`{"prompt":"x","workspace":"personal","viewId":"selected","revision":1} {}`,
-		`{"prompt":"` + strings.Repeat("x", 1001) + `","workspace":"personal","viewId":"selected","revision":1}`,
+		`{"prompt":"` + strings.Repeat("x", 4001) + `","workspace":"personal","viewId":"selected","revision":1}`,
 	}
 	for _, body := range cases {
 		req, _ := http.NewRequest("POST", h.ts.URL+copilotAutoPath, strings.NewReader(body))
@@ -129,7 +132,7 @@ func TestCopilotAutoResponseHandling(t *testing.T) {
 			called := false
 			err := h.srv.handleCopilotAuto(w, req, func(ctx context.Context, got copilotAutoRequest) (copilotAutoResult, error) {
 				called = true
-				if ctx != req.Context() || got != (copilotAutoRequest{"hello", "personal", "selected", 2}) {
+				if ctx != req.Context() || got != (copilotAutoRequest{Prompt: "hello", Workspace: "personal", ViewID: "selected", Revision: 2}) {
 					t.Fatalf("incorrect input: %+v", got)
 				}
 				return tc.result, tc.err
@@ -149,6 +152,93 @@ func TestCopilotAutoResponseHandling(t *testing.T) {
 				t.Fatalf("unexpected result: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+func TestCopilotAutoReportsSelectedQueryDenial(t *testing.T) {
+	h := newLiveHarness(t)
+	req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal","viewId":"selected","revision":2}`))
+	w := httptest.NewRecorder()
+	err := h.srv.handleCopilotAuto(w, req, func(context.Context, copilotAutoRequest) (copilotAutoResult, error) {
+		return copilotAutoResult{}, errors.Join(broker.ErrTransferDenied, broker.ErrSelectedQueryUnauthorized)
+	})
+	if err != nil || w.Code != http.StatusForbidden ||
+		!strings.Contains(w.Body.String(), `"code":"selected_query_scope"`) ||
+		!strings.Contains(w.Body.String(), "request was not sent") {
+		t.Fatalf("selected query denial: status=%d body=%s err=%v", w.Code, w.Body.String(), err)
+	}
+}
+
+func TestCopilotAutoReportsSelectedSourceDenial(t *testing.T) {
+	h := newLiveHarness(t)
+	req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal","viewId":"selected","revision":2}`))
+	w := httptest.NewRecorder()
+	err := h.srv.handleCopilotAuto(w, req, func(context.Context, copilotAutoRequest) (copilotAutoResult, error) {
+		return copilotAutoResult{}, errors.Join(broker.ErrTransferDenied, broker.ErrSelectedSourceUnauthorized)
+	})
+	if err != nil || w.Code != http.StatusForbidden ||
+		!strings.Contains(w.Body.String(), `"code":"selected_source_scope"`) ||
+		!strings.Contains(w.Body.String(), "request was not sent") {
+		t.Fatalf("selected source denial: status=%d body=%s err=%v", w.Code, w.Body.String(), err)
+	}
+}
+
+func TestCopilotAutoTrialAcceptsOrdinaryPromptsAndSelectedViews(t *testing.T) {
+	h := newLiveHarness(t)
+	h.app.Cfg.ApexTrial = &app.ApexTrialConfig{}
+	for _, tc := range []struct {
+		body       string
+		wantStatus int
+		wantCalled bool
+		wantErr    bool
+	}{
+		{`{"prompt":"hello","workspace":"personal"}`, http.StatusOK, true, false},
+		{`{"prompt":"hello","workspace":"personal","viewId":"operator-view","revision":1}`, http.StatusOK, true, false},
+		{`{"prompt":"` + strings.Repeat("x", 4000) + `","workspace":"personal"}`, http.StatusOK, true, false},
+		{`{"prompt":"` + strings.Repeat("x", 4001) + `","workspace":"personal"}`, http.StatusOK, false, true},
+		{`{"prompt":"hello","workspace":"personal","syntheticOnly":true}`, http.StatusOK, false, true},
+	} {
+		req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(tc.body))
+		w := httptest.NewRecorder()
+		called := false
+		err := h.srv.handleCopilotAuto(w, req, func(_ context.Context, got copilotAutoRequest) (copilotAutoResult, error) {
+			called = true
+			return copilotAutoResult{Message: "hello"}, nil
+		})
+		if (err != nil) != tc.wantErr || w.Code != tc.wantStatus || called != tc.wantCalled {
+			t.Fatalf("body=%s status=%d called=%v err=%v", tc.body, w.Code, called, err)
+		}
+	}
+}
+
+func TestCopilotAutoPromptWithoutView(t *testing.T) {
+	h := newLiveHarness(t)
+	req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal","viewId":"","revision":0}`))
+	w := httptest.NewRecorder()
+	err := h.srv.handleCopilotAuto(w, req, func(_ context.Context, got copilotAutoRequest) (copilotAutoResult, error) {
+		if got.ViewID != "" || got.Revision != 0 {
+			t.Fatalf("unexpected view selection: %+v", got)
+		}
+		return copilotAutoResult{Message: "hello"}, nil
+	})
+	if err != nil || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"proposal":null`) {
+		t.Fatalf("status=%d err=%v body=%s", w.Code, err, w.Body.String())
+	}
+}
+
+func TestCopilotAutoBindsSourceSelectionToView(t *testing.T) {
+	h := newLiveHarness(t)
+	req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(
+		`{"prompt":"Create a column","workspace":"personal","viewId":"selected","revision":2,"sourceId":"public-blog"}`))
+	w := httptest.NewRecorder()
+	err := h.srv.handleCopilotAuto(w, req, func(_ context.Context, got copilotAutoRequest) (copilotAutoResult, error) {
+		if got.SourceID != "public-blog" || got.ViewID != "selected" || got.Revision != 2 {
+			t.Fatalf("source selection was not bound to selected view: %+v", got)
+		}
+		return copilotAutoResult{Message: "proposed"}, nil
+	})
+	if err != nil || w.Code != http.StatusOK {
+		t.Fatalf("status=%d err=%v body=%s", w.Code, err, w.Body.String())
 	}
 }
 

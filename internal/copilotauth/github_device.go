@@ -132,11 +132,16 @@ func waitContext(ctx context.Context, d time.Duration) error {
 // request calls only the selected route. Returned errors never contain
 // response bodies, request URLs, headers, credentials, or transport errors.
 func request(ctx context.Context, route http.RoundTripper, method, endpoint, contentType string, body []byte, auth func(*http.Request)) (int, []byte, error) {
+	status, data, _, err := requestWithHeaders(ctx, route, method, endpoint, contentType, body, auth)
+	return status, data, err
+}
+
+func requestWithHeaders(ctx context.Context, route http.RoundTripper, method, endpoint, contentType string, body []byte, auth func(*http.Request)) (int, []byte, http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, errGitHub
+		return 0, nil, nil, errGitHub
 	}
 	// Do not make credential-bearing requests replayable by net/http.
 	req.GetBody = nil
@@ -153,25 +158,25 @@ func request(ctx context.Context, route http.RoundTripper, method, endpoint, con
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		return 0, nil, errGitHub
+		return 0, nil, nil, errGitHub
 	}
 	if resp == nil || resp.Body == nil {
-		return 0, nil, errGitHub
+		return 0, nil, nil, errGitHub
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	closeErr := resp.Body.Close()
 	if err != nil || closeErr != nil || len(data) > maxBody {
 		clear(data)
-		return 0, nil, errGitHub
+		return 0, nil, nil, errGitHub
 	}
 	if resp.StatusCode != http.StatusNoContent {
 		kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if err != nil || (kind != "application/json" && kind != "application/vnd.github+json") {
 			clear(data)
-			return 0, nil, errGitHub
+			return 0, nil, nil, errGitHub
 		}
 	}
-	return resp.StatusCode, data, nil
+	return resp.StatusCode, data, resp.Header, nil
 }
 
 func clearObject(m map[string]json.RawMessage) {
@@ -394,27 +399,32 @@ func (p *GitHubDeviceProvider) identity(ctx context.Context, access Secret) (str
 }
 
 func githubIdentity(ctx context.Context, route http.RoundTripper, access Secret) (string, error) {
-	status, body, err := request(ctx, route, http.MethodGet, identityURL, "", nil, func(r *http.Request) {
+	subject, _, err := githubIdentityDetails(ctx, route, access)
+	return subject, err
+}
+
+func githubIdentityDetails(ctx context.Context, route http.RoundTripper, access Secret) (string, http.Header, error) {
+	status, body, headers, err := requestWithHeaders(ctx, route, http.MethodGet, identityURL, "", nil, func(r *http.Request) {
 		r.Header.Set("Authorization", "Bearer "+string(access))
 		r.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	})
 	if err != nil {
-		return "", errGitHub
+		return "", nil, errGitHub
 	}
 	defer clear(body)
 	if status != http.StatusOK {
-		return "", errGitHub
+		return "", nil, errGitHub
 	}
 	m, err := object(body)
 	if err != nil {
-		return "", errGitHub
+		return "", nil, errGitHub
 	}
 	defer clearObject(m)
 	raw, ok := m["id"]
 	if !ok || !validSubject(string(raw)) {
-		return "", errGitHub
+		return "", nil, errGitHub
 	}
-	return string(raw), nil
+	return string(raw), headers, nil
 }
 
 // Revoke deletes the whole app grant using its separately vaulted client

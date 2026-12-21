@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,112 @@ func testApexSystemdUnit() *ApexSystemdUnit {
 		},
 		name:   "ctrlaltdek-apex-0123456789abcdef0123456789abcdef.service",
 		socket: "/run/apex/cad-0123456789abcdef0123456789abcdef.sock",
+	}
+}
+
+func testApexPolicy(root string) string {
+	return "RootDirectory=" + root + "\nPrivateDevices=yes\nPrivateIPC=yes\nInaccessiblePaths=" + apexInaccessiblePaths +
+		"\nProtectSystem=strict\nProtectHome=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\n" +
+		"NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nRestrictNamespaces=yes\n" +
+		"SystemCallArchitectures=native\nProtectControlGroups=yes\nRestrictSUIDSGID=yes\n" +
+		"LockPersonality=yes\nProtectProc=invisible\nProcSubset=pid\nTimeoutStopUSec=5s\n" +
+		"KillMode=control-group\nSendSIGKILL=yes\nCollectMode=inactive-or-failed\n"
+}
+
+func TestApexSystemdChecksEffectivePolicy(t *testing.T) {
+	u := testApexSystemdUnit()
+	good := testApexPolicy(u.cfg.Root)
+	output := good
+	u.ops.run = func(_ context.Context, which string, args ...string) (string, error) {
+		if which != "ctl" || ValidateApexManagerControl(u.name, args) != nil {
+			t.Fatal("policy check is not permitted by the manager")
+		}
+		return output, nil
+	}
+	if err := u.checkApexUnitPolicy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(good), "\n") {
+		t.Run(line, func(t *testing.T) {
+			output = strings.Replace(good, line+"\n", "", 1)
+			if err := u.checkApexUnitPolicy(context.Background()); err == nil {
+				t.Fatal("missing policy accepted")
+			}
+			output = strings.Replace(good, line+"\n", line+"changed\n", 1)
+			if err := u.checkApexUnitPolicy(context.Background()); err == nil {
+				t.Fatal("changed policy accepted")
+			}
+		})
+	}
+	output = good + "KillMode=control-group\n"
+	if err := u.checkApexUnitPolicy(context.Background()); err == nil {
+		t.Fatal("duplicate policy accepted")
+	}
+}
+
+func TestApexCollectedStateRejectsLiveOrAmbiguousUnits(t *testing.T) {
+	valid := "LoadState=not-found\nActiveState=inactive\nMainPID=0\nControlGroup=\nJob=\nInvocationID=\n"
+	ok, err := validateApexCollectedState(valid)
+	if !ok || err != nil {
+		t.Fatal("collected unit rejected", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(valid), "\n") {
+		t.Run(line, func(t *testing.T) {
+			changed := strings.Replace(valid, line+"\n", line+"changed\n", 1)
+			if ok, _ := validateApexCollectedState(changed); ok {
+				t.Fatal("ambiguous collected unit accepted")
+			}
+			missing := strings.Replace(valid, line+"\n", "", 1)
+			if ok, _ := validateApexCollectedState(missing); ok {
+				t.Fatal("missing unit evidence accepted")
+			}
+		})
+	}
+}
+
+func TestApexManagedInspectionRechecksExpiryAndPolicy(t *testing.T) {
+	u := testApexSystemdUnit()
+	u.invocation = "11111111111111111111111111111111"
+	group, err := os.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	pidfd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		t.Skipf("pidfd unavailable: %v", err)
+	}
+	defer unix.Close(pidfd)
+	status := fmt.Sprintf("LoadState=loaded\nActiveState=active\nMainPID=%d\nControlGroup=/system.slice/%s\nRuntimeMaxUSec=30s\nRuntimeRandomizedExtraUSec=0\nRestart=no\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nDescription=ctrlaltdek-apex:%s\nType=exec\nDynamicUser=yes\nJob=\nInvocationID=%s\n",
+		os.Getpid(), u.name, u.name, u.invocation)
+	policy := testApexPolicy(u.cfg.Root)
+	u.ops.run = func(_ context.Context, _ string, args ...string) (string, error) {
+		if slices.Contains(args, apexPolicyProperties) {
+			return policy, nil
+		}
+		return status, nil
+	}
+	u.ops.openGroup = func(string) (*os.File, error) { return os.Open(".") }
+	inspection := apexManagedInspection{
+		manager: &apexManagerClient{unit: u}, ctx: context.Background(),
+		process: ApexUnitProcess{PID: os.Getpid(), Cgroup: group}, pidfd: pidfd,
+	}
+	if err := inspection.verifyUnit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"RuntimeMaxUSec=30s", "RuntimeRandomizedExtraUSec=0", "Restart=no", "Type=exec"} {
+		t.Run(line, func(t *testing.T) {
+			original := status
+			status = strings.Replace(status, line+"\n", line+"changed\n", 1)
+			defer func() { status = original }()
+			if err := inspection.verifyUnit(); err == nil {
+				t.Fatal("changed unit accepted")
+			}
+		})
+	}
+	policy = strings.Replace(policy, "KillMode=control-group", "KillMode=process", 1)
+	if err := inspection.verifyUnit(); err == nil {
+		t.Fatal("changed cleanup policy accepted")
 	}
 }
 
@@ -59,7 +166,7 @@ func TestApexSystemdRequiresBoundedUnit(t *testing.T) {
 		t.Fatal("watchdog deadline does not match systemd runtime")
 	}
 	for _, want := range []string{
-		"--unit=" + u.name, "--property=RuntimeMaxSec=30s", "--property=RuntimeRandomizedExtraSec=0",
+		"--collect", "--unit=" + u.name, "--property=RuntimeMaxSec=30s", "--property=RuntimeRandomizedExtraSec=0",
 		"--property=RestrictAddressFamilies=AF_UNIX", "--property=PrivateNetwork=yes",
 		"--property=DynamicUser=yes", "--property=MemoryMax=1024", "--property=MemorySwapMax=0", "--property=OOMPolicy=kill",
 		"--property=SystemCallErrorNumber=EPERM",
@@ -90,6 +197,122 @@ func TestApexSystemdRequiresBoundedUnit(t *testing.T) {
 				t.Fatal("invalid configuration accepted")
 			}
 		})
+	}
+}
+
+func TestApexManagedLoopbackKeepsPrivateNetwork(t *testing.T) {
+	u := testApexSystemdUnit()
+	u.cfg.ManagedLoopback = true
+	args := strings.Join(u.startArgs(), "\n")
+	for _, want := range []string{
+		"--property=PrivateNetwork=yes",
+		"--property=RestrictAddressFamilies=AF_UNIX AF_INET",
+		"/run/ctrlaltdek:rw,nosuid,nodev,noexec,size=64M,mode=0777",
+	} {
+		if !strings.Contains(args, want) {
+			t.Errorf("missing managed loopback option %q", want)
+		}
+	}
+	if strings.Contains(args, "AF_INET6") {
+		t.Fatal("managed loopback unexpectedly permits IPv6")
+	}
+}
+
+func TestApexInProcessRequiresPinnedGuardAndRuntime(t *testing.T) {
+	u := testApexSystemdUnit()
+	u.cfg.ManagedLoopback = true
+	u.cfg.InProcess = true
+	if err := validateApexSystemdConfig(u.cfg); err == nil {
+		t.Fatal("incomplete in-process manifest accepted")
+	}
+	u.cfg.Manifest = append(u.cfg.Manifest,
+		RootFile{Path: apexAdapterGuard, SHA256: apexAdapterGuardHash, Executable: true},
+		RootFile{Path: apexAdapter, Executable: true},
+		RootFile{Path: apexRuntimeLibutil},
+		RootFile{Path: apexRuntimeLibssl},
+		RootFile{Path: apexRuntimeLibcrypto},
+		RootFile{Path: apexRuntimeCABundle},
+	)
+	for path, hash := range apexPackageHashes {
+		u.cfg.Manifest = append(u.cfg.Manifest, RootFile{Path: apexPackageDir + path, SHA256: hash})
+	}
+	if err := validateApexSystemdConfig(u.cfg); err != nil {
+		t.Fatal(err)
+	}
+	args := u.startArgsFor(1234, 1001)
+	if args[len(args)-1] != "--managed-inprocess" {
+		t.Fatal("guarded adapter mode not selected")
+	}
+	if err := ValidateApexManagerStart(u.cfg, u.name, 1234, 1001, args); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateApexManagerStart(u.cfg, u.name, 1234, 1001, args[:len(args)-1]); err == nil {
+		t.Fatal("downgrade to supervisor accepted")
+	}
+	for _, path := range []string{apexRuntimeLibssl, apexRuntimeLibcrypto, apexRuntimeCABundle} {
+		index := slices.IndexFunc(u.cfg.Manifest, func(entry RootFile) bool { return entry.Path == path })
+		if index < 0 {
+			t.Fatalf("missing test entry %s", path)
+		}
+		entries := u.cfg.Manifest
+		u.cfg.Manifest = slices.Delete(slices.Clone(entries), index, index+1)
+		if err := validateApexSystemdConfig(u.cfg); err == nil {
+			t.Errorf("missing %s accepted", path)
+		}
+		u.cfg.Manifest = slices.Clone(entries)
+		u.cfg.Manifest[index].Executable = true
+		if err := validateApexSystemdConfig(u.cfg); err == nil {
+			t.Errorf("executable %s accepted", path)
+		}
+		u.cfg.Manifest = entries
+	}
+	for i := 1; i < len(u.cfg.Manifest); i++ {
+		entry := &u.cfg.Manifest[i]
+		if entry.Path != apexAdapterGuard && !strings.HasPrefix(entry.Path, apexPackageDir) {
+			continue
+		}
+		original := entry.SHA256
+		entry.SHA256 = strings.Repeat("0", 64)
+		if err := validateApexSystemdConfig(u.cfg); err == nil {
+			t.Fatalf("mismatched hash accepted for %s", entry.Path)
+		}
+		entry.SHA256 = original
+	}
+	extra := RootFile{Path: apexPackageDir + "unexpected.js", SHA256: strings.Repeat("a", 64)}
+	u.cfg.Manifest = append(u.cfg.Manifest, extra)
+	if err := validateApexSystemdConfig(u.cfg); err == nil {
+		t.Fatal("unapproved runtime package file accepted")
+	}
+	u.cfg.Manifest = u.cfg.Manifest[:len(u.cfg.Manifest)-1]
+	u.cfg.ManagedLoopback = false
+	if err := validateApexSystemdConfig(u.cfg); err == nil {
+		t.Fatal("in-process runtime accepted without managed loopback")
+	}
+}
+
+func TestApexManagerAcceptsOnlyBoundedUnitCommands(t *testing.T) {
+	u := testApexSystemdUnit()
+	u.cfg.ManagedLoopback = true
+	args := u.startArgsFor(1234, 1001)
+	if err := ValidateApexManagerStart(u.cfg, u.name, 1234, 1001, args); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range [][]string{
+		append(slices.Clone(args), "--extra"),
+		u.startArgsFor(1235, 1001),
+		u.startArgsFor(1234, 0),
+	} {
+		if err := ValidateApexManagerStart(u.cfg, u.name, 1234, 1001, changed); err == nil {
+			t.Fatal("altered start accepted")
+		}
+	}
+	stop := []string{"--system", "--no-ask-password", "--no-pager", "stop", u.name}
+	if err := ValidateApexManagerControl(u.name, stop); err != nil {
+		t.Fatal(err)
+	}
+	stop[len(stop)-1] = "ssh.service"
+	if err := ValidateApexManagerControl(u.name, stop); err == nil {
+		t.Fatal("unrelated unit control accepted")
 	}
 }
 
@@ -326,6 +549,9 @@ func TestApexSystemdConfirmsUnitAndPeer(t *testing.T) {
 			if strings.Contains(strings.Join(args, " "), "LoadState,ActiveState,Job,ControlGroup,InvocationID") {
 				return "LoadState=not-found\nActiveState=inactive\nJob=\nControlGroup=\nInvocationID=\n", nil
 			}
+			if slices.Contains(args, apexPolicyProperties) {
+				return testApexPolicy(u.cfg.Root), nil
+			}
 			return fmt.Sprintf("LoadState=loaded\nActiveState=active\nMainPID=%d\nControlGroup=/system.slice/%s\nRuntimeMaxUSec=30s\nRuntimeRandomizedExtraUSec=0\nRestart=no\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nDescription=ctrlaltdek-apex:%s\nType=exec\nDynamicUser=yes\nJob=\nInvocationID=11111111111111111111111111111111\n",
 				os.Getpid(), u.name, u.name), nil
 		},
@@ -510,6 +736,9 @@ func TestApexSystemdDoesNotReturnChannelBeforeChecks(t *testing.T) {
 			if strings.Contains(strings.Join(args, " "), "LoadState,ActiveState,Job,ControlGroup,InvocationID") {
 				return "LoadState=not-found\nActiveState=inactive\nJob=\nControlGroup=\nInvocationID=\n", nil
 			}
+			if slices.Contains(args, apexPolicyProperties) {
+				return testApexPolicy(u.cfg.Root), nil
+			}
 			return fmt.Sprintf("LoadState=loaded\nActiveState=active\nMainPID=%d\nControlGroup=/system.slice/%s\nRuntimeMaxUSec=30s\nRuntimeRandomizedExtraUSec=0\nRestart=no\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nDescription=ctrlaltdek-apex:%s\nType=exec\nDynamicUser=yes\nJob=\nInvocationID=11111111111111111111111111111111\n", os.Getpid(), u.name, u.name), nil
 		},
 		listen: func(string) (*net.UnixListener, error) {
@@ -611,5 +840,24 @@ func TestApexSystemdPropertiesRejectMalformedOutput(t *testing.T) {
 				t.Fatalf("unverified job accepted: %q", value)
 			}
 		}
+	}
+}
+
+func TestCheckApexSocketDirExplainsRefusal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkApexSocketDir(dir); err == nil || !strings.Contains(err.Error(), "searchable") || !strings.Contains(err.Error(), "0700") {
+		t.Fatalf("unsearchable directory error = %v", err)
+	}
+	if err := os.Chmod(dir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkApexSocketDir(dir); err != nil {
+		t.Fatalf("valid directory refused: %v", err)
+	}
+	if err := checkApexSocketDir(dir + "/missing"); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("missing directory error = %v", err)
 	}
 }

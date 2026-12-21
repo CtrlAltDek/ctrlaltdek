@@ -87,21 +87,7 @@ func validSyntheticApexUnitName(name string) bool {
 }
 
 func validSyntheticSystemctlArgs(name string, args []string) bool {
-	base := []string{"--system", "--no-ask-password", "--no-pager"}
-	for _, tail := range [][]string{
-		{"show", "--property=Version", "--value"},
-		{"--all", "show", name, "--property=LoadState,ActiveState,Job,ControlGroup,InvocationID"},
-		{"--all", "show", name, "--property=LoadState,ActiveState,MainPID,ControlGroup,RuntimeMaxUSec,RuntimeRandomizedExtraUSec,Description,Type,DynamicUser,Job,InvocationID,Restart,PrivateNetwork,RestrictAddressFamilies"},
-		{"--all", "show", name, "--property=LoadState,Description,ControlGroup,InvocationID"},
-		{"--all", "show", name, "--property=LoadState,ActiveState,MainPID,ControlGroup,Restart,Job,Description,InvocationID"},
-		{"kill", "--kill-whom=all", "--signal=KILL", name},
-		{"stop", name},
-	} {
-		if slices.Equal(args, append(slices.Clone(base), tail...)) {
-			return true
-		}
-	}
-	return false
+	return ValidateApexManagerControl(name, args) == nil
 }
 
 func recheckApexSudoTarget(file *os.File) error {

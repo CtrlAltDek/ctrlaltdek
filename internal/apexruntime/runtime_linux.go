@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package apexruntime contains the disabled product-side Apex exchange path.
+// Package apexruntime contains the product-side Apex exchange path.
 package apexruntime
 
 import (
@@ -23,8 +23,8 @@ var ErrDisabled = errors.New("Apex provider runtime is disabled pending independ
 
 const verifiedApexLive = false
 
-// Enabled reports the existing runtime gate without starting a lifecycle.
-func Enabled() bool { return verifiedApexLive }
+// Enabled reports whether this build permits the experimental exchange.
+func Enabled() bool { return verifiedApexLive || experimentalApexTrialBuild }
 
 // Lifecycle is supplied only by trusted process-management code. It must call
 // action at most once, synchronously, after verifying the supervisor, and must
@@ -35,38 +35,55 @@ type Lifecycle interface {
 
 type managedExchange func(context.Context, string, net.Conn, net.Conn, net.Conn, *copilotauth.Manager, *providerproxy.Broker) (adapterprotocol.Response, error)
 type selectedManagedExchange func(context.Context, string, string, string, int64, net.Conn, net.Conn, net.Conn, *copilotauth.Manager, *providerproxy.Broker) (adapterprotocol.Response, error)
+type selectedSourceManagedExchange func(context.Context, string, string, string, int64, string, net.Conn, net.Conn, net.Conn, *copilotauth.Manager, *providerproxy.Broker) (adapterprotocol.Response, error)
 
 type Runner struct {
-	lifecycle   Lifecycle
-	exchange    managedExchange
-	selected    selectedManagedExchange
-	credentials *copilotauth.Manager
-	proxy       *providerproxy.Broker
+	lifecycle      Lifecycle
+	exchange       managedExchange
+	selected       selectedManagedExchange
+	selectedSource selectedSourceManagedExchange
+	credentials    *copilotauth.Manager
+	proxy          *providerproxy.Broker
 }
 
 // New wires trusted components only; it neither starts a process nor enables
 // a provider. The broker retains transfer, credential and egress authority.
 func New(lifecycle Lifecycle, adapter broker.CopilotAutoAdapter, credentials *copilotauth.Manager, proxy *providerproxy.Broker) *Runner {
 	return &Runner{lifecycle: lifecycle, exchange: adapter.ExchangeWithManagedEgress,
-		selected: adapter.ExchangeSelectedWithManagedEgress, credentials: credentials, proxy: proxy}
+		selected: adapter.ExchangeSelectedWithManagedEgress, selectedSource: adapter.ExchangeSelectedSourceWithManagedEgress,
+		credentials: credentials, proxy: proxy}
 }
 
-// Run is intentionally unavailable until the launch and handoff guarantees
-// are independently implemented and verified. There is no configuration switch.
+// Run remains unavailable in normal builds pending independent verification.
 func (r *Runner) Run(ctx context.Context, prompt string) (adapterprotocol.Response, error) {
-	if !verifiedApexLive {
+	if !Enabled() {
 		return adapterprotocol.Response{}, ErrDisabled
 	}
 	return r.run(ctx, prompt)
 }
 
 // RunSelected releases only the specified broker-validated view revision.
-// As with Run, live execution is unconditionally disabled.
+// As with Run, normal builds keep live execution disabled.
 func (r *Runner) RunSelected(ctx context.Context, prompt, workspace, viewID string, revision int64) (adapterprotocol.Response, error) {
-	if !verifiedApexLive {
+	if !Enabled() {
 		return adapterprotocol.Response{}, ErrDisabled
 	}
 	return r.runSelected(ctx, prompt, workspace, viewID, revision)
+}
+
+// RunSelectedSource requests a metadata-only proposal bound to one selected
+// public source. The broker still validates the current source and consent.
+func (r *Runner) RunSelectedSource(ctx context.Context, prompt, workspace, viewID string, revision int64, sourceID string) (adapterprotocol.Response, error) {
+	if !Enabled() {
+		return adapterprotocol.Response{}, ErrDisabled
+	}
+	if r == nil || r.selectedSource == nil || schema.Ident("workspace", workspace) != nil ||
+		schema.Ident("viewId", viewID) != nil || schema.Ident("source", sourceID) != nil || revision <= 0 {
+		return adapterprotocol.Response{}, broker.ErrTransferDenied
+	}
+	return r.runExchange(ctx, func(ctx context.Context, request, credentials, control net.Conn) (adapterprotocol.Response, error) {
+		return r.selectedSource(ctx, prompt, workspace, viewID, revision, sourceID, request, credentials, control, r.credentials, r.proxy)
+	})
 }
 
 func (r *Runner) run(ctx context.Context, prompt string) (adapterprotocol.Response, error) {

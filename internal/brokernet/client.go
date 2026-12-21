@@ -196,7 +196,7 @@ func (c *Client) Do(ctx context.Context, op Operation, body []byte, headers http
 		return Response{}, ErrUnknown
 	}
 	outHeaders := make(http.Header)
-	for _, name := range []string{"Content-Type", "Retry-After", "X-Oauth-Scopes"} {
+	for _, name := range []string{"Content-Type", "Retry-After", "X-Oauth-Scopes", "Github-Authentication-Token-Expiration"} {
 		if values := resp.Header.Values(name); len(values) == 1 && len(values[0]) <= 1024 && validHeaderValue(values[0]) {
 			outHeaders.Set(name, values[0])
 		}

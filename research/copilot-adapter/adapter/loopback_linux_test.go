@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
+	copilot "github.com/microsoft/copilot-sdk/go/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -79,6 +80,13 @@ func TestLoopbackProxyRelaysOnlyBrokerApprovedCONNECT(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Close()
+	options, err := ManagedClientOptions("/runtime/copilot", "/state", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := options.Network.ResolveProxy(t.Context(), copilot.NetworkResolveProxyRequest{}); err != nil {
+		t.Fatal(err)
+	}
 	addr, err := url.Parse(local.URL())
 	if err != nil || addr.Hostname() != "127.0.0.1" {
 		t.Fatalf("unexpected local endpoint: %s", local.URL())
@@ -111,9 +119,15 @@ func TestLoopbackProxyRelaysOnlyBrokerApprovedCONNECT(t *testing.T) {
 	if err := <-errorsSeen; !errors.Is(err, errProxyRequest) {
 		t.Fatalf("missing local denial: %v", err)
 	}
+	if got := local.NetworkFailureClass(); got != "session_network_no_tunnel" {
+		t.Fatalf("unexpected denied network class: %s", got)
+	}
 	conn, reader, response := connect("api.provider.com:443", "buffered")
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("approved CONNECT: %s", response.Status)
+	}
+	if got := local.NetworkFailureClass(); got != "session_network_tunnel" {
+		t.Fatalf("unexpected tunneled network class: %s", got)
 	}
 	var result [8]byte
 	if _, err := io.ReadFull(reader, result[:]); err != nil || string(result[:]) != "buffered" {

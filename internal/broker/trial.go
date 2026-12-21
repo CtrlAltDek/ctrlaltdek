@@ -10,7 +10,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 )
 
-const maxTrialSubmissions = 5
+const maxTrialSubmissions = 10000
 
 var trialSlot = slot{"trial-budget", "selected-profile"}
 

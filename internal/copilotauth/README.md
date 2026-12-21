@@ -10,8 +10,9 @@ routes only and cannot establish upstream compatibility.
 The credential manager also accepts an explicitly provisioned fine-grained
 personal access token, without creating an OAuth app. The broker verifies the
 numeric GitHub subject through its fixed identity route and stores the token
-in the selected vault. The operator supplies its expiry; GitHub's identity
-response does not verify that expiry or the token's complete permissions.
+in the selected vault. Browser setup obtains the expiry from GitHub's response;
+the separate terminal provisioner still accepts an operator-supplied expiry.
+The identity response does not verify the token's complete permissions.
 The operator must explicitly accept this limitation and use a dedicated
 expiring token without operational GitHub write permissions. Copilot Requests
 is permitted for inference. A compromised trusted
@@ -19,9 +20,20 @@ adapter can use the token at approved destinations until expiry or revocation.
 
 This credential cannot refresh. The manager refuses it when an hour or less
 remains; replacement requires independent revocation and a fresh acquisition.
-Revocation must be performed in GitHub and then acknowledged locally. The
-terminal provisioning flow, broker route, durable consent disclosure and
-live application are not yet wired; no token has been collected or tested.
+Revocation must be performed in GitHub and then acknowledged locally. An
+experimental Linux `copilot-token` terminal command now connects native custody
+to the fixed identity route using explicit direct egress; it refuses configured
+proxy environments. It has not been tested with a real token or keyring, and
+there is no terminal revocation-recovery command yet. Do not provision a real
+token through it until recovery and the live integration are verified. The
+live application and runtime remain disabled.
+
+The trusted browser shell and Linux operator credential lifecycle now have
+an HTTPS-only setup interface, but the application does not enable it until
+the production runtime is ready. Trial account selection and consent are
+bound to encrypted policy storage and audit. A synthetic token lifecycle has
+been exercised against a disposable Secret Service keyring; this is not a
+live-provider test.
 
 ## Documented upstream behavior
 

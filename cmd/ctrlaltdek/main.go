@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -42,6 +43,7 @@ Usage:
   ctrlaltdek pairing-token <socket>  Request one fresh code from a local broker
   ctrlaltdek doctor  [flags]   Report platform capabilities (credential store, runtime dir, agents)
   ctrlaltdek vault   <command> Manage the local encrypted vault from a trusted terminal
+  ctrlaltdek copilot-token [flags]  Experimental token provisioning (inference disabled)
   ctrlaltdek routes  [--mode]  Print the activity route and egress manifest (JSON)
   ctrlaltdek migrate-profile --runtime-dir <dir>  Move a pre-profile disk store into the fixture profile
   ctrlaltdek version           Print build information
@@ -68,6 +70,8 @@ func main() {
 		err = doctor(os.Args[2:], os.Stdout)
 	case "vault":
 		err = vaultCommand(os.Args[2:], os.Stdout)
+	case "copilot-token":
+		err = copilotTokenCommand(os.Args[2:], os.Stdout)
 	case "routes":
 		err = routes(os.Args[2:], os.Stdout)
 	case "migrate-profile":
@@ -96,6 +100,8 @@ func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:7317", "listen address")
 	allowNonLoopback := fs.Bool("allow-nonloopback", false, "permit binding a non-loopback address (pairing is still required)")
+	tlsCert := fs.String("tls-cert", "", "TLS certificate PEM file")
+	tlsKey := fs.String("tls-key", "", "TLS private key PEM file")
 	var hosts multiFlag
 	fs.Var(&hosts, "allow-host", "additional exact Host header value accepted (repeatable), e.g. gaia.local:7317")
 	modeFlag := fs.String("mode", "fixture", "profile: fixture (offline simulation, the default) or live (operator-registered read-only sources only)")
@@ -105,6 +111,8 @@ func serve(args []string) error {
 	var gitRepos multiFlag
 	fs.Var(&gitRepos, "git-repo", "live profile: local Git repository to read commit metadata from (repeatable; read-only, no network)")
 	httpSources := fs.String("http-sources", "", "live profile: operator config file registering read-only HTTP JSON/RSS/Atom sources (default: none, no egress)")
+	copilotCredentials := fs.Bool("enable-copilot-credential-setup", false, "enable experimental HTTPS Copilot token setup (does not enable inference)")
+	apexTrialConfig := fs.String("apex-trial-config", "", "root-owned, explicitly approved Apex synthetic trial configuration (runtime remains gated)")
 	extra := fs.Int("fixture-sources", 0, "fixture profile: additional synthetic sources (benchmarks)")
 	speed := fs.Duration("fixture-speed", time.Second, "fixture profile: collector interval unit")
 	tokenFile := fs.String("pairing-token-file", "", "also write the pairing token to this file (mode 0600)")
@@ -114,6 +122,10 @@ func serve(args []string) error {
 
 	if *pairSocket != "" && *tokenFile != "" {
 		return errors.New("--pairing-socket and --pairing-token-file are mutually exclusive")
+	}
+	tlsConfig, err := serverTLS(*tlsCert, *tlsKey)
+	if err != nil {
+		return err
 	}
 
 	var lvl slog.Level
@@ -126,13 +138,18 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && host != "localhost" && !*allowNonLoopback {
+	ip := net.ParseIP(host)
+	loopback := ip != nil && ip.IsLoopback() || host == "localhost"
+	if !loopback && !*allowNonLoopback {
 		return fmt.Errorf("refusing to listen on non-loopback address %s without --allow-nonloopback", host)
 	}
 	mode := store.Mode(*storeMode)
 	pmode, err := profile.ParseMode(*modeFlag)
 	if err != nil {
 		return err
+	}
+	if pmode == profile.Live && !loopback && tlsConfig == nil {
+		return errors.New("non-loopback live access requires TLS")
 	}
 	if err := checkModeFlags(fs, pmode); err != nil {
 		return err
@@ -176,15 +193,32 @@ func serve(args []string) error {
 	if pmode == profile.Fixture {
 		cfg.ExtraSources, cfg.Speed, cfg.Seed = *extra, *speed, 2026
 	}
+	if *apexTrialConfig != "" && (pmode != profile.Live || mode != store.Disk || tlsConfig == nil || vk != "" && vk != "os") {
+		return errors.New("Apex trial requires HTTPS and a persistent live profile with OS key custody")
+	}
+	trial, err := newApexTrialStartup(*apexTrialConfig)
+	if err != nil {
+		return err
+	}
+	if trial != nil {
+		cfg.ApexTrialSetup = trial.bind
+	}
 	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
 
+	credentials, err := setupCopilotCredentials(a, *copilotCredentials, tlsConfig != nil)
+	if err != nil {
+		return err
+	}
 	allowed := []string{"127.0.0.1:" + port, "localhost:" + port, "[::1]:" + port}
 	allowed = append(allowed, hosts...)
-	srv := server.New(a, web.Static(), server.Options{AllowedHosts: allowed, Logger: logger})
+	srv, err := trial.server(a, web.Static(), server.Options{AllowedHosts: allowed, Logger: logger, TLSOnly: tlsConfig != nil, CopilotCredentials: credentials})
+	if err != nil {
+		return err
+	}
 
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -212,7 +246,12 @@ func serve(args []string) error {
 	if m := a.ModeInfo(ctx); len(m.LiveSources) > 0 {
 		fmt.Printf("LIVE read-only sources: %s — egress: %s\n", strings.Join(m.LiveSources, ", "), m.Egress)
 	}
-	fmt.Printf("Listening on http://%s\n", ln.Addr())
+	scheme := "http"
+	if tlsConfig != nil {
+		scheme = "https"
+		ln = tls.NewListener(ln, tlsConfig)
+	}
+	fmt.Printf("Listening on %s://%s\n", scheme, ln.Addr())
 	if *pairSocket == "" {
 		token := srv.IssuePairingToken()
 		if *tokenFile != "" {
@@ -220,7 +259,11 @@ func serve(args []string) error {
 				return err
 			}
 		}
-		fmt.Printf("Pair this browser (single use, 15 min): http://127.0.0.1:%s/#pair=%s\n", port, token)
+		if tlsConfig != nil {
+			fmt.Printf("Pairing code (single use, 24 hours or until restart): %s\n", token)
+		} else {
+			fmt.Printf("Pair this browser (single use, 24 hours or until restart): http://127.0.0.1:%s/#pair=%s\n", port, token)
+		}
 	}
 
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn)}
@@ -237,6 +280,28 @@ func serve(args []string) error {
 	_ = hs.Shutdown(sctx)
 	fmt.Println("CtrlAltDek stopped.")
 	return nil
+}
+
+func serverTLS(certPath, keyPath string) (*tls.Config, error) {
+	if certPath == "" && keyPath == "" {
+		return nil, nil
+	}
+	if certPath == "" || keyPath == "" {
+		return nil, errors.New("--tls-cert and --tls-key must be provided together")
+	}
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
+		return nil, fmt.Errorf("load TLS certificate: %w", err)
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+			if err != nil {
+				return nil, err
+			}
+			return &pair, nil
+		},
+	}, nil
 }
 
 // checkModeFlags rejects explicitly set flags that belong to the other profile.
@@ -456,14 +521,14 @@ func resolveRuntimeBase(path string) (string, error) {
 func readTerminalSecret(prompt string) ([]byte, error) {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return nil, errors.New("vault passphrase requires an interactive trusted terminal; no stdin, argv or environment fallback is allowed")
+		return nil, errors.New("secret input requires an interactive trusted terminal; no stdin, argv or environment fallback is allowed")
 	}
 	fmt.Fprint(os.Stderr, prompt)
 	secret, err := term.ReadPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		clear(secret)
-		return nil, errors.New("could not read vault passphrase from terminal")
+		return nil, errors.New("could not read secret from terminal")
 	}
 	return secret, nil
 }

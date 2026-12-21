@@ -301,7 +301,11 @@ func optionalText(path, value string, max int) error {
 
 func validErrorCode(code string) bool {
 	switch code {
-	case "cancelled", "denied", "rate_limited", "unavailable", "invalid_response", "internal":
+	case "cancelled", "denied", "rate_limited", "unavailable", "invalid_response", "internal",
+		"runtime_start", "session_auth", "session_proxy", "session_network", "session_config", "session_other",
+		"session_network_no_resolve", "session_network_no_connect", "session_network_no_tunnel", "session_network_tunnel",
+		"session_auth_host", "session_auth_callback", "session_auth_expiry", "session_auth_401", "session_auth_403",
+		"session_auth_permission", "session_auth_entitlement":
 		return true
 	default:
 		return false

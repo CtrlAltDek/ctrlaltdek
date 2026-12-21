@@ -45,6 +45,7 @@ export function consentCard(h, proposal, { disabled, status, decide }) {
   const patch = proposal.Patch;
   const facts = [
     ["Workspace", patch.workspaceId], ["Selected view", patch.viewId], ["Base revision", patch.baseRevision],
+    ["Selected public source", proposal.selectedSourceId || "None"],
     ["Model request", proposal.ModelRequestID], ["Selected snapshot digest", proposal.SelectedSnapshotDigest],
     ["Policy digest", proposal.PolicyDigest], ["Processor terms digest", proposal.TermsDigest],
     ["Required hooks", (proposal.RequiredHooks || []).join(", ") || "None"], ["Expires", proposal.ExpiresAt],

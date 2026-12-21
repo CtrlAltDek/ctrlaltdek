@@ -13,7 +13,9 @@ import (
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/apexruntime"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/collect"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/copilotauth"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
@@ -25,13 +27,8 @@ import (
 
 type apexTestLifecycle struct{ called bool }
 
-func TestApexTrialBindsAppBrokerAndViewService(t *testing.T) {
-	base := t.TempDir()
-	id, _, err := profile.Open(base, profile.Live)
-	if err != nil {
-		t.Fatal(err)
-	}
-	trial := &ApexTrialConfig{
+func syntheticApexTrial(id profile.Identity) *ApexTrialConfig {
+	return &ApexTrialConfig{
 		Policy: broker.OrgPolicy{Version: 1, Processors: map[string]source.Classification{"copilot-trial": source.Public}},
 		Transfer: broker.LiveTransferConfig{
 			Installation: string(id.Installation), ProfileID: string(id.Profile), ControlClient: "trusted-control",
@@ -45,9 +42,19 @@ func TestApexTrialBindsAppBrokerAndViewService(t *testing.T) {
 			Consent: broker.LiveTransferConsent{ID: "apex-consent", ApprovedBy: string(id.Operator),
 				Provider: broker.CopilotProvider, ModelPolicy: broker.ModelPolicyAuto, Purpose: "synthetic trial",
 				ApprovedAt: time.Now().UTC(), AllowUnknownDownstream: true, AcceptOpaqueNativeTraffic: true},
-			MaxOutputBytes: 4096, MaxReleases: 5, LiveTrial: true,
+			MaxOutputBytes: 4096, MaxReleases: 5, MaxTotalReleases: 5, LiveTrial: true,
 		},
 	}
+}
+
+func TestApexTrialBindsAppBrokerAndViewService(t *testing.T) {
+	runtimeEnabled := apexruntime.Enabled()
+	base := t.TempDir()
+	id, _, err := profile.Open(base, profile.Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial := syntheticApexTrial(id)
 	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "os",
 		storageVault: vault.NewFixture(), ApexTrial: trial}
 	a, err := New(t.Context(), cfg)
@@ -61,23 +68,192 @@ func TestApexTrialBindsAppBrokerAndViewService(t *testing.T) {
 	if _, ok := a.liveViewOperator(); !ok {
 		t.Fatal("broker did not bind the app's view service")
 	}
-	if apexruntime.Enabled() {
-		t.Fatal("trial configuration unexpectedly enabled runtime")
+	if apexruntime.Enabled() != runtimeEnabled {
+		t.Fatal("app configuration changed the runtime build gate")
 	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	trial.Transfer.MaxReleases = 6
+	trial.Transfer.MaxReleases = 10001
 	if _, err := New(t.Context(), cfg); !errors.Is(err, broker.ErrReadOnly) {
-		t.Fatalf("app accepted a trial above the five-submission ceiling: %v", err)
+		t.Fatalf("app accepted a trial above the submission ceiling: %v", err)
+	}
+}
+
+func TestApexTrialSetupUsesOpenedProfile(t *testing.T) {
+	runtimeEnabled := apexruntime.Enabled()
+	called := 0
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "os",
+		storageVault: vault.NewFixture()}
+	cfg.ApexTrialSetup = func(ctx context.Context, id profile.Identity, storage *store.Store, log *audit.Log) (*ApexTrialConfig, error) {
+		called++
+		if ctx.Err() != nil || storage == nil || storage.Profile() != id || log == nil {
+			t.Fatal("setup did not receive the opened profile, store and audit")
+		}
+		return syntheticApexTrial(id), nil
+	}
+	a, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if called != 1 || a.Cfg.ApexTrialSetup != nil {
+		t.Fatal("trial setup was not consumed exactly once")
+	}
+	if _, ok := a.Broker.CopilotAutoTransfer(); !ok {
+		t.Fatal("setup did not bind the trial transfer")
+	}
+	if apexruntime.Enabled() != runtimeEnabled {
+		t.Fatal("trial setup changed the runtime build gate")
+	}
+}
+
+func TestApexTrialSetupFailsClosed(t *testing.T) {
+	sentinel := errors.New("credential unavailable")
+	for _, result := range []struct {
+		name  string
+		trial *ApexTrialConfig
+		err   error
+	}{
+		{"credential unavailable", nil, sentinel},
+		{"missing configuration", nil, nil},
+		{"non-trial configuration", &ApexTrialConfig{}, nil},
+	} {
+		t.Run(result.name, func(t *testing.T) {
+			cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "os",
+				storageVault: vault.NewFixture(),
+				ApexTrialSetup: func(context.Context, profile.Identity, *store.Store, *audit.Log) (*ApexTrialConfig, error) {
+					return result.trial, result.err
+				}}
+			if _, err := New(t.Context(), cfg); err == nil || result.err != nil && !errors.Is(err, result.err) {
+				t.Fatalf("setup error not propagated: %v", err)
+			}
+		})
+	}
+}
+
+func TestApexTrialSetupRejectsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "os",
+		storageVault: vault.NewFixture(),
+		ApexTrialSetup: func(_ context.Context, id profile.Identity, _ *store.Store, _ *audit.Log) (*ApexTrialConfig, error) {
+			cancel()
+			return syntheticApexTrial(id), nil
+		}}
+	if _, err := New(ctx, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled trial setup was not rejected: %v", err)
+	}
+}
+
+func TestApexTrialSetupRejectsMissingCredentialSelection(t *testing.T) {
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "os",
+		storageVault: vault.NewFixture(),
+		ApexTrialSetup: func(ctx context.Context, id profile.Identity, storage *store.Store, log *audit.Log) (*ApexTrialConfig, error) {
+			credentials, err := copilotauth.NewOperatorCredentials(id, storage, log)
+			if err != nil {
+				return nil, err
+			}
+			if _, _, _, _, err := credentials.ReadySelection(ctx); err != nil {
+				return nil, err
+			}
+			return syntheticApexTrial(id), nil
+		}}
+	if _, err := New(t.Context(), cfg); !errors.Is(err, copilotauth.ErrUnavailable) {
+		t.Fatalf("missing credential selection did not fail closed: %v", err)
+	}
+}
+
+func TestApexTrialSetupRejectsAnotherProfile(t *testing.T) {
+	other, _, err := profile.Open(t.TempDir(), profile.Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "os",
+		storageVault: vault.NewFixture(),
+		ApexTrialSetup: func(context.Context, profile.Identity, *store.Store, *audit.Log) (*ApexTrialConfig, error) {
+			return syntheticApexTrial(other), nil
+		}}
+	if _, err := New(t.Context(), cfg); !errors.Is(err, broker.ErrReadOnly) {
+		t.Fatalf("trial for another profile was not rejected: %v", err)
+	}
+}
+
+func TestApexSyntheticSourceDoesNotRestorePriorObservations(t *testing.T) {
+	base := t.TempDir()
+	id, dir, err := profile.Open(base, profile.Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyVault := vault.NewFixture()
+	storage, err := store.Open(t.Context(), store.Config{Mode: store.Disk, Dir: dir, Vault: keyVault, Profile: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.PutObservations(ApexSyntheticSourceID, collect.Snapshot{
+		Items: []source.Item{{ID: "previous", Title: "prior data"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "os",
+		storageVault: keyVault, ApexTrial: syntheticApexTrial(id)}
+	a, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, ok := a.Sched.Descriptor(ApexSyntheticSourceID)
+	_, _, items := a.Sched.Snapshot()
+	if !ok || desc.Title != "Synthetic trial (local, empty)" || len(items[ApexSyntheticSourceID]) != 0 {
+		t.Fatal("synthetic trial source restored prior observations")
+	}
+	if _, err := a.Views.Get("personal", ApexSyntheticViewID); err != nil {
+		t.Fatal("synthetic trial view was not created")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ApexTrial = nil
+	a, err = New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, ok := a.Sched.Descriptor(ApexSyntheticSourceID); !ok {
+		t.Fatal("synthetic source for the saved trial view was lost on restart")
+	}
+	if _, err := a.Views.Get("personal", ApexSyntheticViewID); err != nil {
+		t.Fatal("synthetic trial view was lost on restart")
+	}
+}
+
+func TestApexSyntheticSourceRejectsRegisteredCollision(t *testing.T) {
+	base := t.TempDir()
+	id, _, err := profile.Open(base, profile.Live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Mode: profile.Live, Store: store.Disk, Dir: base, StorageVault: "os",
+		storageVault: vault.NewFixture(), ApexTrial: syntheticApexTrial(id), HTTPSources: httpCfg(ApexSyntheticSourceID)}
+	if _, err := New(t.Context(), cfg); err == nil {
+		t.Fatal("synthetic trial source ID collision was accepted")
 	}
 }
 
 func TestApexTrialRejectsNonpersistentAndFixtureProfiles(t *testing.T) {
+	setup := func(context.Context, profile.Identity, *store.Store, *audit.Log) (*ApexTrialConfig, error) {
+		t.Fatal("setup called for an invalid profile")
+		return nil, nil
+	}
 	for _, cfg := range []Config{
 		{ApexTrial: &ApexTrialConfig{}},
 		{Mode: profile.Live, Store: store.Memory, ApexTrial: &ApexTrialConfig{}},
 		{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "local", ApexTrial: &ApexTrialConfig{}},
+		{ApexTrialSetup: setup},
+		{Mode: profile.Live, Store: store.Memory, ApexTrialSetup: setup},
+		{Mode: profile.Live, Store: store.Disk, Dir: t.TempDir(), StorageVault: "os", ApexTrial: &ApexTrialConfig{}, ApexTrialSetup: setup},
 	} {
 		if _, err := New(t.Context(), cfg); err == nil {
 			t.Fatal("trial accepted fixture, nonpersistent, or local-vault profile")
@@ -87,7 +263,7 @@ func TestApexTrialRejectsNonpersistentAndFixtureProfiles(t *testing.T) {
 
 func (l *apexTestLifecycle) RunWithSupervisor(context.Context, func(context.Context, *net.UnixConn) error) error {
 	l.called = true
-	return errors.New("synthetic lifecycle must remain disabled")
+	return errors.New("synthetic lifecycle invoked")
 }
 
 func TestApexSelectedAvailabilityRequiresCurrentTrustedBinding(t *testing.T) {
@@ -97,8 +273,8 @@ func TestApexSelectedAvailabilityRequiresCurrentTrustedBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := a.ApexSelectedAvailability(launch); ok || apexruntime.Enabled() {
-		t.Fatal("disabled runtime reported available")
+	if ok, _ := a.ApexSelectedAvailability(launch); ok != apexruntime.Enabled() {
+		t.Fatalf("availability did not follow the build gate: enabled=%v available=%v", apexruntime.Enabled(), ok)
 	}
 	if ok, reason := a.apexSelectedAvailability(launch, true); !ok || reason != "" {
 		t.Fatalf("synthetic enabled gate with valid binding: %v %q", ok, reason)
@@ -227,8 +403,13 @@ func TestApexAppEntryPointIsDisabledAndRequiresTrustedBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.RunApexSelected(t.Context(), launch, "Synthetic request.", "personal", "selected", 1); !errors.Is(err, apexruntime.ErrDisabled) || lifecycle.called {
-		t.Fatalf("disabled entry point started the lifecycle: %v", err)
+	_, runErr := a.RunApexSelected(t.Context(), launch, "Synthetic request.", "personal", "selected", 1)
+	if apexruntime.Enabled() {
+		if runErr == nil || !lifecycle.called {
+			t.Fatalf("experimental entry point did not invoke the trusted lifecycle: %v", runErr)
+		}
+	} else if !errors.Is(runErr, apexruntime.ErrDisabled) || lifecycle.called {
+		t.Fatalf("disabled entry point started the lifecycle: %v", runErr)
 	}
 	if _, err := a.RunApexSelected(t.Context(), TrustedApexLaunch{}, "Synthetic.", "personal", "selected", 1); !errors.Is(err, ErrApexLaunchUnavailable) {
 		t.Fatal("zero trusted launch was accepted")
@@ -249,7 +430,12 @@ func TestApexAppEntryPointIsDisabledAndRequiresTrustedBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fixture.Close()
-	if _, err := fixture.RunApexSelected(t.Context(), launch, "Synthetic.", "personal", "selected", 1); !errors.Is(err, ErrLiveViewUnavailable) || lifecycle.called {
+	fixtureLifecycle := &apexTestLifecycle{}
+	fixtureLaunch, err := NewTrustedApexLaunch(fixtureLifecycle, &copilotauth.Manager{}, &providerproxy.Broker{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.RunApexSelected(t.Context(), fixtureLaunch, "Synthetic.", "personal", "selected", 1); err == nil || fixtureLifecycle.called {
 		t.Fatal("fixture app accepted a live launch")
 	}
 }

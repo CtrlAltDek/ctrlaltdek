@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -28,6 +29,95 @@ func controlPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
 		t.Fatal(err)
 	}
 	return left.(*net.UnixConn), right.(*net.UnixConn)
+}
+
+func TestControlDenialReportsOnlyKnownDestinationClass(t *testing.T) {
+	server := startProxy(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("proxy contacted for denied destination")
+	})
+	broker, err := New(testConfig(server, testDestination))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverControl, clientControl := controlPair(t)
+	client, err := NewControlClient(clientControl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() { done <- broker.ServeControl(t.Context(), serverControl, func(err error) { results <- err }) }()
+	for _, tt := range []struct{ destination, class string }{
+		{"github.com:443", "github_com"},
+		{"copilot-proxy.githubusercontent.com:443", "copilot_proxy"},
+		{"exp.individual.githubcopilot.com:443", "copilot_individual_experimentation"},
+		{"private-synthetic-value.githubcopilot.com:443", "other_githubcopilot_host"},
+		{"private-synthetic-value.github.com:443", "other_github_host"},
+		{"private-synthetic-value.otherprovider.com:443", ""},
+		{"github.com:8443", ""},
+	} {
+		if _, err := client.Dial(t.Context(), tt.destination); !errors.Is(err, ErrDestinationDenied) {
+			t.Fatalf("destination was not denied: %v", err)
+		}
+		reported := <-results
+		if !errors.Is(reported, ErrDestinationDenied) || DeniedDestinationClass(reported) != tt.class ||
+			strings.Contains(reported.Error(), tt.destination) {
+			t.Fatalf("unsafe or unexpected diagnostic: %v, %q", reported, DeniedDestinationClass(reported))
+		}
+	}
+	_ = client.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestControlWaitForPeerClose(t *testing.T) {
+	server, peer := controlPair(t)
+	client, err := NewControlClient(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	done := make(chan error, 1)
+	go func() { done <- client.WaitForPeerClose(t.Context()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("returned while broker was connected: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("did not observe broker close")
+	}
+}
+
+func TestControlWaitForPeerCloseCancellation(t *testing.T) {
+	server, peer := controlPair(t)
+	defer server.Close()
+	client, err := NewControlClient(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- client.WaitForPeerClose(ctx) }()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("wait was not canceled: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled wait did not return")
+	}
 }
 
 func TestControlDenialDoesNotInterruptApprovedTunnel(t *testing.T) {

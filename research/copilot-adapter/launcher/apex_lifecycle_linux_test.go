@@ -184,6 +184,46 @@ func TestApexLifecycleActionRequiresSuccessfulCheck(t *testing.T) {
 	}
 }
 
+func TestApexLifecycleReportsActionAndManagerCleanupFailures(t *testing.T) {
+	control, peer := apexTestSocketPair(t)
+	defer peer.Close()
+	group, err := os.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actionErr := errors.New("synthetic action failed")
+	stopErr := errors.New("synthetic manager stop failed")
+	unit := &fakeApexUnit{
+		process: ApexUnitProcess{PID: os.Getpid(), UID: 1234, Control: control, Cgroup: group},
+		fail:    map[string]error{"kill": ErrApexStartUnknown, "stop": stopErr},
+	}
+	checks := apexLifecycleChecks{
+		inspect: func(ApexUnitProcess, ApexLifecycleConfig) (apexInspection, error) {
+			return &fakeApexInspection{unit: unit}, nil
+		},
+		peer: func(*net.UnixConn, apexInspection) error { return nil },
+	}
+	err = runApexLifecycleAction(t.Context(), unit, ApexLifecycleConfig{
+		StartupTimeout: time.Second, CleanupTimeout: time.Second,
+	}, checks, func(context.Context, ApexUnitProcess) error { return actionErr })
+	if !errors.Is(err, actionErr) || !errors.Is(err, ErrApexStartUnknown) || !errors.Is(err, stopErr) {
+		t.Fatalf("lost action or cleanup failure: %v", err)
+	}
+	if got := strings.Join(unit.steps[len(unit.steps)-4:], ","); got != "kill,stop,empty,wait" {
+		t.Fatalf("cleanup stopped after manager failure: %q", got)
+	}
+	if _, err := group.Stat(); err == nil {
+		t.Fatal("cgroup handle not closed")
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var data [1]byte
+	if n, err := peer.Read(data[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("control channel remained open: n=%d err=%v", n, err)
+	}
+}
+
 func TestApexPartialStartWithoutHandlesStillCleansUp(t *testing.T) {
 	sentinel := errors.New("partial start")
 	unit := &fakeApexUnit{fail: map[string]error{"start": sentinel}}

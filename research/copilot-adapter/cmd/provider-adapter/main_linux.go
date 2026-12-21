@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"slices"
 	"syscall"
+	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/adapterprotocol"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
@@ -23,8 +24,9 @@ import (
 )
 
 const (
-	runtimePath = "/opt/ctrlaltdek/exec-guard"
-	stateDir    = "/run/ctrlaltdek"
+	runtimePath   = "/opt/ctrlaltdek/exec-guard"
+	stateDir      = "/run/ctrlaltdek"
+	inProcessPath = "/opt/ctrlaltdek/cache/pkg/linux-x64/1.0.129/index.js"
 )
 
 var (
@@ -132,7 +134,7 @@ func run(ctx context.Context) error {
 			return nil, err
 		}
 		return copilot.NewClient(options), nil
-	}, nil)
+	}, nil, nil)
 }
 
 func configureRuntime(options *copilot.ClientOptions) error {
@@ -156,6 +158,10 @@ func runManaged(ctx context.Context) (resultErr error) {
 	if err != nil {
 		return errManagedChannels
 	}
+	return serveManaged(ctx, conns, false)
+}
+
+func serveManaged(ctx context.Context, conns []net.Conn, inProcess bool) (resultErr error) {
 	request, credential := conns[0], conns[1]
 	control, err := providerproxy.NewControlClient(conns[2].(*net.UnixConn))
 	if err != nil {
@@ -190,16 +196,25 @@ func runManaged(ctx context.Context) (resultErr error) {
 	}()
 	var failureStage string
 	err = adapter.ServeBoundOne(sessionCtx, request, credential, func() (*copilot.Client, error) {
-		options, err := adapter.ManagedClientOptions(runtimePath, stateDir, proxy)
+		var options *copilot.ClientOptions
+		var err error
+		if inProcess {
+			options, err = adapter.ManagedInProcessClientOptions(inProcessPath, stateDir, proxy)
+		} else {
+			options, err = adapter.ManagedClientOptions(runtimePath, stateDir, proxy)
+			if err == nil {
+				err = configureRuntime(options)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		if err := configureRuntime(options); err != nil {
-			return nil, err
-		}
 		return copilot.NewClient(options), nil
-	}, func(stage string) { failureStage = stage })
+	}, func(stage string) { failureStage = stage }, proxy.NetworkFailureClass)
 	if err != nil {
+		return errManagedExchange
+	}
+	if err := control.WaitForPeerClose(sessionCtx); err != nil {
 		return errManagedExchange
 	}
 	switch failureStage {
@@ -210,6 +225,76 @@ func runManaged(ctx context.Context) (resultErr error) {
 	case "guard-open", "guard-close", "guard-limit", "guard-filter", "guard-exec",
 		"runtime-path", "runtime-permission", "runtime-cancelled", "runtime-protocol", "runtime-option", "runtime-process":
 		return managedRuntimeStage(failureStage)
+	}
+	return nil
+}
+
+// runManagedInProcess receives capabilities only after the launcher has
+// verified the guarded adapter. It does not itself establish that boundary.
+func runManagedInProcess(ctx context.Context, control *net.UnixConn) (result error) {
+	if ctx == nil || control == nil {
+		return errManagedChannels
+	}
+	defer control.Close()
+	status := adapterprotocol.SupervisorStatusHandshake
+	defer func() {
+		_ = control.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+		_, _ = control.Write([]byte{status})
+	}()
+	handshake, cancel := context.WithTimeout(ctx, time.Minute)
+	files, err := adapterprotocol.ReceiveCapabilities(handshake, control)
+	cancel()
+	if err != nil {
+		return errManagedChannels
+	}
+	defer func() {
+		for _, file := range files {
+			_ = file.Close()
+		}
+	}()
+	conns := make([]net.Conn, 0, len(files))
+	for _, file := range files {
+		conn, err := net.FileConn(file)
+		if err != nil {
+			for _, opened := range conns {
+				_ = opened.Close()
+			}
+			return errManagedChannels
+		}
+		conns = append(conns, conn)
+		_ = file.Close()
+	}
+	status = adapterprotocol.SupervisorStatusExchange
+	err = serveManaged(ctx, conns, true)
+	switch {
+	case err == nil:
+		status = adapterprotocol.SupervisorStatusExited
+	case errors.Is(err, errManagedChannels):
+		status = adapterprotocol.SupervisorStatusChannels
+	case errors.Is(err, errManagedProxy):
+		status = adapterprotocol.SupervisorStatusProxy
+	case errors.Is(err, errManagedRuntime):
+		status = adapterprotocol.SupervisorStatusRuntime
+	case errors.Is(err, errManagedSession):
+		status = adapterprotocol.SupervisorStatusSession
+	default:
+		var stage managedRuntimeStage
+		if errors.As(err, &stage) {
+			status = byte(managedRuntimeExit(string(stage)))
+		}
+	}
+	return err
+}
+
+func configureInProcessEnvironment() error {
+	for key, value := range map[string]string{
+		"HOME": stateDir, "TMPDIR": stateDir, "XDG_CONFIG_HOME": stateDir + "/config",
+		"XDG_DATA_HOME": stateDir + "/data", "XDG_CACHE_HOME": stateDir + "/cache",
+		"COPILOT_CLI_PATH": inProcessPath,
+	} {
+		if err := os.Setenv(key, value); err != nil {
+			return errManagedRuntime
+		}
 	}
 	return nil
 }
@@ -257,6 +342,16 @@ func main() {
 		err = run(ctx)
 	case len(os.Args) == 2 && os.Args[1] == "--managed-egress":
 		err = runManaged(ctx)
+	case len(os.Args) == 2 && os.Args[1] == "--managed-inprocess":
+		err = configureInProcessEnvironment()
+		if err == nil {
+			var conn net.Conn
+			conn, err = takeUnixFD(0)
+			if err == nil {
+				err = runManagedInProcess(ctx, conn.(*net.UnixConn))
+				<-ctx.Done()
+			}
+		}
 	default:
 		err = errors.New("unsupported provider startup mode")
 	}

@@ -38,6 +38,7 @@ type ApexLifecycleConfig struct {
 	Root           string
 	Manifest       []RootFile
 	Limits         Limits
+	InProcess      bool
 	StartupTimeout time.Duration
 	CleanupTimeout time.Duration
 }
@@ -62,7 +63,14 @@ func RunApexLifecycle(ctx context.Context, unit ApexTransientUnit, cfg ApexLifec
 func defaultApexChecks() apexLifecycleChecks {
 	return apexLifecycleChecks{
 		inspect: func(process ApexUnitProcess, config ApexLifecycleConfig) (apexInspection, error) {
-			supervisor, err := InspectApexSupervisor(process.PID, process.UID, config.Root, config.Manifest, process.Cgroup, config.Limits)
+			executable := apexSupervisor
+			if config.InProcess {
+				if err := validateApexInProcessManifest(config.Manifest); err != nil {
+					return nil, err
+				}
+				executable = apexAdapter
+			}
+			supervisor, err := inspectApexExecutable(process.PID, process.UID, config.Root, config.Manifest, process.Cgroup, config.Limits, executable)
 			if err != nil {
 				return nil, err
 			}

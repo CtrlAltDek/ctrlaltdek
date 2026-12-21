@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/providerproxy"
@@ -32,6 +33,9 @@ type LoopbackProxy struct {
 	client   *providerproxy.ControlClient
 	cancel   context.CancelFunc
 	done     chan struct{}
+	resolved atomic.Uint64
+	accepted atomic.Uint64
+	tunneled atomic.Uint64
 }
 
 // StartLoopbackProxy owns client until Close. report must not include request
@@ -53,6 +57,20 @@ func StartLoopbackProxy(ctx context.Context, client *providerproxy.ControlClient
 
 // URL returns the only local endpoint to hand to the confined SDK runtime.
 func (p *LoopbackProxy) URL() string { return "http://" + p.listener.Addr().String() }
+
+// NetworkFailureClass reports only aggregate route progress, not request data.
+func (p *LoopbackProxy) NetworkFailureClass() string {
+	switch {
+	case p.resolved.Load() == 0:
+		return "session_network_no_resolve"
+	case p.accepted.Load() == 0:
+		return "session_network_no_connect"
+	case p.tunneled.Load() == 0:
+		return "session_network_no_tunnel"
+	default:
+		return "session_network_tunnel"
+	}
+}
 
 // Close cancels pending requests and waits for every local connection to stop.
 func (p *LoopbackProxy) Close() error {
@@ -87,6 +105,7 @@ func (p *LoopbackProxy) serve(ctx context.Context, report func(error)) {
 			}
 			return
 		}
+		p.accepted.Add(1)
 		select {
 		case slots <- struct{}{}:
 		default:
@@ -130,6 +149,7 @@ func (p *LoopbackProxy) serveOne(ctx context.Context, conn net.Conn) error {
 		return errProxyRequest
 	}
 	defer tunnel.Close()
+	p.tunneled.Add(1)
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return errProxyRequest
 	}

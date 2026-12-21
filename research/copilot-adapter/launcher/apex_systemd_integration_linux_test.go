@@ -7,101 +7,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const apexCLIHash = "d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3"
-const apexPackageDir = "opt/ctrlaltdek/cache/pkg/linux-x64/1.0.129/"
-
-var apexPackageHashes = map[string]string{
-	".extraction-complete":                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-	"app.js":                              "f9c7ccd05ed044ae5da76aef9347cec40bf7ed77c054a49c4c8baff321b5995d",
-	"cli-main.js":                         "1bfee646df407d65eefaa953eada625e2d0cbf20bf7341763f1578baee2d3ff0",
-	"index.js":                            "f11e2451a0678348b9d7830325c0ffe239554caf351f12e6d1e6a13c6b93b9ef",
-	"restart-supervisor.js":               "8b24c520e61f5235f11a5df616ff11ff78d4d85f768ae9b324c2d33157e57cfc",
-	"prebuilds/linux-x64/cli-native.node": "927d9bfa11b44d2deb49d6ca6caf063610015a0f940cae4c2e9cba9e490e858e",
-	"prebuilds/linux-x64/runtime.node":    "5ed825be285326462830f01a1442b865f299e8662289e81044217f92f61b2aeb",
-}
-
-func validateApexPackage(manifest []RootFile) error {
-	found := make(map[string]bool)
-	for _, entry := range manifest {
-		if !strings.HasPrefix(entry.Path, "opt/ctrlaltdek/cache/") {
-			continue
-		}
-		name := strings.TrimPrefix(entry.Path, apexPackageDir)
-		hash, ok := apexPackageHashes[name]
-		if !strings.HasPrefix(entry.Path, apexPackageDir) || !ok || found[name] ||
-			entry.Executable || entry.SHA256 != hash {
-			return fmt.Errorf("unapproved Apex package file %q", entry.Path)
-		}
-		found[name] = true
-	}
-	if len(found) != len(apexPackageHashes) {
-		return errors.New("Apex package is incomplete")
-	}
-	return nil
-}
-
-func decodeManagedManifest(raw []byte, digest string) ([]RootFile, error) {
-	sum := sha256.Sum256(raw)
-	if len(raw) > 1<<20 || hex.EncodeToString(sum[:]) != digest {
-		return nil, errors.New("manifest digest mismatch or manifest too large")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	var manifest []RootFile
-	if err := decoder.Decode(&manifest); err != nil {
-		return nil, err
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("manifest has trailing data")
-	}
-	return manifest, nil
-}
-
-func readManagedManifest(path, digest string) ([]RootFile, error) {
-	if err := validateTrustedPath(path, false); err != nil {
-		return nil, err
-	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	file := os.NewFile(uintptr(fd), "managed-manifest")
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Nlink != 1 || !info.Mode().IsRegular() {
-		return nil, errors.New("manifest type or link count invalid")
-	}
-	if err := checkMetadata(info, false, false); err != nil {
-		return nil, err
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, 1<<20+1))
-	if err != nil {
-		return nil, err
-	}
-	after, err := file.Stat()
-	if err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
-		return nil, errors.New("manifest changed during read")
-	}
-	return decodeManagedManifest(raw, digest)
-}
 
 func validateManagedManifest(manifest []RootFile, bootstrap, supervisor, adapter string) error {
 	if err := validateApexManifest(manifest); err != nil {
@@ -217,7 +132,7 @@ func TestApexSystemdManagedPreflight(t *testing.T) {
 	if runtime.GOARCH != "amd64" || os.Geteuid() == 0 {
 		t.Fatal("an unprivileged Linux AMD64 operator is required")
 	}
-	manifest, err := readManagedManifest(os.Getenv("CAD_APEX_MANIFEST"), os.Getenv("CAD_APEX_MANIFEST_SHA256"))
+	manifest, err := ReadApexManifest(os.Getenv("CAD_APEX_MANIFEST"), os.Getenv("CAD_APEX_MANIFEST_SHA256"))
 	if err != nil {
 		t.Fatalf("read trusted manifest: %v", err)
 	}

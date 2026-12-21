@@ -66,6 +66,28 @@ func TestApexSupervisorExecutableHash(t *testing.T) {
 	}
 }
 
+func TestApexGuardEvidenceFailsClosed(t *testing.T) {
+	status := "Seccomp:\t2\nSeccomp_filters:\t3\n"
+	limits := "Limit                     Soft Limit           Hard Limit           Units\nMax open files            1024                 1024                 files\n"
+	if err := validateApexGuardEvidence(status, limits); err != nil {
+		t.Fatal(err)
+	}
+	for name, evidence := range map[string][2]string{
+		"missing filter count": {"Seccomp:\t2\n", limits},
+		"single filter":        {"Seccomp_filters:\t1\n", limits},
+		"duplicate filter":     {status + "Seccomp_filters:\t3\n", limits},
+		"missing limit":        {status, ""},
+		"raised hard limit":    {status, strings.Replace(limits, "1024                 1024", "1024                 4096", 1)},
+		"duplicate limit":      {status, limits + limits},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateApexGuardEvidence(evidence[0], evidence[1]); err == nil {
+				t.Fatal("incomplete or unsafe guard evidence accepted")
+			}
+		})
+	}
+}
+
 func TestApexPinnedProcessIdentity(t *testing.T) {
 	pid := os.Getpid()
 	pidfd, err := unix.PidfdOpen(pid, 0)

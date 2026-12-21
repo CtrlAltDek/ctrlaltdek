@@ -229,6 +229,7 @@ func TestManagedEntrypointRejectsInvalidRequest(t *testing.T) {
 		if err := runManaged(context.Background()); err == nil {
 			t.Fatal("invalid request accepted")
 		}
+
 		return
 	}
 	var children []*os.File
@@ -264,6 +265,78 @@ func TestManagedEntrypointRejectsInvalidRequest(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("managed child failed: %v", err)
+	}
+	for _, peer := range peers {
+		if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("capability remained open after invalid request: %v", err)
+		}
+	}
+}
+
+func TestInProcessEntrypointRejectsInvalidRequest(t *testing.T) {
+	if os.Getenv("CAD_APEX_GUARDED_ADAPTER_TEST") == "1" {
+		if os.Geteuid() == 0 {
+			t.Fatal("guarded adapter test requires an unprivileged user")
+		}
+		_, _, errno := unix.Syscall6(unix.SYS_EXECVE, 0, 0, 0, 0, 0, 0)
+		if errno != unix.EPERM {
+			t.Fatalf("execution guard is not active: %v", errno)
+		}
+		fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err == nil {
+			_ = unix.Close(fd)
+			t.Fatal("IPv6 unexpectedly allowed")
+		}
+	}
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toUnixConn := func(fd int) *net.UnixConn {
+		t.Helper()
+		file := os.NewFile(uintptr(fd), "control")
+		conn, err := net.FileConn(file)
+		_ = file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn.(*net.UnixConn)
+	}
+	broker, worker := toUnixConn(pair[0]), toUnixConn(pair[1])
+	defer broker.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- runManagedInProcess(ctx, worker) }()
+
+	var files [3]*os.File
+	var peers [3]net.Conn
+	for i := range files {
+		peers[i], files[i], err = adapterprotocol.NewPrivateSocketPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peers[i].Close()
+		defer files[i].Close()
+	}
+	if err := adapterprotocol.SendCapabilities(ctx, broker, files); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		_ = file.Close()
+	}
+	if _, err := peers[0].Write([]byte{0, 0, 0, 2, '{', '}'}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, errManagedExchange) {
+		t.Fatalf("invalid request was not rejected: %v", err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(broker, status[:]); err != nil || status[0] != adapterprotocol.SupervisorStatusExchange {
+		t.Fatalf("invalid request status: %q, %v", status, err)
 	}
 	for _, peer := range peers {
 		if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {

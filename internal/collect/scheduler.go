@@ -54,6 +54,7 @@ type Scheduler struct {
 	readable  ReadPolicy
 	persist   func(id string, snap Snapshot) error
 	now       func() time.Time
+	runCtx    context.Context
 	refreshes atomic.Int64
 	MaxItems  int
 }
@@ -75,7 +76,11 @@ func (s *Scheduler) Register(d source.Descriptor, fn CollectFunc) {
 	}
 	d.IntervalSec = int(d.Interval / time.Second)
 	s.order = append(s.order, d.ID)
-	s.entries[d.ID] = &entry{desc: d, fn: fn, items: map[string]source.Item{}, state: source.State{SourceID: d.ID, Freshness: source.Pending, Simulated: d.Simulated}}
+	e := &entry{desc: d, fn: fn, items: map[string]source.Item{}, state: source.State{SourceID: d.ID, Freshness: source.Pending, Simulated: d.Simulated}}
+	s.entries[d.ID] = e
+	if s.runCtx != nil {
+		go s.loop(s.runCtx, e, 0)
+	}
 }
 
 // Seed loads a cached snapshot (e.g. from encrypted storage) shown as "cached"
@@ -270,12 +275,17 @@ func (s *Scheduler) collect(ctx context.Context, e *entry) {
 
 // Run starts a goroutine per source and a freshness monitor until ctx ends.
 func (s *Scheduler) Run(ctx context.Context) {
-	s.mu.RLock()
+	s.mu.Lock()
+	if s.runCtx != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.runCtx = ctx
 	list := make([]*entry, 0, len(s.order))
 	for _, id := range s.order {
 		list = append(list, s.entries[id])
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	for i, e := range list {
 		go s.loop(ctx, e, time.Duration(i%10)*150*time.Millisecond)
 	}

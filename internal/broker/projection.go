@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"sort"
+	"strings"
+	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
@@ -13,14 +17,17 @@ import (
 )
 
 type disclosure struct {
-	sink          TransferSink
-	workspace     string
-	terms         processorTerms
-	class         source.Classification
-	sources       map[string]source.Descriptor
-	contributors  []string
-	query         string
-	items, fields map[string]bool
+	sink            TransferSink
+	workspace       string
+	terms           processorTerms
+	class           source.Classification
+	sources         map[string]source.Descriptor
+	contributors    []string
+	query           string
+	items, fields   map[string]bool
+	selectedSources map[string]bool
+	deniedViewQuery bool
+	deniedSource    bool
 }
 
 // No caller-supplied labels. Every input to an aggregate, including inputs
@@ -36,11 +43,20 @@ func (d *disclosure) source(id string) (source.Descriptor, bool) {
 		return desc, true
 	}
 	desc, ok := d.sink.b.items.Descriptor(id)
-	simulated := !d.terms.Live
-	if !ok || desc.ID != id || desc.Simulated != simulated || !contains(d.terms.Scope.Sources, id) {
+	inScope := contains(d.terms.Scope.Sources, id) ||
+		d.terms.Scope.SelectedViewOnly && d.selectedSources[id]
+	if !ok || desc.ID != id || !inScope {
 		return source.Descriptor{}, false
 	}
-	if !simulated {
+	if !d.acceptsSourceMode(desc.Simulated) {
+		d.deniedSource = true
+		return source.Descriptor{}, false
+	}
+	if d.terms.Scope.SelectedViewData && desc.Classification != source.Public {
+		d.deniedSource = true
+		return source.Descriptor{}, false
+	}
+	if !desc.Simulated {
 		d.sink.b.mu.Lock()
 		conn := d.sink.b.conns[desc.ConnectionID]
 		providerMatches := conn != nil && conn.Provider == desc.Provider
@@ -57,13 +73,19 @@ func (d *disclosure) source(id string) (source.Descriptor, bool) {
 	return desc, true
 }
 
+func (d *disclosure) acceptsSourceMode(simulated bool) bool {
+	if d.terms.Live && simulated {
+		return d.terms.Scope.SelectedViewSyntheticData
+	}
+	return simulated == !d.terms.Live
+}
+
 func (d *disclosure) observe(desc source.Descriptor, it source.Item) bool {
 	p := it.Provenance
-	simulated := !d.terms.Live
-	methodOK := p.Method == "fixture" && simulated ||
-		(p.Method == "http" || p.Method == "git") && !simulated
+	methodOK := p.Method == "fixture" && desc.Simulated ||
+		(p.Method == "http" || p.Method == "git") && !desc.Simulated
 	if it.SourceID != desc.ID || it.ID == "" || p.SourceID != desc.ID || p.ConnectionID != desc.ConnectionID ||
-		!methodOK || p.Simulated != simulated || p.Collector == "" ||
+		!d.acceptsSourceMode(desc.Simulated) || !methodOK || p.Simulated != desc.Simulated || p.Collector == "" ||
 		p.Classification != desc.Classification || p.ContentDigest != it.Digest() {
 		return false
 	}
@@ -110,7 +132,11 @@ func (d *disclosure) walk(value any, path, key string) bool {
 			if path != "" {
 				field = path + "." + name
 			}
-			if !contains(d.terms.Scope.Fields, field) || !d.walk(child, field, key) {
+			if !contains(d.terms.Scope.Fields, field) {
+				d.deniedViewQuery = d.sink.selected != nil && strings.HasPrefix(field, "selectedView.columns.query.")
+				return false
+			}
+			if !d.walk(child, field, key) {
 				return false
 			}
 		}
@@ -123,7 +149,11 @@ func (d *disclosure) walk(value any, path, key string) bool {
 		}
 		value = len(v)
 	case string:
-		if schema.MultilineText("value", v, 0, 2000) != nil || hooks.ContainsSecret(v) {
+		maxCharacters := 2000
+		if path == "prompt" {
+			maxCharacters = MaxCopilotPromptCharacters
+		}
+		if schema.MultilineText("value", v, 0, maxCharacters) != nil || hooks.ContainsSecret(v) {
 			return false
 		}
 	}
@@ -241,9 +271,88 @@ func (s TransferSink) ReleaseRequest(ctx context.Context, ws, viewID, prompt str
 	return revision, withheld, nil
 }
 
+func selectedViewItems(v *view.View, itemsBySource map[string][]source.Item, now time.Time) []source.Item {
+	selected := make([]source.Item, 0)
+	seen := map[string]bool{}
+	for _, column := range v.Columns {
+		items := make([]source.Item, 0)
+		for _, id := range column.SourceIDs {
+			items = append(items, itemsBySource[id]...)
+		}
+		for _, it := range applyViewQuery(items, column.Query, now) {
+			key := it.SourceID + "\x00" + it.ID
+			if !seen[key] {
+				seen[key] = true
+				selected = append(selected, it)
+			}
+		}
+	}
+	return selected
+}
+
+func applyViewQuery(items []source.Item, query view.Query, now time.Time) []source.Item {
+	kinds, statuses, severities := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, value := range query.Kinds {
+		kinds[value] = true
+	}
+	for _, value := range query.Status {
+		statuses[value] = true
+	}
+	for _, value := range query.Severity {
+		severities[value] = true
+	}
+	text := strings.ToLower(query.Text)
+	var since time.Time
+	switch query.Since {
+	case "1h":
+		since = now.Add(-time.Hour)
+	case "24h":
+		since = now.Add(-24 * time.Hour)
+	case "7d":
+		since = now.Add(-7 * 24 * time.Hour)
+	case "30d":
+		since = now.Add(-30 * 24 * time.Hour)
+	}
+	filtered := make([]source.Item, 0, len(items))
+	for _, it := range items {
+		if len(kinds) > 0 && !kinds[it.Kind] ||
+			len(statuses) > 0 && !statuses[it.Status] ||
+			len(severities) > 0 && !severities[it.Severity] ||
+			!since.IsZero() && it.UpdatedAt.Before(since) {
+			continue
+		}
+		if text != "" && !strings.Contains(strings.ToLower(strings.Join(
+			[]string{it.Title, it.Summary, it.Author, it.Repo, it.Ref}, " ")), text) {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		a, b := filtered[i], filtered[j]
+		if query.Sort == "severity" && source.SeverityRank(a.Severity) != source.SeverityRank(b.Severity) {
+			return source.SeverityRank(a.Severity) > source.SeverityRank(b.Severity)
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			return query.Sort == "oldest" && a.UpdatedAt.Before(b.UpdatedAt) ||
+				query.Sort != "oldest" && a.UpdatedAt.After(b.UpdatedAt)
+		}
+		return a.SourceID+"/"+a.ID < b.SourceID+"/"+b.ID
+	})
+	limit := query.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return filtered
+}
+
 const copilotResponseFormat = `Return exactly one JSON object with a required "message" string and an optional "patch" object containing "summary" string and "ops" array. No other fields, Markdown, tools, actions, or tool calls. Use only identifiers supplied in this request; never invent identifiers. If the request supplies no identifiers needed for a patch, omit "patch". A patch is an untrusted proposal, not permission to mutate anything.`
 
 const selectedResponseFormat = copilotResponseFormat + ` For this selected view, the only supported operation is {"op":"setTitle","title":"new plain-text title"}. A valid complete example is {"message":"Proposed a title","patch":{"summary":"Rename selected view","ops":[{"op":"setTitle","title":"Release watch"}]}}. Do not include workspaceId, viewId, baseRevision, or any other operation fields. Those bindings are supplied by the broker.`
+
+const selectedSourceResponseFormat = copilotResponseFormat + ` For this selected view and explicitly selected source, the only supported operation is one {"op":"addColumn","column":...} using exactly the source ID in selectedSource.id. Do not add any other operation or source ID. A valid complete example is {"message":"Proposed a column","patch":{"summary":"Add selected public source","ops":[{"op":"addColumn","column":{"id":"new-column","title":"Public posts","renderer":"feed","sourceIds":["SOURCE_ID_FROM_REQUEST"],"query":{},"width":"normal"}}]}}. Do not include workspaceId, viewId, baseRevision, URLs, credentials, or any other operation fields. Those bindings are supplied by the broker.`
 
 // CopilotAutoRequest is the closed projection delivered directly from trusted
 // broker code to a future provider adapter. It contains no credentials, grant
@@ -262,6 +371,7 @@ type CopilotAutoRequest struct {
 	Items          []ContextItem `json:"items"`
 	Count          int           `json:"count"`
 	SelectedView   *view.View    `json:"selectedView,omitempty"`
+	SelectedSource *SourceInfo   `json:"selectedSource,omitempty"`
 }
 
 // CopilotAutoAdapter is a narrowly scoped, trusted broker handoff. No worker
@@ -290,6 +400,61 @@ func (b *Broker) CopilotAutoTransfer() (CopilotAutoAdapter, bool) {
 		return CopilotAutoAdapter{}, false
 	}
 	return CopilotAutoAdapter{transfer: TransferSink{b: b, id: cfg.Scope.ID}}, true
+}
+
+// CopilotAutoPublicSources lists only sources eligible for the separately
+// consented metadata-only column proposal flow.
+func (b *Broker) CopilotAutoPublicSources() []SourceInfo {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	if b.sim || b.liveTransfer == nil || !b.liveTransfer.Scope.SelectedPublicSourceMetadata ||
+		b.currentLiveTransferLocked(b.liveTransfer.Processor.Workspace) == nil || b.items == nil {
+		b.mu.Unlock()
+		return nil
+	}
+	items := b.items
+	b.mu.Unlock()
+	// The collector snapshot calls back into the broker's read policy, so it must not run under b.mu.
+	descriptors, _, _ := items.Snapshot()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var result []SourceInfo
+	for _, desc := range descriptors {
+		if info, ok := b.selectedPublicSourceLocked(desc.ID); ok {
+			result = append(result, info)
+		}
+	}
+	slices.SortFunc(result, func(a, b SourceInfo) int { return strings.Compare(a.ID, b.ID) })
+	return result
+}
+
+func (b *Broker) selectedPublicSourceLocked(id string) (SourceInfo, bool) {
+	if b == nil {
+		return SourceInfo{}, false
+	}
+	cfg := b.liveTransfer
+	if b.sim || cfg == nil || !cfg.Scope.SelectedPublicSourceMetadata ||
+		schema.Ident("source", id) != nil || b.items == nil {
+		return SourceInfo{}, false
+	}
+	desc, ok := b.items.Descriptor(id)
+	knownKind := false
+	for _, kind := range []source.Kind{source.KindGit, source.KindForge, source.KindHTTP, source.KindFeed,
+		source.KindSocial, source.KindStatus, source.KindAdvisory} {
+		knownKind = knownKind || desc.Kind == kind
+	}
+	if !ok || desc.ID != id || desc.Simulated || desc.Classification != source.Public ||
+		schema.Text("source title", desc.Title, 1, 200) != nil || hooks.ContainsSecret(desc.Title) || !knownKind {
+		return SourceInfo{}, false
+	}
+	conn := b.conns[desc.ConnectionID]
+	if conn == nil || conn.Simulated || conn.Mode != ModeReadOnly || len(conn.WriteOps) != 0 ||
+		conn.HasCredential || conn.CredentialRef != "" || conn.Provider != desc.Provider {
+		return SourceInfo{}, false
+	}
+	return SourceInfo{ID: desc.ID, Title: desc.Title, Kind: string(desc.Kind)}, true
 }
 
 func (b *Broker) currentLiveTransferLocked(ws string) *processorGrant {
@@ -327,7 +492,7 @@ func (a CopilotAutoAdapter) release(ctx context.Context, prompt string, deliver 
 	b := s.b
 	ws := b.liveTransfer.Processor.Workspace
 	d := s.begin(ws, ModelRequestOp)
-	if d == nil || schema.MultilineText("prompt", prompt, 1, 1000) != nil || hooks.ContainsSecret(prompt) {
+	if d == nil || schema.MultilineText("prompt", prompt, 1, MaxCopilotPromptCharacters) != nil || hooks.ContainsSecret(prompt) {
 		return s.deny()
 	}
 	d.include(source.Internal)
@@ -342,19 +507,61 @@ func (a CopilotAutoAdapter) release(ctx context.Context, prompt string, deliver 
 	}
 	req.Parameters.MaxOutputBytes = d.terms.MaxOutputBytes
 	if s.selected != nil {
+		if d.terms.Scope.SelectedViewOnly {
+			d.selectedSources = make(map[string]bool)
+			for _, column := range s.selected.Columns {
+				for _, id := range column.SourceIDs {
+					d.selectedSources[id] = true
+				}
+			}
+		}
 		if !d.viewSources(s.selected) {
-			return s.deny()
+			err := s.deny()
+			if d.deniedSource {
+				return errors.Join(err, ErrSelectedSourceUnauthorized)
+			}
+			return err
 		}
 		req.SelectedView = s.selected.Clone()
+		if !d.terms.Scope.IncludeSelectedViewQuery {
+			for i := range req.SelectedView.Columns {
+				req.SelectedView.Columns[i].Query = view.Query{}
+			}
+		}
 		req.ResponseFormat = selectedResponseFormat
-		d.query = digest("selected-request-input", []any{prompt, req.SelectedView})
+		d.query = digest("selected-request-input", []any{prompt, s.selected})
+		if s.selectedSourceID != "" {
+			b.mu.Lock()
+			selectedSource, ok := b.selectedPublicSourceLocked(s.selectedSourceID)
+			b.mu.Unlock()
+			if !ok || !d.terms.Scope.SelectedPublicSourceMetadata {
+				err := s.deny()
+				return errors.Join(err, ErrSelectedSourceUnauthorized)
+			}
+			req.SelectedSource = &selectedSource
+			req.ResponseFormat = selectedSourceResponseFormat
+			d.include(source.Public)
+			d.contributors = append(d.contributors, digest("selected-source", selectedSource))
+			d.query = digest("selected-source-request-input", []any{prompt, s.selected, selectedSource})
+		}
+	} else if s.selectedSourceID != "" {
+		err := s.deny()
+		return errors.Join(err, ErrSelectedSourceUnauthorized)
 	}
 	descs, _, items := b.items.Snapshot()
 	byID := make(map[string]source.Descriptor, len(descs))
 	for _, desc := range descs {
 		byID[desc.ID] = desc
 	}
-	for _, id := range d.terms.Scope.Sources {
+	sourceIDs := d.terms.Scope.Sources
+	if d.terms.Scope.SelectedViewOnly {
+		sourceIDs = make([]string, 0, len(d.selectedSources))
+		for id := range d.selectedSources {
+			sourceIDs = append(sourceIDs, id)
+		}
+		slices.Sort(sourceIDs)
+	}
+	for _, id := range sourceIDs {
 		desc, ok := byID[id]
 		if !ok {
 			return s.deny()
@@ -364,8 +571,24 @@ func (a CopilotAutoAdapter) release(ctx context.Context, prompt string, deliver 
 			return s.deny()
 		}
 		req.Sources = append(req.Sources, SourceInfo{current.ID, current.Title, string(current.Kind)})
+		if d.terms.Scope.SelectedViewOnly {
+			continue
+		}
 		for _, it := range items[id] {
 			if len(req.Items) >= 200 || len(req.Items) >= d.terms.Scope.MaxItems || !d.observe(current, it) {
+				return s.deny()
+			}
+			req.Items = append(req.Items, projectItem(it))
+		}
+	}
+	if d.terms.Scope.SelectedViewOnly && d.terms.Scope.SelectedViewData && s.selected != nil {
+		selected := selectedViewItems(s.selected, items, b.now())
+		if len(selected) > 200 || len(selected) > d.terms.Scope.MaxItems {
+			return s.deny()
+		}
+		for _, it := range selected {
+			desc, ok := d.source(it.SourceID)
+			if !ok || !d.observe(desc, it) {
 				return s.deny()
 			}
 			req.Items = append(req.Items, projectItem(it))

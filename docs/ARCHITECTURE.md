@@ -188,6 +188,10 @@ remain hard-disabled, and the default app has no configured live broker or runne
 Trusted in-process setup can now bind a persistent live app to the existing
 five-submission Apex trial broker and its own view service. This does not
 configure a runner, collect credentials, or enable inference.
+Trusted startup can also resolve that trial configuration after opening the
+profile's store and audit, allowing credential readiness to be checked before
+the broker is constructed. Missing credentials or invalid setup stop startup;
+the broker is not replaced while requests are active.
 The authenticated operator API accepts a selected-view prompt, but cannot configure
 the runner: its launch binding is injected explicitly by trusted in-process code.
 Fixture and unconfigured requests fail closed. Synthetic tests use a

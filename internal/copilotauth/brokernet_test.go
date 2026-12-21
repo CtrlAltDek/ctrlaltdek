@@ -2,9 +2,11 @@ package copilotauth
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -42,6 +44,34 @@ func (c *fakeBrokerHTTP) Do(_ context.Context, op brokernet.Operation, body []by
 	c.op, c.body = op, string(body)
 	c.reply = []byte(`{"synthetic":"secret"}`)
 	return brokernet.Response{Status: http.StatusOK, Body: c.reply, Headers: http.Header{"Content-Type": {"application/json"}}}, nil
+}
+
+func TestBrokerIdentityRouteRequiresExactOperation(t *testing.T) {
+	if _, err := BrokerIdentityRoute(nil); err == nil {
+		t.Fatal("nil broker accepted")
+	}
+	route := brokernet.Route{Mode: brokernet.Direct, Roots: x509.NewCertPool(),
+		Addresses: map[string][]netip.Addr{"api.github.com:443": {netip.MustParseAddr("8.8.8.8")}}}
+	for _, tc := range []struct {
+		name     string
+		endpoint brokernet.Endpoint
+		wantErr  bool
+	}{
+		{"identity", brokernet.Endpoint{URL: identityURL, Method: http.MethodGet, MaxResponse: 100}, false},
+		{"wrong path", brokernet.Endpoint{URL: "https://api.github.com/other", Method: http.MethodGet, MaxResponse: 100}, true},
+		{"wrong method", brokernet.Endpoint{URL: identityURL, Method: http.MethodPost, MaxResponse: 100}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := brokernet.New(map[brokernet.Operation]brokernet.Endpoint{IdentityOperation: tc.endpoint}, route)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = BrokerIdentityRoute(client)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected identity route result: %v", err)
+			}
+		})
+	}
 }
 
 func TestBrokerRoutesBindOperationsAndClearResponseBytes(t *testing.T) {

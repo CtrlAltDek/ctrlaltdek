@@ -110,6 +110,68 @@ func TestRuntimeFailureClassDoesNotExposeErrorText(t *testing.T) {
 	}
 }
 
+func TestSessionFailureCodeUsesOnlyFixedClasses(t *testing.T) {
+	for _, test := range []struct{ message, want string }{
+		{"token rejected synthetic-private-value", "session_auth"},
+		{"proxy refused synthetic-private-value", "session_proxy"},
+		{"token endpoint returned 401 synthetic-private-value", "session_auth_401"},
+		{"token endpoint returned 403 synthetic-private-value", "session_auth_403"},
+		{"subscription not available synthetic-private-value", "session_auth_entitlement"},
+		{"token expired synthetic-private-value", "session_auth_expiry"},
+		{"token lacks scope synthetic-private-value", "session_auth_permission"},
+		{"DNS resolution failed synthetic-private-value", "session_network"},
+		{"token validation failed: network unavailable synthetic-private-value", "session_network"},
+		{"credential request failed: TLS connection failed synthetic-private-value", "session_network"},
+		{"token endpoint returned 401: network response synthetic-private-value", "session_auth_401"},
+		{"invalid configuration synthetic-private-value", "session_config"},
+		{"synthetic-private-value", "session_other"},
+	} {
+		if got := sessionFailureCode(errors.New(test.message)); got != test.want {
+			t.Fatalf("failure class = %q", got)
+		}
+	}
+}
+
+func TestRunAutoSessionReportsOnlySanitizedStartClass(t *testing.T) {
+	for _, code := range []string{"runtime_start", "session_auth", "session_proxy", "session_network", "session_config",
+		"session_other", "session_auth_401", "session_auth_403", "session_auth_permission", "session_auth_entitlement"} {
+		client := &fakeSessionClient{createFunc: func(context.Context, *copilot.CreateSessionOptions) (TurnSession, error) {
+			return nil, sessionStartFailure(code)
+		}}
+		resp, err := runAutoSession(t.Context(), client, SyntheticTokenProvider, turnRequest())
+		if err != nil || resp.Outcome != adapterprotocol.OutcomeFailed || resp.ErrorCode != code {
+			t.Fatalf("startup code %q: %+v, %v", code, resp, err)
+		}
+	}
+}
+
+func TestBoundSessionClassifiesCredentialCallbackFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, host string
+		reason     copilot.GitHubTokenRequestReason
+		want       string
+	}{
+		{"host", "unapproved.example", copilot.GitHubTokenRequestReasonInitial, "session_auth_host"},
+		{"callback", "github.com", copilot.GitHubTokenRequestReason("unapproved"), "session_auth_callback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			broker, peer := net.Pipe()
+			defer broker.Close()
+			client := &fakeSessionClient{createFunc: func(_ context.Context, options *copilot.CreateSessionOptions) (TurnSession, error) {
+				_, err := options.GitHub.TokenProvider(copilot.GitHubTokenProviderArgs{Host: tc.host, Reason: tc.reason})
+				if err == nil {
+					t.Fatal("invalid callback accepted")
+				}
+				return nil, sessionStartFailure("session_auth")
+			}}
+			resp, err := runCredentialAutoSession(t.Context(), client, peer, turnRequest(), false)
+			if err != nil || resp.ErrorCode != tc.want {
+				t.Fatalf("callback result: %+v %v", resp, err)
+			}
+		})
+	}
+}
+
 func TestRunAutoSessionConfiguresOneTurnAndStops(t *testing.T) {
 	req := turnRequest()
 	session := &fakeTurnSession{send: func(_ context.Context, options copilot.MessageOptions) (*copilot.SessionEvent, error) {

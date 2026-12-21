@@ -325,6 +325,16 @@ from the read-only cache. No socket or connection calls appeared in the trace,
 and no laboratory service remained afterward. The test did not create an SDK
 session or make an inference request and is not production-containment proof.
 
+The managed in-process AMD64 runtime also requires a manifest-pinned,
+root-owned, non-executable host CA bundle at
+`etc/ssl/certs/ca-certificates.crt` and OpenSSL 3 libraries at
+`lib/x86_64-linux-gnu/libssl.so.3` and `lib/x86_64-linux-gnu/libcrypto.so.3`.
+Provision these from the operator's OS-managed trust store and libraries;
+updates require a new verified root and manifest. An isolated synthetic TLS
+test reached a fake token-validation endpoint only with both the test CA and
+the libraries present. This does not establish live inference, full
+containment, or that a given host trust configuration meets enterprise policy.
+
 The subsequent disconnected synthetic-session test passed its negative checks:
 the runtime requested and received the fixed synthetic credential, and its own
 IPv4 DNS socket attempts were denied. Session creation failed with a

@@ -161,35 +161,86 @@ discovery, inference and telemetry. Broker, worker and adapter compromise
 consequences remain distinct and must be disclosed at consent.
 The prior v2.0.15 / CLI 1.0.128 offline no-go remains scoped to its original
 conditions; it is not an architectural impossibility result. The SDK v2.0.16
-and CLI v1.0.129 are pinned for a synthetic, provider-neutral harness only.
-The separately recorded Apex exception and subsequent hash-bound live-use
-acceptance for the unmodified x64 executable remain historical operator
-decisions, not evidence that containment or authorization gates passed. Live
-use remains limited to five synthetic, non-sensitive requests only after the
-applicable gates; neither acceptance approves source transfer or production use.
-The installed Go module checksum and the downloaded ARM64 CLI release digest
-were checked, but the CLI release is mutable and no independent signed
-provenance attestation has been established. The binary is not in the repo or
-live deployment.
+and CLI v1.0.129 are pinned for the experimental provider-adapter path. A
+synthetic live inference previously succeeded, but the previously deployed
+Apex broker approval was time-bound and has expired. The operator has
+authorized a fresh, narrowly scoped trial and provisioned a new approval.
+Two browser attempts under that scope failed before any transfer (the
+worker socket directory was root-owned after a reboot, so the launcher refused
+it); the audit shows no model transfer for them. A later source-bound request
+returned a proposal that the operator approved once, producing a view
+revision. That single run is operator-observed evidence only; the audit chain
+and submission count were not independently verified afterwards. Do not retry
+ambiguous outcomes automatically.
+Neither the earlier live result nor the current operator authorization proves
+complete containment or production readiness.
 
-The development host is Linux ARM64. Its cgroup v2 controllers expose
-`cpuset`, `cpu`, `io` and `pids`, but not `memory`. Therefore the Copilot CLI
-runtime was **not started**: there is no enforceable per-job memory limit, and
-the current host must not be reconfigured to bypass this blocker. No OAuth app,
-real credentials, live inference, source data, network endpoint, or running
-deployment was changed. Configuration/protocol tests and a separate
-network-namespace smoke test are not evidence of runtime containment or actual
+The experimental branch now has an optional, disabled-by-default
+source-bound column proposal path. When separately approved, it projects only
+an operator-selected registered Public/read-only source's ID, title and kind;
+the broker accepts only one `addColumn` for that exact ID and rechecks source
+eligibility before the separate one-shot view decision. Synthetic contract
+tests cover the local path, not live provider dispatch or Apex deployment. The
+new metadata scope is not enabled by this code change.
+
+The CLI release is mutable and no independent signed provenance attestation
+has been established. The development host's ARM64 cgroup v2 controllers do
+not expose `memory`; that host is not used to claim resource measurements or
+to bypass this limitation. Configuration tests and a separate
+network-namespace smoke test do not establish runtime containment or actual
 subscription behavior.
 
-Still required before any real run: independently signed/reviewed artifact
-provenance and license handling; a dedicated memory/CPU/process-limited
-boundary; complete startup/auth/refresh/catalog/inference/telemetry socket
-capture; proof that only broker egress is reachable from first instruction;
-credential/log/persistence/tool/extension attacks; synthetic model Auto and
-usage event validation; and Gaia ARM64 startup/idle/peak memory/CPU/latency/
-cancellation benchmarks. An offline synthetic endpoint cannot establish
-entitlement, billing, upstream Auto selection, downstream processor identity,
-or production TLS inspection.
+Production gates remain: independently reviewed artifact provenance and
+license handling; end-to-end resource-limited containment from first
+instruction through cleanup; complete startup/auth/refresh/catalog/inference/
+telemetry socket capture; proof that only authorized broker egress is
+reachable; credential, log, persistence, tool and extension attacks; model
+Auto and usage-event validation; independent credential-permission and billing
+verification; and supported-platform resource/cancellation benchmarks. An
+offline synthetic endpoint cannot establish entitlement, downstream processor
+identity or production TLS inspection.
+
+### Open follow-ups from the 21 December 2026 Apex trial
+
+- Approval card read `proposal.SelectedSourceID` while the API emits
+  `selectedSourceId`, so it displayed "Selected public source: None". Fixed in
+  the working tree (`web/static/assets/view-decisions.js`); not yet deployed.
+- Status bar "agent calls" stayed at 0 after a live call; cause not investigated.
+- The worker socket directory under `/run` and the manager units are recreated
+  by hand after reboot; they need persistent, reviewed provisioning (tmpfiles
+  and unit files) with a preflight that reports the actual refusal reason.
+- Unconfirmed-outcome errors were opaque to the operator; the server now logs
+  the error string, but the UI should offer a safe, non-secret reason class.
+- A keyring reset loses sources and the submission ledger; document and test
+  recovery after power loss, including keyring unlock without echoing secrets.
+- A service restart ends every in-memory browser session; consider the effect
+  on pending proposals and trial approvals.
+
+### Apex trial evidence, 21 December 2026 (single run, not a containment proof)
+
+`scripts/apex-trial-evidence.sh` polls sockets and processes at 0.1 s and scans
+for GitHub-token and bearer patterns (paths and counts only). One live
+source-bound request on the Apex VM produced:
+
+- `provider-adapter` and `apex-bootstrap` ran in a transient unit with a
+  network namespace different from the host's; they showed no sockets in the
+  host namespace.
+- The broker process made all observed outbound TCP connections, to port 443.
+  Of those peers, 35.157.26.135 is a current resolution of the registered
+  `cirriustech.co.uk` source (a broker source refresh, not model traffic).
+  99.86.12.24 is a CloudFront edge (PTR `server-99-86-12-24.lhr95.r.cloudfront.net`,
+  operator-supplied); that is consistent with a CDN-fronted registered source
+  refresh, but the source was not identified and this is unverified.
+- Because source refreshes and the inference egress proxy share one process,
+  this process-level capture cannot prove that only authorised egress
+  occurred. Per-connection attribution (separate proxy identity or egress
+  logging with destination, purpose and unit) remains a gate.
+- No token or bearer patterns were found in the journal, runtime and data
+  directories, `/tmp`, `/var/log` or capture logs. The scan does not read the
+  OS keychain and cannot show absence of other secret formats.
+- A denial before transfer was observed when the selected view contained a
+  live (non-synthetic) column; the broker failed closed and no submission was
+  recorded.
 
 ## Residual risks
 
@@ -230,7 +281,7 @@ branch; the remaining rows preserve the historical fixture baseline.
 
 `scripts/container.sh token` requires Docker exec access to the running development container. Its broker issues one fresh code per connection to a `0600` Unix socket in a private `0700` tmpfs directory. Socket access is operator authority: never share or forward this socket. This mode replaces the startup link, so no pairing code is written to the development container's logs or volume. HTTP issuance still requires a paired operator session, origin and CSRF checks.
 
-Codes expire at 15 minutes and are consumed once. After 20 failed exchanges, pairing stays locked until an operator issues a fresh code, invalidating all outstanding codes without closing existing sessions. See `TestLocalPairing`, `TestPairingRenewalAfterExpiry` and `TestPairingLockoutRequiresFreshCode`.
+Codes expire after 24 hours or a broker restart and are consumed once. The longer lifetime increases the window for misuse if a code is disclosed; operators must keep codes private. After 20 failed exchanges, pairing stays locked until an operator issues a fresh code, invalidating all outstanding codes without closing existing sessions. See `TestLocalPairing`, `TestPairingCodeValidFor24Hours`, `TestPairingRenewalAfterExpiry` and `TestPairingLockoutRequiresFreshCode`.
 
 ## Headless vault and container extension
 

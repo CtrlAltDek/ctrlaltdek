@@ -5,6 +5,38 @@ export const SEVERITIES = ["info", "low", "medium", "high", "critical"];
 export const SINCE_SECONDS = { "1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 };
 export const DEFAULT_LIMIT = 50;
 
+export function connectionModes(connection) {
+  const modes = ["disabled"];
+  const canRead = Array.isArray(connection?.readOps) && connection.readOps.length > 0;
+  const canWrite = Array.isArray(connection?.writeOps) && connection.writeOps.length > 0;
+  if (canRead) modes.push("read-only");
+  if (canWrite) modes.push("write-only");
+  if (canRead && canWrite) modes.push("read-write");
+  return modes;
+}
+
+export function diagnosticText(value) {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+  return text.length > 240 ? text.slice(0, 237) + "..." : text;
+}
+
+function timestampLabel(value, now) {
+  if (!value) return "never";
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return "unavailable";
+  return `${relTime(value, now)} (${new Date(time).toLocaleString()})`;
+}
+
+export function sourceHealth(state, now = Date.now()) {
+  return {
+    freshness: state?.freshness || "unknown",
+    lastAttempt: timestampLabel(state?.lastAttempt, now),
+    lastSuccess: timestampLabel(state?.lastSuccess, now),
+    error: state?.error ? diagnosticText(state.error) || "unspecified error" : "",
+  };
+}
+
 export function severityRank(s) {
   return SEVERITIES.indexOf(s);
 }
@@ -103,8 +135,8 @@ export function freshness(state, now = Date.now()) {
   const base = FRESH[f] || { icon: "?", word: "Unknown" };
   let detail = "";
   if (state && state.lastSuccess) detail = "updated " + relTime(state.lastSuccess, now);
-  if (f === "error" && state.error) detail = state.error;
-  if (f === "disabled") detail = (state && state.error) || "connection disabled";
+  if (f === "error" && state.error) detail = diagnosticText(state.error);
+  if (f === "disabled") detail = diagnosticText((state && state.error) || "connection disabled");
   return { cls: "fresh-" + (FRESH[f] ? f : "unknown"), icon: base.icon, word: base.word, detail, simulated: !!(state && state.simulated) };
 }
 

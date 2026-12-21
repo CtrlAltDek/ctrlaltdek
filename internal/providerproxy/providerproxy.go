@@ -49,6 +49,66 @@ var (
 	ErrTunnelFailed      = errors.New("providerproxy: tunnel failed")
 )
 
+type deniedDestinationDiagnostic struct{ class string }
+
+func (e deniedDestinationDiagnostic) Error() string { return ErrDestinationDenied.Error() }
+func (e deniedDestinationDiagnostic) Unwrap() error { return ErrDestinationDenied }
+
+// DeniedDestinationClass returns only fixed, documented provider host classes.
+// It never returns the untrusted requested destination.
+func DeniedDestinationClass(err error) string {
+	var diagnostic deniedDestinationDiagnostic
+	if errors.As(err, &diagnostic) {
+		return diagnostic.class
+	}
+	return ""
+}
+
+func classifyDeniedDestination(destination string) error {
+	class := ""
+	switch destination {
+	case "github.com:443":
+		class = "github_com"
+	case "github.githubassets.com:443":
+		class = "github_assets"
+	case "avatars.githubusercontent.com:443":
+		class = "github_avatars"
+	case "collector.github.com:443":
+		class = "github_collector"
+	case "copilot-telemetry.githubusercontent.com:443":
+		class = "copilot_telemetry"
+	case "default.exp-tas.com:443":
+		class = "copilot_experimentation"
+	case "copilot-proxy.githubusercontent.com:443":
+		class = "copilot_proxy"
+	case "origin-tracker.githubusercontent.com:443":
+		class = "copilot_origin_tracker"
+	case "exp.individual.githubcopilot.com:443":
+		class = "copilot_individual_experimentation"
+	case "api.mcp.github.com:443":
+		class = "github_mcp"
+	case "copilot.github.com:443":
+		class = "github_copilot"
+	}
+	if class == "" {
+		host, port, err := net.SplitHostPort(destination)
+		if err == nil && port == "443" {
+			switch {
+			case strings.HasSuffix(host, ".githubcopilot.com"):
+				class = "other_githubcopilot_host"
+			case strings.HasSuffix(host, ".githubusercontent.com"):
+				class = "other_githubusercontent_host"
+			case strings.HasSuffix(host, ".github.com"):
+				class = "other_github_host"
+			}
+		}
+	}
+	if class == "" {
+		return ErrDestinationDenied
+	}
+	return deniedDestinationDiagnostic{class: class}
+}
+
 // Config is broker-owned configuration. Direct explicitly selects a personal
 // broker-mediated direct route. It cannot be combined with proxy settings and
 // refuses to bypass an environment proxy. Direct destinations must be named

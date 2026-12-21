@@ -10,7 +10,7 @@ CtrlAltDek is an independent, agent-powered operational console for the projects
 
 The agent can shape the workspace in seconds. The application retains control of credentials, capabilities, policy and execution.
 
-> **Project status:** pre-release (M0/M1 in progress). The broker, view service, consent and policy engine, encrypted storage and browser UI run end to end in **fixture mode**: simulated sources, a simulated provider world and simulated hooks, all labelled `SIMULATED`, with no external effects. Opt-in live **read-only** sources (registered HTTP JSON/RSS/Atom feeds and local Git metadata) are available. Live GitHub reads, real provider writes and the Copilot adapter are not enabled yet; see the [roadmap](ROADMAP.md). The historical HTML prototypes use synthetic data and are neither deployed services nor verified security controls.
+> **Project status:** pre-release (M0/M1 in progress). The broker, view service, consent and policy engine, encrypted storage and browser UI run end to end in **fixture mode**: simulated sources, a simulated provider world and simulated hooks, all labelled `SIMULATED`, with no external effects. Opt-in live **read-only** sources (registered HTTP JSON/RSS/Atom feeds and local Git metadata) are available. A separately approved, time-limited Apex Copilot path is experimental and not a supported production feature; live GitHub reads and real provider writes are not enabled. See the [roadmap](ROADMAP.md). The historical HTML prototypes use synthetic data and are neither deployed services nor verified security controls.
 
 ## Quick start
 

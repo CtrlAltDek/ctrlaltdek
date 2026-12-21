@@ -112,7 +112,7 @@ func TestServeBoundOneFailsClosedOnCredentialDenial(t *testing.T) {
 		}, true)
 	}()
 	resp, err := adapterprotocol.Exchange(t.Context(), brokerRequest, req)
-	if err != nil || resp.Outcome != adapterprotocol.OutcomeFailed || resp.ErrorCode != "unavailable" {
+	if err != nil || resp.Outcome != adapterprotocol.OutcomeFailed || resp.ErrorCode != "session_auth_callback" {
 		t.Fatalf("credential denial not surfaced: %+v, %v", resp, err)
 	}
 	if err := <-done; err != nil {

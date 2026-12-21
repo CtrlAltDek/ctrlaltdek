@@ -4,6 +4,7 @@ package launcher
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -13,8 +14,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +33,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
+	"golang.org/x/sys/unix"
 )
 
 const syntheticPrompt = "Disconnected synthetic lifecycle test."
@@ -38,6 +44,147 @@ type emptyApexItems struct{}
 func (emptyApexItems) Item(string, string) (source.Item, bool) { return source.Item{}, false }
 func (emptyApexItems) Descriptor(string) (source.Descriptor, bool) {
 	return source.Descriptor{}, false
+}
+
+// This opt-in diagnostic deliberately does not bypass the production gates.
+func TestApexGuardedInProcessSyntheticExchange(t *testing.T) {
+	if os.Getenv("CAD_APEX_DIRECT_SYNTHETIC") != "1" {
+		t.Skip("requires separately approved isolated Apex test artifacts")
+	}
+	if runtime.GOARCH != "amd64" || os.Geteuid() == 0 {
+		t.Fatal("an unprivileged Linux AMD64 operator is required")
+	}
+	root, socketDir := os.Getenv("CAD_APEX_ROOT"), os.Getenv("CAD_APEX_SOCKET_DIR")
+	bootstrap, guard, worker := os.Getenv("CAD_APEX_DIRECT_BOOTSTRAP"), os.Getenv("CAD_APEX_DIRECT_GUARD"), os.Getenv("CAD_APEX_DIRECT_ADAPTER")
+	for _, path := range []string{root, socketDir, bootstrap, guard, worker} {
+		if !safeApexSystemdPath(path) {
+			t.Fatal("invalid diagnostic path")
+		}
+	}
+	if err := exec.Command("sudo", "-n", "true").Run(); err != nil {
+		t.Fatal("sudo is not authenticated")
+	}
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprintf("%x", nonce)
+	socket := filepath.Join(socketDir, "direct-"+id+".sock")
+	listener, err := listenApexSystemdSocket(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	unit := "cad-direct-synthetic-" + id
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "systemd-run", "--system", "--quiet", "--wait", "--collect",
+		"--unit="+unit, "--service-type=exec", "--property=RootDirectory="+root,
+		"--property=DynamicUser=yes", "--property=PrivateNetwork=yes", "--property=PrivateDevices=yes",
+		"--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=NoNewPrivileges=yes",
+		"--property=CapabilityBoundingSet=", "--property=AmbientCapabilities=", "--property=RestrictNamespaces=yes",
+		"--property=RestrictAddressFamilies=AF_UNIX AF_INET", "--property=SystemCallArchitectures=native",
+		"--property=ProtectControlGroups=yes", "--property=RestrictSUIDSGID=yes", "--property=LockPersonality=yes",
+		"--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register pidfd_getfd ptrace process_vm_readv process_vm_writev",
+		"--property=SystemCallErrorNumber=EPERM", "--property=ProtectProc=invisible", "--property=ProcSubset=pid",
+		"--property=TemporaryFileSystem=/run:rw,nosuid,nodev,noexec,size=512M,mode=0755 /run/ctrlaltdek:rw,nosuid,nodev,noexec,size=64M,mode=0777",
+		"--property=BindReadOnlyPaths="+socket+":/run/ctrlaltdek/supervisor.sock "+bootstrap+":/opt/ctrlaltdek/apex-bootstrap "+guard+":/opt/ctrlaltdek/adapter-exec-guard "+worker+":/opt/ctrlaltdek/provider-adapter",
+		"--property=MemoryMax=2G", "--property=MemorySwapMax=0", "--property=CPUQuota=100%", "--property=TasksMax=128",
+		"--property=LimitCORE=0", "--property=LimitNOFILE=4096", "--property=RuntimeMaxSec=55s",
+		"--property=TimeoutStopSec=5s", "--property=KillMode=control-group",
+		"/opt/ctrlaltdek/apex-bootstrap", strconv.Itoa(os.Getpid()), strconv.Itoa(os.Geteuid()), "55", "--managed-inprocess")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if out, err := exec.CommandContext(stopCtx, "sudo", "-n", "systemctl", "stop", unit).CombinedOutput(); err != nil {
+			t.Errorf("cannot stop synthetic unit: %v: %s", err, out)
+		}
+		_ = cmd.Wait()
+	}()
+	conn, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peer *unix.Ucred
+	var peerErr error
+	if err := raw.Control(func(fd uintptr) {
+		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil || peerErr != nil || peer == nil || peer.Pid <= 1 || peer.Uid == 0 || peer.Uid == uint32(os.Geteuid()) {
+		t.Fatal("synthetic worker peer unavailable")
+	}
+	info, err := os.Stat(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("synthetic adapter identity unavailable")
+	}
+	expected := fmt.Sprintf("%d:%d", stat.Dev, stat.Ino)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		actual, _ := exec.CommandContext(ctx, "sudo", "-n", "stat", "-Lc", "%d:%i", "/proc/"+strconv.Itoa(int(peer.Pid))+"/exe").Output()
+		if strings.TrimSpace(string(actual)) == expected {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("guarded adapter did not start")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	properties, err := exec.CommandContext(ctx, "systemctl", "--system", "--no-pager", "--all", "show", unit,
+		"--property=MainPID,PrivateNetwork,RestrictAddressFamilies").Output()
+	if err != nil {
+		t.Fatal("synthetic unit properties unavailable")
+	}
+	p, err := parseApexSystemdProperties(string(properties), "MainPID", "PrivateNetwork", "RestrictAddressFamilies")
+	if err != nil || p["MainPID"] != strconv.Itoa(int(peer.Pid)) || p["PrivateNetwork"] != "yes" ||
+		!validApexAddressFamilies(p["RestrictAddressFamilies"], true) {
+		t.Fatal("synthetic unit isolation properties mismatch")
+	}
+	status, err := exec.CommandContext(ctx, "sudo", "-n", "cat", "/proc/"+strconv.Itoa(int(peer.Pid))+"/status").Output()
+	if err != nil || !strings.Contains(string(status), "NoNewPrivs:\t1\n") ||
+		!strings.Contains(string(status), "Seccomp:\t2\n") {
+		t.Fatal("synthetic adapter seccomp status unavailable")
+	}
+	adapter, credentials, log := syntheticBroker(t)
+	proxy := syntheticRejectingProxy(t)
+	var peers [3]net.Conn
+	var files [3]*os.File
+	for i := range peers {
+		peers[i], files[i], err = adapterprotocol.NewPrivateSocketPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peers[i].Close()
+		defer files[i].Close()
+	}
+	if err := adapterprotocol.SendCapabilities(ctx, conn, files); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		_ = file.Close()
+	}
+	response, err := adapter.ExchangeWithManagedEgress(ctx, syntheticPrompt, peers[0], peers[1], peers[2], credentials, proxy)
+	logSyntheticSupervisorStatus(t, conn)
+	if err == nil && response.Outcome == adapterprotocol.OutcomeCompleted {
+		t.Fatal("synthetic rejecting broker unexpectedly completed inference")
+	}
+	if err != nil && !errors.Is(err, adapterprotocol.ErrOutcomeUnknown) {
+		t.Fatalf("synthetic exchange failed: %v", err)
+	}
+	checkSyntheticAudit(t, log)
 }
 func (emptyApexItems) Snapshot() ([]source.Descriptor, []source.State, map[string][]source.Item) {
 	return nil, nil, nil
@@ -346,7 +493,7 @@ func TestApexSystemdManagedSyntheticRuntime(t *testing.T) {
 	if runtime.GOARCH != "amd64" || os.Geteuid() == 0 {
 		t.Fatal("an unprivileged Linux AMD64 operator is required")
 	}
-	manifest, err := readManagedManifest(os.Getenv("CAD_APEX_MANIFEST"), os.Getenv("CAD_APEX_MANIFEST_SHA256"))
+	manifest, err := ReadApexManifest(os.Getenv("CAD_APEX_MANIFEST"), os.Getenv("CAD_APEX_MANIFEST_SHA256"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,4 +604,226 @@ func TestApexSystemdManagedSyntheticRuntime(t *testing.T) {
 	}
 	checkSyntheticAudit(t, log)
 	t.Log("synthetic disconnected broker/runtime lifecycle only; no provider inference")
+}
+
+func syntheticManagedLifecycle(t *testing.T) *ApexManagedLifecycle {
+	t.Helper()
+	if os.Getenv("CAD_APEX_MANAGER_SYNTHETIC") != "1" {
+		t.Skip("requires separately approved disconnected Apex target")
+	}
+	if runtime.GOARCH != "amd64" || os.Geteuid() == 0 {
+		t.Fatal("an unprivileged Linux AMD64 operator is required")
+	}
+	manifest, err := ReadApexManifest(os.Getenv("CAD_APEX_MANIFEST"), os.Getenv("CAD_APEX_MANIFEST_SHA256"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateManagedManifest(manifest, os.Getenv("CAD_APEX_BOOTSTRAP_SHA256"),
+		os.Getenv("CAD_APEX_SUPERVISOR_SHA256"), os.Getenv("CAD_APEX_ADAPTER_SHA256")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSyntheticGuard(manifest); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ApexSystemdConfig{SystemdRun: os.Getenv("CAD_APEX_SYSTEMD_RUN"), Systemctl: os.Getenv("CAD_APEX_SYSTEMCTL"),
+		SocketDir: os.Getenv("CAD_APEX_SOCKET_DIR"), Root: os.Getenv("CAD_APEX_ROOT"),
+		Manifest: manifest, Limits: Limits{MemoryBytes: 2 << 30, CPUQuotaUS: 100000, CPUPeriodUS: 100000, PIDs: 128},
+		Runtime: 55 * time.Second, ManagedLoopback: true, InProcess: os.Getenv("CAD_APEX_INPROCESS") == "1"}
+	if cfg.InProcess {
+		if err := validateApexInProcessManifest(manifest); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, file := range manifest {
+			if file.Path == apexAdapterGuard && file.Executable && file.SHA256 == os.Getenv("CAD_APEX_ADAPTER_GUARD_SHA256") {
+				found = true
+			}
+		}
+		if !found || len(os.Getenv("CAD_APEX_ADAPTER_GUARD_SHA256")) != 64 {
+			t.Fatal("synthetic adapter guard is not pinned")
+		}
+	}
+	lifecycle, err := NewApexManagedLifecycle(cfg, os.Getenv("CAD_APEX_MANAGER_SOCKET"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lifecycle
+}
+
+func TestApexPrivilegedManagerSyntheticCancellation(t *testing.T) {
+	lifecycle := syntheticManagedLifecycle(t)
+	bounded, end := context.WithTimeout(t.Context(), 65*time.Second)
+	defer end()
+	ctx, cancel := context.WithCancel(bounded)
+	defer cancel()
+	entered := false
+	err := lifecycle.run(ctx, func(ctx context.Context, _ *net.UnixConn) error {
+		entered = true
+		cancel()
+		return ctx.Err()
+	})
+	if !entered || !errors.Is(err, context.Canceled) || err.Error() != context.Canceled.Error() {
+		t.Fatalf("canceled lifecycle or cleanup failed: entered=%v error=%v", entered, err)
+	}
+}
+
+func TestApexPrivilegedManagerSyntheticStartManagerLoss(t *testing.T) {
+	if os.Getenv("CAD_APEX_MANAGER_LOSS") != "1" {
+		t.Skip("requires separately approved synthetic manager-loss test")
+	}
+	lifecycle := syntheticManagedLifecycle(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	defer cancel()
+	entered := false
+	err := lifecycle.run(ctx, func(context.Context, *net.UnixConn) error {
+		entered = true
+		return nil
+	})
+	if entered || !errors.Is(err, ErrApexStartUnknown) {
+		t.Fatalf("manager loss did not fail closed: entered=%v error=%v", entered, err)
+	}
+	t.Logf("manager loss produced unknown startup outcome: %v", err)
+}
+
+func TestApexPrivilegedManagerSyntheticCleanupManagerLoss(t *testing.T) {
+	if os.Getenv("CAD_APEX_MANAGER_LOSS") != "1" {
+		t.Skip("requires separately approved synthetic manager-loss test")
+	}
+	lifecycle := syntheticManagedLifecycle(t)
+	marker := filepath.Join(os.Getenv("CAD_APEX_SOCKET_DIR"), "post-start-fault")
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	defer cancel()
+	entered := false
+	err := lifecycle.run(ctx, func(context.Context, *net.UnixConn) error {
+		entered = true
+		return os.WriteFile(marker, []byte("synthetic"), 0600)
+	})
+	if removeErr := os.Remove(marker); removeErr != nil {
+		t.Fatalf("remove synthetic marker: %v", removeErr)
+	}
+	if !entered || (err != nil && !errors.Is(err, ErrApexStartUnknown)) {
+		t.Fatalf("manager loss cleanup outcome invalid: entered=%v error=%v", entered, err)
+	}
+	t.Logf("manager loss cleanup outcome: %v", err)
+}
+
+func TestApexPrivilegedManagerSyntheticEvidence(t *testing.T) {
+	if os.Getenv("CAD_APEX_EVIDENCE_HOLD") != "1" {
+		t.Skip("requires separately approved process-evidence test")
+	}
+	nonce := os.Getenv("CAD_APEX_EVIDENCE_NONCE")
+	if nonce == "" || strings.Trim(nonce, "0123456789") != "" {
+		t.Fatal("synthetic evidence nonce unavailable")
+	}
+	lifecycle := syntheticManagedLifecycle(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	defer cancel()
+	err := lifecycle.run(ctx, func(ctx context.Context, control *net.UnixConn) error {
+		raw, err := control.SyscallConn()
+		if err != nil {
+			return err
+		}
+		var peer *unix.Ucred
+		var peerErr error
+		if err := raw.Control(func(fd uintptr) {
+			peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		}); err != nil || peerErr != nil || peer == nil || peer.Pid <= 1 {
+			return errors.New("synthetic process identity unavailable")
+		}
+		fmt.Printf("CAD_SYNTHETIC_EVIDENCE_PID=%s %d\n", nonce, peer.Pid)
+		select {
+		case <-time.After(25 * time.Second):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatalf("synthetic evidence lifecycle or cleanup failed: %v", err)
+	}
+}
+
+// This opt-in process intentionally exits without running Go defers.
+func TestApexPrivilegedManagerSyntheticBrokerLoss(t *testing.T) {
+	if os.Getenv("CAD_APEX_BROKER_LOSS") != "1" {
+		t.Skip("requires separately approved broker-loss test")
+	}
+	nonce := os.Getenv("CAD_APEX_LOSS_NONCE")
+	if nonce == "" || strings.Trim(nonce, "0123456789") != "" {
+		t.Fatal("synthetic broker-loss nonce unavailable")
+	}
+	lifecycle := syntheticManagedLifecycle(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	defer cancel()
+	err := lifecycle.run(ctx, func(_ context.Context, control *net.UnixConn) error {
+		raw, err := control.SyscallConn()
+		if err != nil {
+			return err
+		}
+		var peer *unix.Ucred
+		var peerErr error
+		if err := raw.Control(func(fd uintptr) {
+			peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		}); err != nil || peerErr != nil || peer == nil || peer.Pid <= 1 {
+			return errors.New("synthetic process identity unavailable")
+		}
+		membership, err := readApexProc(fmt.Sprintf("/proc/%d/cgroup", peer.Pid))
+		if err != nil {
+			return err
+		}
+		path, err := parseApexCgroup(membership)
+		if err != nil || !strings.HasPrefix(path, "/system.slice/") {
+			return errors.New("synthetic cgroup unavailable")
+		}
+		name := strings.TrimPrefix(path, "/system.slice/")
+		if ValidateApexManagerControl(name, []string{"--system", "--no-ask-password", "--no-pager", "stop", name}) != nil {
+			return errors.New("synthetic unit identity unavailable")
+		}
+		fmt.Printf("CAD_SYNTHETIC_ABANDONED_UNIT=%s %s\n", nonce, name)
+		os.Exit(42)
+		return nil
+	})
+	t.Fatalf("synthetic broker unexpectedly survived: %v", err)
+}
+
+func TestApexPrivilegedManagerSyntheticRuntime(t *testing.T) {
+	lifecycle := syntheticManagedLifecycle(t)
+	adapter, credentials, log := syntheticBroker(t)
+	proxy := syntheticRejectingProxy(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	defer cancel()
+	var err error
+	err = lifecycle.run(ctx, func(ctx context.Context, control *net.UnixConn) error {
+		var peers [3]net.Conn
+		var files [3]*os.File
+		for i := range peers {
+			peers[i], files[i], err = adapterprotocol.NewPrivateSocketPair()
+			if err != nil {
+				return err
+			}
+			defer peers[i].Close()
+			defer files[i].Close()
+		}
+		if err := adapterprotocol.SendCapabilities(ctx, control, files); err != nil {
+			return err
+		}
+		for _, file := range files {
+			if err := file.Close(); err != nil {
+				return err
+			}
+		}
+		response, err := adapter.ExchangeWithManagedEgress(ctx, syntheticPrompt, peers[0], peers[1], peers[2], credentials, proxy)
+		logSyntheticSupervisorStatus(t, control)
+		if err == nil && response.Outcome == adapterprotocol.OutcomeCompleted {
+			return errors.New("unexpected completed synthetic provider turn")
+		}
+		if err != nil && !errors.Is(err, adapterprotocol.ErrOutcomeUnknown) {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("managed synthetic runtime or cleanup failed: %v", err)
+	}
+	checkSyntheticAudit(t, log)
 }

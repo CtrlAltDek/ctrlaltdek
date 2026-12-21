@@ -24,6 +24,7 @@ func (l *forbiddenApexLifecycle) RunWithSupervisor(context.Context, func(context
 
 func TestCopilotAutoExplicitBindingCannotEnableRuntime(t *testing.T) {
 	h := newLiveHarness(t)
+	h.app.Cfg.ApexTrial = &app.ApexTrialConfig{}
 	lifecycle := &forbiddenApexLifecycle{}
 	launch, err := app.NewTrustedApexLaunch(lifecycle, &copilotauth.Manager{}, &providerproxy.Broker{})
 	if err != nil {
@@ -38,7 +39,9 @@ func TestCopilotAutoExplicitBindingCannotEnableRuntime(t *testing.T) {
 	availability.AddCookie(&http.Cookie{Name: sessionCookie, Value: id})
 	availabilityResult := httptest.NewRecorder()
 	s.ServeHTTP(availabilityResult, availability)
-	if availabilityResult.Code != http.StatusOK || !strings.Contains(availabilityResult.Body.String(), `"available":false`) {
+	if availabilityResult.Code != http.StatusOK || !strings.Contains(availabilityResult.Body.String(), `"available":false`) ||
+		strings.Contains(availabilityResult.Body.String(), `"syntheticOnly"`) ||
+		strings.Contains(availabilityResult.Body.String(), `"trialViewId"`) {
 		t.Fatalf("availability: %d %s", availabilityResult.Code, availabilityResult.Body.String())
 	}
 	req := httptest.NewRequest("POST", "http://localhost:8080"+copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal","viewId":"selected","revision":1}`))

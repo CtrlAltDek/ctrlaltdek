@@ -76,7 +76,8 @@ func TestBoundHandoffRechecksAuthorityAndGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if token, _, err := client.Get("github.com", "initial"); err != nil || token != "access-one" {
+	if token, expiry, err := client.Get("github.com", "initial"); err != nil ||
+		token != "access-one" || expiry.UnixMilli() != now.Add(8*time.Hour).UnixMilli() {
 		t.Fatal("authorized generation was not delivered")
 	}
 	if token, _, err := client.Get("github.com", "refresh"); err == nil || token != "" {
@@ -84,6 +85,54 @@ func TestBoundHandoffRechecksAuthorityAndGeneration(t *testing.T) {
 	}
 	if <-done == nil || attempts != 2 {
 		t.Fatal("per-delivery denial was not observed")
+	}
+}
+
+func TestBoundHandoffCapsLongCredentialLifetime(t *testing.T) {
+	manager, provider, _, now := setup(t)
+	*now = time.Now().UTC()
+	provider.modify = func(tokens *Tokens) { tokens.Expires = now.Add(30 * 24 * time.Hour) }
+	if err := manager.Acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	generation, _, err := manager.Prepare(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := adapterprotocol.Request{Version: adapterprotocol.Version, RequestID: "request-12345678",
+		ProfileID: manager.binding.Profile, ProcessorID: "processor-123", CredentialGeneration: generation,
+		DeadlineUnixMS: time.Now().Add(time.Minute).UnixMilli(), ModelPolicy: adapterprotocol.ModelFixed,
+		ModelID: "synthetic", UnknownProcessorPolicy: adapterprotocol.DenyUnknownProcessor,
+		PayloadJSON: `{}`, MaxOutputBytes: 16}
+	broker, peer := net.Pipe()
+	done := make(chan error, 1)
+	var authorizedExpiry int64
+	go func() {
+		done <- ServeBoundHandoff(t.Context(), broker, req, manager,
+			func(context.Context, adapterprotocol.CredentialAttempt) (CredentialSendGuard, error) {
+				return func(_ context.Context, attempt adapterprotocol.CredentialAttempt, release func() error) error {
+					authorizedExpiry = attempt.ExpiresUnixMS
+					return release()
+				}, nil
+			})
+	}()
+	client, err := adapterprotocol.NewCredentialClient(t.Context(), peer, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, expiry, err := client.Get("github.com", "initial")
+	if err != nil || token != "access-one" || expiry.Before(now.Add(22*time.Hour)) ||
+		expiry.After(now.Add(24*time.Hour)) || expiry.After(now.Add(30*24*time.Hour)) {
+		t.Fatalf("long-lived credential handoff failed or extended expiry: expiry=%v err=%v", expiry, err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if authorizedExpiry != expiry.UnixMilli() {
+		t.Fatal("authorized and delivered expiries differ")
 	}
 }
 

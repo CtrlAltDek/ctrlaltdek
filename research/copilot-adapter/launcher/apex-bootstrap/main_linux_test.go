@@ -31,8 +31,13 @@ func TestBootstrapConnectsAsSupervisorPID(t *testing.T) {
 	if os.Getenv("CAD_BOOTSTRAP_CHILD") == "1" {
 		pid, _ := strconv.Atoi(os.Getenv("CAD_MANAGER_PID"))
 		uid, _ := strconv.ParseUint(os.Getenv("CAD_MANAGER_UID"), 10, 32)
-		err := connectAndExec(os.Getenv("CAD_SOCKET"), pid, uint32(uid), func(path string, args, env []string) error {
-			if path != supervisorPath || len(args) != 1 || args[0] != supervisorPath || len(env) != 0 {
+		inProcess := os.Getenv("CAD_INPROCESS") == "1"
+		err := connectAndExecTarget(os.Getenv("CAD_SOCKET"), pid, uint32(uid), inProcess, func(path string, args, env []string) error {
+			valid := path == supervisorPath && len(args) == 1 && args[0] == supervisorPath
+			if inProcess {
+				valid = path == adapterGuardPath && len(args) == 2 && args[0] == adapterGuardPath && args[1] == "--managed-inprocess"
+			}
+			if !valid || len(env) != 0 {
 				return fmt.Errorf("unexpected supervisor invocation")
 			}
 			return unix.Exec(os.Args[0], []string{os.Args[0], "-test.run=^TestBootstrapConnectsAsSupervisorPID$"},
@@ -43,7 +48,13 @@ func TestBootstrapConnectsAsSupervisorPID(t *testing.T) {
 		}
 		return
 	}
-	addr := &net.UnixAddr{Name: fmt.Sprintf("@cad-bootstrap-%d", os.Getpid()), Net: "unix"}
+	for _, mode := range []string{"supervisor", "inprocess"} {
+		t.Run(mode, func(t *testing.T) { testBootstrapExec(t, mode) })
+	}
+}
+
+func testBootstrapExec(t *testing.T, mode string) {
+	addr := &net.UnixAddr{Name: fmt.Sprintf("@cad-bootstrap-%d-%s", os.Getpid(), mode), Net: "unix"}
 	listener, err := net.ListenUnix("unix", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +67,9 @@ func TestBootstrapConnectsAsSupervisorPID(t *testing.T) {
 	cmd.Env = []string{
 		"CAD_BOOTSTRAP_CHILD=1", "CAD_MANAGER_PID=" + strconv.Itoa(os.Getpid()),
 		"CAD_MANAGER_UID=" + strconv.Itoa(os.Geteuid()), "CAD_SOCKET=" + addr.Name,
+	}
+	if mode == "inprocess" {
+		cmd.Env = append(cmd.Env, "CAD_INPROCESS=1")
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

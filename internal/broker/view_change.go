@@ -27,11 +27,13 @@ var ErrViewOutcomeUnknown = errors.New("view mutation outcome unknown; consumed 
 type modelReceipt struct {
 	RequestID, GrantID, Workspace, Profile, Result, TermsDigest string
 	SelectedSnapshot                                            *view.View
+	SelectedSource                                              *SourceInfo
 	ExpiresAt                                                   time.Time
 }
 
 type ViewPatchProposal struct {
 	ID, ModelRequestID, GrantID, Digest, PolicyDigest, TermsDigest string
+	SelectedSourceID                                               string `json:"selectedSourceId,omitempty"`
 	SelectedSnapshotDigest                                         string
 	Patch                                                          view.PatchRequest
 	Operator                                                       Binding
@@ -200,14 +202,19 @@ func (b *Broker) viewSourceDescriptors(selected *view.View) ([]source.Descriptor
 	return descriptors, nil
 }
 
-func (b *Broker) viewSourceScopeLocked(descriptors []source.Descriptor, grantID string) bool {
+func (b *Broker) viewSourceScopeLocked(descriptors []source.Descriptor, grantID, selectedSourceID string) bool {
 	g := b.transfers[grantID]
 	if g == nil {
 		return false
 	}
+	if selectedSourceID != "" {
+		if _, ok := b.selectedPublicSourceLocked(selectedSourceID); !ok {
+			return false
+		}
+	}
 	for _, desc := range descriptors {
 		c := b.conns[desc.ConnectionID]
-		if desc.Simulated || !contains(g.Terms.Scope.Sources, desc.ID) ||
+		if desc.Simulated || !g.Terms.Scope.SelectedViewOnly && !contains(g.Terms.Scope.Sources, desc.ID) ||
 			source.ClassificationRank(desc.Classification) > source.ClassificationRank(g.Terms.Scope.Ceiling) ||
 			c == nil || c.Simulated || c.Mode != ModeReadOnly || c.Provider != desc.Provider {
 			return false
@@ -217,6 +224,24 @@ func (b *Broker) viewSourceScopeLocked(descriptors []source.Descriptor, grantID 
 }
 
 type scopedViewSources map[string]struct{}
+
+func permittedViewSources(scope TransferScope, selected *view.View, selectedSourceID string) scopedViewSources {
+	sources := make(scopedViewSources, len(scope.Sources))
+	for _, id := range scope.Sources {
+		sources[id] = struct{}{}
+	}
+	if scope.SelectedViewOnly && selected != nil {
+		for _, column := range selected.Columns {
+			for _, id := range column.SourceIDs {
+				sources[id] = struct{}{}
+			}
+		}
+	}
+	if scope.SelectedPublicSourceMetadata && selectedSourceID != "" {
+		sources[selectedSourceID] = struct{}{}
+	}
+	return sources
+}
 
 func (s scopedViewSources) Known(id string) bool {
 	_, ok := s[id]
@@ -241,10 +266,11 @@ func (o LiveViewOperator) SelectedMessage(ctx context.Context, requestID, worksp
 		b.mu.Unlock()
 		return "", false, ErrTransferDenied
 	}
-	sources := make(scopedViewSources, len(grant.Terms.Scope.Sources))
-	for _, id := range grant.Terms.Scope.Sources {
-		sources[id] = struct{}{}
+	selectedSourceID := ""
+	if receipt.SelectedSource != nil {
+		selectedSourceID = receipt.SelectedSource.ID
 	}
+	sources := permittedViewSources(grant.Terms.Scope, receipt.SelectedSnapshot, selectedSourceID)
 	message, patch, err := modeloutput.Decode([]byte(receipt.Result), workspace, receipt.SelectedSnapshot, sources, b.now())
 	p := ViewPatchProposal{GrantID: receipt.GrantID, Operator: b.operator, PolicyDigest: b.transferPolicyDigest(),
 		TermsDigest: receipt.TermsDigest, ExpiresAt: receipt.ExpiresAt,
@@ -269,7 +295,7 @@ func (o LiveViewOperator) SelectedMessage(ctx context.Context, requestID, worksp
 	retained, ok := b.modelReceipts[requestID]
 	_, consumed = b.viewClaims[requestID]
 	if ctx.Err() != nil || !ok || consumed || retained != receipt ||
-		!b.viewAuthorityLocked(p) || !b.viewSourceScopeLocked(descriptors, p.GrantID) {
+		!b.viewAuthorityLocked(p) || !b.viewSourceScopeLocked(descriptors, p.GrantID, selectedSourceID) {
 		return "", false, ErrTransferDenied
 	}
 	return message, patch != nil, nil
@@ -302,19 +328,32 @@ func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, vie
 		b.mu.Unlock()
 		return ViewPatchProposal{}, ErrTransferDenied
 	}
-	sources := make(scopedViewSources, len(grant.Terms.Scope.Sources))
-	for _, id := range grant.Terms.Scope.Sources {
-		sources[id] = struct{}{}
+	selectedSourceID := ""
+	if receipt.SelectedSource != nil {
+		if _, allowed := b.selectedPublicSourceLocked(receipt.SelectedSource.ID); !allowed {
+			b.mu.Unlock()
+			return ViewPatchProposal{}, ErrTransferDenied
+		}
+		selectedSourceID = receipt.SelectedSource.ID
 	}
+	sources := permittedViewSources(grant.Terms.Scope, receipt.SelectedSnapshot, selectedSourceID)
 	_, patch, err := modeloutput.Decode([]byte(receipt.Result), workspace, receipt.SelectedSnapshot, sources, b.now())
 	if err != nil || patch == nil {
 		b.mu.Unlock()
 		return ViewPatchProposal{}, ErrTransferDenied
 	}
-	for _, op := range patch.Ops {
-		if op.Op != "setTitle" {
+	if selectedSourceID != "" {
+		if len(patch.Ops) != 1 || patch.Ops[0].Op != "addColumn" || patch.Ops[0].Column == nil ||
+			len(patch.Ops[0].Column.SourceIDs) != 1 || patch.Ops[0].Column.SourceIDs[0] != selectedSourceID {
 			b.mu.Unlock()
 			return ViewPatchProposal{}, ErrTransferDenied
+		}
+	} else {
+		for _, op := range patch.Ops {
+			if op.Op != "setTitle" {
+				b.mu.Unlock()
+				return ViewPatchProposal{}, ErrTransferDenied
+			}
 		}
 	}
 	id, err := newAdapterRequestID(rand.Reader)
@@ -323,8 +362,9 @@ func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, vie
 		return ViewPatchProposal{}, ErrTransferDenied
 	}
 	p := ViewPatchProposal{ID: id, ModelRequestID: requestID, GrantID: receipt.GrantID,
-		Patch:    *patch,
-		Operator: b.operator, PolicyDigest: b.transferPolicyDigest(), TermsDigest: receipt.TermsDigest,
+		Patch:            *patch,
+		SelectedSourceID: selectedSourceID,
+		Operator:         b.operator, PolicyDigest: b.transferPolicyDigest(), TermsDigest: receipt.TermsDigest,
 		SelectedSnapshotDigest: digest("selected-view", receipt.SelectedSnapshot),
 		RequiredHooks:          b.hooks.RequiredFor(ViewPatchOp, b.org.RequireHooks[ViewPatchOp]), ExpiresAt: receipt.ExpiresAt}
 	allowed := b.viewAuthorityLocked(p)
@@ -350,7 +390,7 @@ func (o LiveViewOperator) Propose(ctx context.Context, requestID, workspace, vie
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if ctx.Err() != nil || !b.viewAuthorityLocked(p) || !b.viewSourceScopeLocked(descriptors, p.GrantID) {
+	if ctx.Err() != nil || !b.viewAuthorityLocked(p) || !b.viewSourceScopeLocked(descriptors, p.GrantID, p.SelectedSourceID) {
 		return ViewPatchProposal{}, ErrTransferDenied
 	}
 	for _, existing := range b.viewProposals {
@@ -422,7 +462,7 @@ func (o LiveViewOperator) Decide(ctx context.Context, decision ViewPatchDecision
 		}
 		defer b.mu.Unlock()
 		if ctx.Err() != nil || !b.viewAuthorityLocked(p) || digest("selected-view", base) != p.SelectedSnapshotDigest ||
-			!b.viewSourceScopeLocked(descriptors, p.GrantID) {
+			!b.viewSourceScopeLocked(descriptors, p.GrantID, p.SelectedSourceID) {
 			return ErrTransferDenied
 		}
 		if _, consumed := b.viewClaims[p.ModelRequestID]; consumed {

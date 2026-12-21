@@ -26,15 +26,32 @@ func (b copilotAutoBinding) availability(a *app.App) copilotAutoAvailability {
 	if b.launch != nil {
 		launch = *b.launch
 	}
-	available, reason := a.ApexSelectedAvailability(launch)
-	return copilotAutoAvailability{Available: available, Reason: reason}
+	available, reason := a.ApexAvailability(launch)
+	result := copilotAutoAvailability{Available: available, Reason: reason}
+	if a != nil && a.Cfg.ApexTrial != nil {
+		result.Experimental = true
+	}
+	if available && a != nil && a.Broker != nil {
+		result.PublicSources = a.Broker.CopilotAutoPublicSources()
+	}
+	return result
 }
 
 func (b copilotAutoBinding) run(ctx context.Context, a *app.App, req copilotAutoRequest) (copilotAutoResult, error) {
 	if b.launch == nil {
 		return copilotAutoResult{}, app.ErrApexLaunchUnavailable
 	}
-	result, err := a.RunApexSelected(ctx, *b.launch, req.Prompt, req.Workspace, req.ViewID, req.Revision)
+	if req.ViewID == "" {
+		message, err := a.RunApexPrompt(ctx, *b.launch, req.Prompt, req.Workspace)
+		return copilotAutoResult{Message: message}, err
+	}
+	var result app.ApexSelectedResult
+	var err error
+	if req.SourceID == "" {
+		result, err = a.RunApexSelected(ctx, *b.launch, req.Prompt, req.Workspace, req.ViewID, req.Revision)
+	} else {
+		result, err = a.RunApexSelectedSource(ctx, *b.launch, req.Prompt, req.Workspace, req.ViewID, req.Revision, req.SourceID)
+	}
 	if err != nil {
 		return copilotAutoResult{}, err
 	}

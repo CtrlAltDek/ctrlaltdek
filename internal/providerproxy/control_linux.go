@@ -99,6 +99,9 @@ func (b *Broker) ServeControl(ctx context.Context, control *net.UnixConn, report
 				}
 			}
 			<-pending
+			if errors.Is(err, ErrDestinationDenied) {
+				err = classifyDeniedDestination(destination)
+			}
 			report(err)
 		}(string(raw))
 	}
@@ -150,6 +153,37 @@ func NewControlClient(control *net.UnixConn) (*ControlClient, error) {
 
 func (c *ControlClient) Close() error {
 	return c.control.Close()
+}
+
+// WaitForPeerClose keeps the control capability alive until the broker has
+// observed the adapter response and finished its egress checks.
+func (c *ControlClient) WaitForPeerClose(ctx context.Context) error {
+	if c == nil || c.control == nil || ctx == nil {
+		return ErrTunnelFailed
+	}
+	raw, err := c.control.SyscallConn()
+	if err != nil {
+		return ErrTunnelFailed
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var pollErr error
+		var events int16
+		err := raw.Control(func(fd uintptr) {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+			_, pollErr = unix.Poll(fds, 100)
+			events = fds[0].Revents
+		})
+		if err != nil || (pollErr != nil && !errors.Is(pollErr, unix.EINTR)) ||
+			events&(unix.POLLERR|unix.POLLNVAL) != 0 {
+			return ErrTunnelFailed
+		}
+		if events&(unix.POLLHUP|unix.POLLRDHUP) != 0 {
+			return nil
+		}
+	}
 }
 
 func (c *ControlClient) Dial(ctx context.Context, destination string) (net.Conn, error) {

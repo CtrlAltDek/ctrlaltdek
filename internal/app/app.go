@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
@@ -65,6 +66,11 @@ type Config struct {
 	// or view. It does not configure or enable a runtime.
 	ApexTrial *ApexTrialConfig
 
+	// ApexTrialSetup resolves trusted trial settings after the profile, store
+	// and audit are open, so credential readiness can be checked at startup.
+	// It is mutually exclusive with ApexTrial.
+	ApexTrialSetup func(context.Context, profile.Identity, *store.Store, *audit.Log) (*ApexTrialConfig, error)
+
 	// storageVault replaces key custody in package tests. It is unexported so
 	// no configuration file or flag can reach it.
 	storageVault vault.Vault
@@ -95,6 +101,7 @@ type App struct {
 	Agent        *agent.Runner
 	World        *fixture.World
 	Started      time.Time
+	sourceMu     sync.Mutex
 }
 
 // Workspaces per profile. Workspaces organise views; they are not a security
@@ -102,6 +109,12 @@ type App struct {
 var (
 	FixtureWorkspaces = []string{"personal", "release-team"}
 	LiveWorkspaces    = []string{"personal"}
+)
+
+const (
+	ApexSyntheticSourceID = "apex-synthetic-trial"
+	ApexSyntheticViewID   = "apex-synthetic-trial"
+	apexSyntheticActor    = "system:apex-trial"
 )
 
 // ErrMixedInput reports configuration that mixes fixture and live inputs.
@@ -185,8 +198,11 @@ func (cfg *Config) resolve() error {
 	if cfg.Store == store.Disk && cfg.Dir == "" {
 		return errors.New("disk storage needs a runtime directory")
 	}
-	if cfg.ApexTrial != nil && (cfg.Mode != profile.Live || cfg.Store != store.Disk ||
-		cfg.StorageVault != "os" || !cfg.ApexTrial.Transfer.LiveTrial) {
+	if cfg.ApexTrial != nil && cfg.ApexTrialSetup != nil {
+		return errors.New("Apex trial configuration and setup are mutually exclusive")
+	}
+	if (cfg.ApexTrial != nil || cfg.ApexTrialSetup != nil) && (cfg.Mode != profile.Live || cfg.Store != store.Disk ||
+		cfg.StorageVault != "os" || cfg.ApexTrial != nil && !cfg.ApexTrial.Transfer.LiveTrial) {
 		return errors.New("Apex trial requires a persistent live profile with OS key custody")
 	}
 	return nil
@@ -255,6 +271,24 @@ func (a *App) wire(ctx context.Context) error {
 	if a.Audit, err = audit.Open(a.Store); err != nil {
 		return err
 	}
+	if a.Cfg.ApexTrialSetup != nil {
+		trial, err := a.Cfg.ApexTrialSetup(ctx, a.Profile, a.Store, a.Audit)
+		if err != nil {
+			return fmt.Errorf("Apex trial setup: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("Apex trial setup: %w", err)
+		}
+		if trial == nil || !trial.Transfer.LiveTrial {
+			return errors.New("Apex trial setup returned invalid trial configuration")
+		}
+		a.Cfg.ApexTrial, a.Cfg.ApexTrialSetup = trial, nil
+	}
+	if a.Profile.Mode == profile.Live {
+		if err := a.loadHTTPSources(); err != nil {
+			return err
+		}
+	}
 	var b *broker.Broker
 	readable := func(d source.Descriptor) (bool, string) { return b.ReadAllowed(d) }
 	a.Sched = collect.NewScheduler(a.Hub, readable, func(id string, snap collect.Snapshot) error { return a.Store.PutObservations(id, snap) })
@@ -286,6 +320,23 @@ func (a *App) wire(ctx context.Context) error {
 		a.Hooks = hooks.NewRegistry()
 		if bc.Connections, err = a.registerLive(); err != nil {
 			return err
+		}
+		trialSource, err := a.needsApexSyntheticSource()
+		if err != nil {
+			return err
+		}
+		if trialSource {
+			if _, exists := a.Sched.Descriptor(ApexSyntheticSourceID); exists {
+				return errors.New("Apex synthetic trial source ID is already registered")
+			}
+			a.Sched.Register(source.Descriptor{ID: ApexSyntheticSourceID, Title: "Synthetic trial (local, empty)",
+				Kind: source.KindStatus, Provider: "synthetic-trial", ConnectionID: ApexSyntheticSourceID,
+				Classification: source.Public, Interval: time.Hour},
+				func(context.Context) ([]source.Item, error) { return nil, nil })
+			bc.Connections = append(bc.Connections, broker.Connection{
+				ID: ApexSyntheticSourceID, Provider: "synthetic-trial", Title: "Synthetic trial (local, empty)",
+				Mode: broker.ModeReadOnly, ReadOps: []string{"synthetic.read"},
+			})
 		}
 		bc.Org = broker.OrgPolicy{Version: 1, DenyOperations: []string{}, RequireHooks: map[string][]string{}, Processors: map[string]source.Classification{}}
 	}
@@ -321,7 +372,51 @@ func (a *App) wire(ctx context.Context) error {
 		}
 		a.Agent = agent.NewRunner(agent.Fake{}, a.Views, a.Broker.AgentProposals(), a.Sched, a.Audit)
 	} else {
+		if err := a.seedLiveViews(); err != nil {
+			return err
+		}
+		if a.Cfg.ApexTrial != nil {
+			if err := a.seedApexSyntheticView(); err != nil {
+				return err
+			}
+		}
 		a.Agent = agent.NewDisabledRunner()
+	}
+	return nil
+}
+
+func (a *App) needsApexSyntheticSource() (bool, error) {
+	if a.Cfg.ApexTrial != nil {
+		return true, nil
+	}
+	revisions, err := a.Store.LoadViewRevisions()
+	if err != nil {
+		return false, err
+	}
+	for _, revision := range revisions {
+		if revision.Workspace == "personal" && revision.ViewID == ApexSyntheticViewID &&
+			revision.Revision == 1 && revision.Actor == apexSyntheticActor {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (a *App) seedApexSyntheticView() error {
+	history, err := a.Views.History("personal", ApexSyntheticViewID)
+	if errors.Is(err, view.ErrNotFound) {
+		_, err = a.Views.Create("personal", apexSyntheticActor, &view.Input{
+			ID: ApexSyntheticViewID, Title: "Synthetic Copilot trial", Lifetime: "persistent",
+			Columns: []view.Column{{ID: "synthetic", Title: "Synthetic trial (local, empty)",
+				Renderer: "status", SourceIDs: []string{ApexSyntheticSourceID}, Width: "normal"}},
+		})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if len(history) == 0 || history[len(history)-1].Revision != 1 || history[len(history)-1].Actor != apexSyntheticActor {
+		return errors.New("Apex synthetic trial view ID is already in use")
 	}
 	return nil
 }
@@ -405,6 +500,73 @@ func (a *App) seedViews() error {
 	return err
 }
 
+func (a *App) seedLiveViews() error {
+	active, all, err := a.Views.List("personal")
+	if err != nil {
+		return err
+	}
+	if len(active) > 0 || len(all) > 0 {
+		return nil
+	}
+	sources, _, _ := a.Sched.Snapshot()
+	groups := []struct {
+		id, title string
+		include   func(source.Descriptor) bool
+	}{
+		{id: "live-overview", title: "Live overview", include: func(source.Descriptor) bool { return true }},
+		{id: "live-status", title: "Service status", include: func(d source.Descriptor) bool { return d.Kind == source.KindStatus }},
+		{id: "live-reading", title: "Reading list", include: func(d source.Descriptor) bool {
+			return d.Kind == source.KindFeed || d.Kind == source.KindAdvisory
+		}},
+		{id: "live-repositories", title: "Repository activity", include: func(d source.Descriptor) bool { return d.Kind == source.KindGit }},
+	}
+	for _, group := range groups {
+		selected := make([]source.Descriptor, 0, len(sources))
+		for _, d := range sources {
+			if group.include(d) {
+				selected = append(selected, d)
+			}
+		}
+		for start := 0; start < len(selected); start += view.MaxColumns {
+			end := min(start+view.MaxColumns, len(selected))
+			batch := selected[start:end]
+			id, title := group.id, group.title
+			if len(selected) > view.MaxColumns {
+				n := start/view.MaxColumns + 1
+				id, title = fmt.Sprintf("%s-%02d", group.id, n), fmt.Sprintf("%s %02d", group.title, n)
+			}
+			columns := make([]view.Column, 0, len(batch))
+			for i, d := range batch {
+				renderer := "feed"
+				switch d.Kind {
+				case source.KindStatus:
+					renderer = "status"
+				case source.KindGit:
+					renderer = "list"
+				}
+				columns = append(columns, view.Column{
+					ID: fmt.Sprintf("source-%02d", i+1), Title: liveColumnTitle(d.Title), Renderer: renderer,
+					SourceIDs: []string{d.ID}, Query: view.Query{Limit: 50, Sort: "newest"}, Width: "normal",
+				})
+			}
+			if _, err := a.Views.Create("personal", "system:live", &view.Input{
+				ID: id, Title: title, Lifetime: "persistent", Columns: columns,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func liveColumnTitle(title string) string {
+	runes := []rune(title)
+	if len(runes) > 48 {
+		return string(runes[:45]) + "..."
+	}
+	return title
+}
+
 // Start runs collectors, the fixture world (fixture profile only) and expiry until ctx ends.
 func (a *App) Start(ctx context.Context) {
 	a.Sched.Run(ctx)
@@ -485,6 +647,8 @@ type Mode struct {
 
 // ModeInfo returns mode details.
 func (a *App) ModeInfo(ctx context.Context) Mode {
+	a.sourceMu.Lock()
+	defer a.sourceMu.Unlock()
 	m := Mode{Fixture: a.Profile.Mode == profile.Fixture, Profile: a.Profile.Mode, ProfileID: a.Profile.Profile, Store: string(a.Cfg.Store),
 		StorageVault: a.StorageVault.Status(ctx), CredVault: a.CredVault.Status(ctx), Version: version.Get(), Started: a.Started,
 		LiveSources: []string{}, LiveOperationsPermitted: false,

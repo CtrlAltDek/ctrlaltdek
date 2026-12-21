@@ -13,7 +13,7 @@ import (
 // capability. The caller must establish isolation, egress and current broker
 // authorization before exposing either channel. Client construction happens
 // only after the request passes the protocol's validation.
-func ServeBoundOne(ctx context.Context, request, credential net.Conn, newClient func() (*copilot.Client, error), report func(string)) error {
+func ServeBoundOne(ctx context.Context, request, credential net.Conn, newClient func() (*copilot.Client, error), report func(string), networkFailure func() string) error {
 	if newClient == nil {
 		closeChannels(request, credential)
 		return errors.New("provider client unavailable")
@@ -23,7 +23,7 @@ func ServeBoundOne(ctx context.Context, request, credential net.Conn, newClient 
 		if err != nil || client == nil {
 			return nil, errors.New("provider client unavailable")
 		}
-		return sdkSessionClient{client: client, report: report}, nil
+		return sdkSessionClient{client: client, report: report, networkFailure: networkFailure}, nil
 	}, false)
 }
 

@@ -32,6 +32,7 @@ type ApexSupervisor struct {
 	group    *os.File
 	limits   Limits
 	digest   string
+	guarded  bool
 	closed   bool
 }
 
@@ -39,6 +40,10 @@ type ApexSupervisor struct {
 // cgroup descriptor must come from trusted configuration, not the supervisor.
 // Check is only a snapshot and cannot prevent subsequent exec or migration.
 func InspectApexSupervisor(pid int, uid uint32, rootPath string, manifest []RootFile, group *os.File, limits Limits) (*ApexSupervisor, error) {
+	return inspectApexExecutable(pid, uid, rootPath, manifest, group, limits, apexSupervisor)
+}
+
+func inspectApexExecutable(pid int, uid uint32, rootPath string, manifest []RootFile, group *os.File, limits Limits, executable string) (*ApexSupervisor, error) {
 	if pid <= 1 || uid == 0 || uid == uint32(os.Geteuid()) || group == nil {
 		return nil, errors.New("dedicated service identity and cgroup are required")
 	}
@@ -50,7 +55,7 @@ func InspectApexSupervisor(pid int, uid uint32, rootPath string, manifest []Root
 	if err != nil {
 		return nil, fmt.Errorf("pin supervisor: %w", err)
 	}
-	s := &ApexSupervisor{pid: pid, uid: uid, pidfd: pidfd, hasPIDFD: true, limits: limits}
+	s := &ApexSupervisor{pid: pid, uid: uid, pidfd: pidfd, hasPIDFD: true, limits: limits, guarded: executable == apexAdapter}
 	fail := func(err error) (*ApexSupervisor, error) {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -71,7 +76,7 @@ func InspectApexSupervisor(pid int, uid uint32, rootPath string, manifest []Root
 	if err := checkMetadata(info, true, false); err != nil {
 		return fail(fmt.Errorf("unsafe root identity: %w", err))
 	}
-	fd, err = unix.Openat2(int(s.root.Fd()), apexSupervisor, &unix.OpenHow{
+	fd, err = unix.Openat2(int(s.root.Fd()), executable, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	})
@@ -80,7 +85,7 @@ func InspectApexSupervisor(pid int, uid uint32, rootPath string, manifest []Root
 	}
 	s.exe = os.NewFile(uintptr(fd), "supervisor-executable")
 	for _, entry := range manifest {
-		if entry.Path == apexSupervisor {
+		if entry.Path == executable {
 			s.digest = entry.SHA256
 			break
 		}
@@ -149,7 +154,55 @@ func (s *ApexSupervisor) Check() error {
 	if err := inspectApexProcess(proc, s.uid, s.pidfd); err != nil {
 		return err
 	}
+	if s.guarded {
+		status, err := readApexProc(filepath.Join(proc, "status"))
+		if err != nil {
+			return err
+		}
+		limits, err := readApexProc(filepath.Join(proc, "limits"))
+		if err != nil {
+			return err
+		}
+		if err := validateApexGuardEvidence(status, limits); err != nil {
+			return err
+		}
+	}
 	return inspectApexIdentity(s.pid, s.pidfd, s.proc, s.root, s.exe, s.group)
+}
+
+// These checks supplement the pinned launch chain; they cannot identify the
+// contents of a seccomp filter by themselves.
+func validateApexGuardEvidence(status, limits string) error {
+	foundFilter := false
+	for _, line := range strings.Split(status, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || key != "Seccomp_filters" {
+			continue
+		}
+		if foundFilter {
+			return errors.New("duplicate seccomp filter evidence")
+		}
+		count, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || count < 2 {
+			return errors.New("execution guard filter evidence unavailable")
+		}
+		foundFilter = true
+	}
+	foundLimit := false
+	for _, line := range strings.Split(limits, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "Max" || fields[1] != "open" || fields[2] != "files" {
+			continue
+		}
+		if foundLimit || len(fields) != 6 || fields[3] != "1024" || fields[4] != "1024" || fields[5] != "files" {
+			return errors.New("execution guard descriptor limit unavailable")
+		}
+		foundLimit = true
+	}
+	if !foundFilter || !foundLimit {
+		return errors.New("execution guard evidence unavailable")
+	}
+	return nil
 }
 
 // Close releases the inspection handles. It does not stop any process.

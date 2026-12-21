@@ -109,7 +109,7 @@ func TestApexCgroupLimitEvidence(t *testing.T) {
 }
 
 func TestApexStatusRequiresAllRestrictions(t *testing.T) {
-	const valid = "Uid:\t1234 1234 1234 1234\nCapInh:\t0000\nCapPrm:\t0000\nCapEff:\t0000\n" +
+	const valid = "Uid:\t1234 1234 1234 1234\nGid:\t1234 1234 1234 1234\nGroups:\t1234\nCapInh:\t0000\nCapPrm:\t0000\nCapEff:\t0000\n" +
 		"CapBnd:\t0000\nCapAmb:\t0000\nNoNewPrivs:\t1\nSeccomp:\t2\n"
 	if err := validateApexStatus(valid, 1234); err != nil {
 		t.Fatal(err)
@@ -118,6 +118,9 @@ func TestApexStatusRequiresAllRestrictions(t *testing.T) {
 		"missing":        strings.Replace(valid, "CapBnd:\t0000\n", "", 1),
 		"duplicate":      valid + "CapEff:\t0\n",
 		"saved uid":      strings.Replace(valid, "1234 1234 1234 1234", "1234 1234 0 1234", 1),
+		"saved gid":      strings.Replace(valid, "Gid:\t1234 1234 1234 1234", "Gid:\t1234 0 1234 1234", 1),
+		"extra group":    strings.Replace(valid, "Groups:\t1234", "Groups:\t1234 27", 1),
+		"missing groups": strings.Replace(valid, "Groups:\t1234\n", "", 1),
 		"capability":     strings.Replace(valid, "CapBnd:\t0000", "CapBnd:\t0001", 1),
 		"invalid mask":   strings.Replace(valid, "CapEff:\t0000", "CapEff:\tzzz", 1),
 		"no new privs":   strings.Replace(valid, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1),
@@ -126,6 +129,72 @@ func TestApexStatusRequiresAllRestrictions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if err := validateApexStatus(status, 1234); err == nil {
 				t.Fatal("unsafe process status accepted")
+			}
+		})
+	}
+}
+
+func TestApexRoutesRequireLoopbackOnly(t *testing.T) {
+	const header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+	const loop4 = "lo 0000007F 00000000 0001 0 0 0 000000FF 0 0 0\n"
+	const reject6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000000 00000000 00200200 lo\n"
+	const loop6 = "00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000000 00000000 80200001 lo\n"
+	if err := validateApexRoutes(header+loop4, reject6+loop6); err != nil {
+		t.Fatal(err)
+	}
+	for name, routes := range map[string][2]string{
+		"missing IPv4":   {"", reject6},
+		"missing IPv6":   {header, ""},
+		"IPv4 external":  {header + strings.Replace(loop4, "lo ", "eth0 ", 1), reject6},
+		"IPv4 default":   {header + strings.Replace(loop4, "0000007F", "00000000", 1), reject6},
+		"IPv4 gateway":   {header + strings.Replace(loop4, "00000000", "0100007F", 1), reject6},
+		"IPv6 external":  {header, strings.Replace(loop6, " lo", " eth0", 1)},
+		"IPv6 default":   {header, strings.Replace(reject6, "00200200", "00000001", 1)},
+		"IPv6 malformed": {header, "bad\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateApexRoutes(routes[0], routes[1]); err == nil {
+				t.Fatal("unsafe or unavailable route evidence accepted")
+			}
+		})
+	}
+}
+
+func TestApexMountsRequireConfinedLayout(t *testing.T) {
+	const valid = `1 0 1:1 /root / ro,nosuid - ext4 /dev/root rw
+2 1 0:1 / /dev ro,nosuid,noexec - tmpfs tmpfs rw
+3 2 0:2 / /dev/pts ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000
+4 2 0:3 / /dev/mqueue ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000
+5 2 0:4 / /dev/hugepages ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000
+6 2 0:5 / /dev/shm rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=16384k
+7 1 0:6 /systemd/inaccessible/dir /home ro,nosuid,nodev,noexec - tmpfs tmpfs rw
+8 1 0:6 /systemd/inaccessible/dir /root ro,nosuid,nodev,noexec - tmpfs tmpfs rw
+9 1 0:7 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=invisible,subset=pid
+10 1 0:8 / /run rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=524288k
+11 10 0:9 / /run/ctrlaltdek rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=65536k
+12 11 0:6 /socket /run/ctrlaltdek/supervisor.sock ro,nosuid,nodev - tmpfs tmpfs rw
+13 1 0:10 / /sys ro,nosuid,nodev,noexec - sysfs sysfs rw
+14 13 0:11 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 rw
+15 1 0:12 / /tmp ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000
+16 1 0:13 / /var/tmp ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000
+`
+	if err := validateApexMounts(valid); err != nil {
+		t.Fatal(err)
+	}
+	for name, mounts := range map[string]string{
+		"host tmp":       strings.Replace(valid, "/ /tmp ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000", "/host /tmp rw,nosuid - ext4 /dev/root rw", 1),
+		"shared shm":     strings.Replace(valid, "rw,size=16384k", "rw", 1),
+		"writable sys":   strings.Replace(valid, "/sys ro,nosuid,nodev,noexec", "/sys rw,nosuid,nodev,noexec", 1),
+		"writable child": strings.Replace(valid, "/sys/fs/cgroup ro,nosuid,nodev,noexec", "/sys/fs/cgroup rw,nosuid,nodev,noexec", 1),
+		"proc visible":   strings.Replace(valid, "hidepid=invisible,subset=pid", "subset=pid", 1),
+		"unbounded run":  strings.Replace(valid, "size=524288k", "size=999999k", 1),
+		"missing mount":  strings.Replace(valid, "16 1 0:13 / /var/tmp ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000\n", "", 1),
+		"duplicate":      valid + "17 1 0:14 / /tmp ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4k,mode=000\n",
+		"unknown":        valid + "17 1 0:14 / /secrets ro,nosuid,nodev,noexec - tmpfs tmpfs rw\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateApexMounts(mounts); err == nil {
+				t.Fatal("unsafe or unavailable mount evidence accepted")
 			}
 		})
 	}
