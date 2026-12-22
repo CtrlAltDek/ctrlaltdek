@@ -215,8 +215,9 @@ identity or production TLS inspection.
   22 December 2026: add (14:57:39) and removal (14:58:22) both appear in the
   audit trail, no egress to the source followed, and re-adding the same ID was
   refused with "source already registered (id)". Not verified live: deletion
-  of stored observations (store is encrypted), and the refusal text does not
-  distinguish a removed ID from a live duplicate. A collection in flight at removal time
+  of stored observations (store is encrypted). The refusal text then did not
+  distinguish a removed ID from a live duplicate; removed IDs now get their own
+  message ("source ID was removed and cannot be reused"), unit-tested only. A collection in flight at removal time
   could briefly re-persist observations (narrow race, mitigated not closed).
 - Status bar "agent calls" read the in-process fake agent's counter, which
   stays 0 on the live path. Changed in the working tree to show the

@@ -296,8 +296,8 @@ func TestBrowserHTTPSourceRemovalIsAuditedPersistentAndNotReusable(t *testing.T)
 			t.Fatal("removed source still has a connection")
 		}
 	}
-	if err := a.AddHTTPSource(e); err == nil {
-		t.Fatal("removed source ID was reused")
+	if err := a.AddHTTPSource(e); err == nil || !strings.Contains(err.Error(), "was removed") {
+		t.Fatalf("removed source ID was reused or refused with the wrong reason: %v", err)
 	}
 	if err := a.RemoveHTTPSource(e.ID); err == nil {
 		t.Fatal("source removed twice")

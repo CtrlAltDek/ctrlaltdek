@@ -134,7 +134,10 @@ func (a *App) AddHTTPSource(e httpsrc.Endpoint) error {
 	if len(a.Cfg.HTTPSources.Sources) >= httpsrc.MaxSources {
 		return schema.Errf("sources", "at most %d sources", httpsrc.MaxSources)
 	}
-	if _, exists := a.Sched.Descriptor(e.ID); exists || a.removedSources[e.ID] {
+	if a.removedSources[e.ID] {
+		return schema.Errf("id", "source ID was removed and cannot be reused; choose a new ID")
+	}
+	if _, exists := a.Sched.Descriptor(e.ID); exists {
 		return schema.Errf("id", "source already registered")
 	}
 	max := int64(e.MaxBytes)
