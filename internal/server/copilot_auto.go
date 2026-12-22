@@ -76,6 +76,7 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 		writeErr(w, http.StatusServiceUnavailable, "Copilot Auto request unavailable or not confirmed; do not retry automatically")
 		return nil
 	}
+	usedBefore, boundBefore := s.app.Broker.TrialSubmissions()
 	result, err := run(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, broker.ErrSelectedQueryUnauthorized) {
@@ -93,7 +94,20 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 			return nil
 		}
 		s.log.Warn("copilot auto request not confirmed", "error", err.Error())
-		writeErr(w, http.StatusServiceUnavailable, "Copilot Auto request unavailable or not confirmed; do not retry automatically")
+		// The broker commits the submission debit before any send, so an
+		// unchanged recorded count proves nothing was released. Any other
+		// state stays unconfirmed; the error text is never exposed.
+		if usedAfter, boundAfter := s.app.Broker.TrialSubmissions(); boundBefore && boundAfter && usedAfter == usedBefore {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"code":  "not_released",
+				"error": "Copilot Auto request was refused before anything was sent; no model submission was recorded.",
+			})
+			return nil
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "outcome_unknown",
+			"error": "Copilot Auto request unavailable or not confirmed; do not retry automatically",
+		})
 		return nil
 	}
 	writeJSON(w, http.StatusOK, result)

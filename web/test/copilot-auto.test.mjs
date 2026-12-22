@@ -176,3 +176,14 @@ test("agent message remains text and retains line breaks", () => {
   const text = elements(card).find((n) => n.attrs.class === "agent-message");
   assert.deepEqual(text.children, [message]);
 });
+
+test("only the broker's not_released code reports that nothing was sent; other failures stay unconfirmed", async () => {
+  const fail = (status, data) => async () => { throw Object.assign(new Error("x"), { status, data }); };
+  const refused = await C.send(fail(503, { code: "not_released" }), "Hello", "personal", null);
+  assert.equal(refused.outcome, "denied");
+  assert.match(refused.message, /before anything was sent/);
+  for (const data of [{ code: "outcome_unknown" }, { code: "other" }, {}]) {
+    assert.equal((await C.send(fail(503, data), "Hello", "personal", null)).outcome, "unconfirmed");
+  }
+  assert.equal((await C.send(fail(500, { code: "not_released" }), "Hello", "personal", null)).outcome, "unconfirmed");
+});

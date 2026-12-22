@@ -226,8 +226,14 @@ identity or production TLS inspection.
 - The worker socket directory under `/run` and the manager units are recreated
   by hand after reboot; they need persistent, reviewed provisioning (tmpfiles
   and unit files) with a preflight that reports the actual refusal reason.
-- Unconfirmed-outcome errors were opaque to the operator; the server now logs
-  the error string, but the UI should offer a safe, non-secret reason class.
+- Unconfirmed-outcome errors were opaque to the operator; the server logs the
+  error string. The 503 now carries a fixed `code`: `not_released` when the
+  broker's recorded submission count did not change (the debit is committed
+  before any send, so nothing was released) and `outcome_unknown` otherwise.
+  The UI says "nothing was sent" only for `not_released`. No error text is
+  exposed, and without a bound trial budget the result is always
+  `outcome_unknown`. Unit-tested at the client and the unknown path; the
+  `not_released` server path is not yet exercised by a test or live.
 - A keyring reset loses sources, the audit chain and the submission ledger
   (this happened on 22 December after the password was not recoverable);
   consider an explicit, audited key backup or recovery path. The CLI now

@@ -66,6 +66,9 @@ export async function send(api, prompt, workspace, view, sourceID = "") {
     if (error?.status === 403 && error?.data?.code === "selected_source_scope") {
       return { outcome: "denied", message: "Selected view or source is outside the current authorized transfer scope. The request was not sent." };
     }
+    if (error?.status === 503 && error?.data?.code === "not_released") {
+      return { outcome: "denied", message: "The request was refused before anything was sent; no model submission was recorded. It is safe to try again once the cause is fixed." };
+    }
     return unknown;
   }
 }

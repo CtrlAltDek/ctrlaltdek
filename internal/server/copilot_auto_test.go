@@ -145,7 +145,7 @@ func TestCopilotAutoResponseHandling(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.err != nil {
-				if len(body) != 1 || strings.Contains(w.Body.String(), "sensitive") || strings.Contains(w.Body.String(), "must not leak") {
+				if len(body) != 2 || string(body["code"]) != `"outcome_unknown"` || strings.Contains(w.Body.String(), "sensitive") || strings.Contains(w.Body.String(), "must not leak") {
 					t.Fatalf("failure leaked details: %s", w.Body.String())
 				}
 			} else if len(body) != 2 || string(body["message"]) != `"`+tc.result.Message+`"` || (tc.result.Proposal == nil) != (string(body["proposal"]) == "null") {
