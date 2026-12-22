@@ -237,9 +237,15 @@ source-bound request on the Apex VM produced:
   purpose (`source_read`, `provider_call`, `model_inference`,
   `model_inference_proxy`), `host:port` and connected peer
   (`internal/egress`), so peers can be matched per connection. That is
-  tested locally, but not yet deployed or captured live; it remains
-  observation, not enforcement, and the gate stays open until a live run
-  shows every peer attributed and none outside policy.
+  tested locally; it remains observation, not enforcement.
+- Second live run with the egress build (one submission): every observed
+  broker peer matched a logged connection. 35.157.26.135 was a `source_read`
+  of `cirriustech.co.uk`; 18.66.171.47 (CloudFront) was a `source_read` of
+  `www.githubstatus.com`; 140.82.114.22 and 4.208.26.200 were
+  `model_inference` to `api.individual.githubcopilot.com` and `api.github.com`.
+  No peer fell outside the approved destinations or registered sources. This
+  is one run of an observation-only mechanism; the gate stays open pending
+  repeated runs and enforcement-level evidence.
 - No token or bearer patterns were found in the journal, runtime and data
   directories, `/tmp`, `/var/log` or capture logs. The scan does not read the
   OS keychain and cannot show absence of other secret formats.
