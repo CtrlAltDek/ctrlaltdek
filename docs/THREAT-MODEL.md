@@ -214,7 +214,7 @@ tools, provider writes or a general-purpose autonomous-agent sandbox.
 
 | Gate retained | Minimum release evidence | Current position |
 |---|---|---|
-| P1 / artifacts and custody | Reviewed official artifact origin, exact SDK/native-runtime hashes and compatibility, license/notices and dependency checks; immutable deployed artifacts with no first-run download/update. OS keychain custody, private encrypted storage and redacted diagnostics; scoped independent review of the implemented trust boundaries, including recovery if shipped | Candidate artifact/dependency/custody checks passed; exact guard reproduction and scoped independent recovery review are complete, including correction of stale-key export. Native runtime terms remain an operator acceptance decision. The live app's Go 1.27.3 build must be replaced with the scanned Go 1.27.5 candidate |
+| P1 / artifacts and custody | Reviewed official artifact origin, exact SDK/native-runtime hashes and compatibility, license/notices and dependency checks; immutable deployed artifacts with no first-run download/update. OS keychain custody, private encrypted storage and redacted diagnostics; scoped independent review of the implemented trust boundaries, including recovery if shipped | Artifact/dependency/custody checks passed; exact guard reproduction and scoped independent recovery review are complete, including correction of stale-key export. The scanned Go 1.27.5 app is deployed and healthy. Native runtime terms remain an operator acceptance decision |
 | P2 / broker authority and data | Current authenticated consent, exact processor/source/projection binding, required checks and revocation; durable debit/audit before send, no automatic retry of unknown outcomes. Strict untrusted result validation and a separate operator decision before a view change. Focused success, denial, race and persistence-failure tests | Focused consent expiry/revocation, revision/hook conflict, concurrent budget/decision, restart, audit-failure and no-duplicate-dispatch tests passed. Failed commits now invalidate counter-based safe-retry claims; confirmed counters are retained as lower bounds |
 | P3 / actual runtime and egress | Non-root, resource-limited confinement before runtime execution; no host credential/control sockets or unauthorized tools. Adapter egress only through the authorized broker path, with enforced destination policy. Test relevant direct IPv4/IPv6, DNS, relay/proxy and file/exec bypasses; independently observe representative startup, inference and failure/cleanup runs | Qualified for the declared Linux x64 policy: actual deployed bootstrap/guard and systemd confinement passed direct IPv4/IPv6, DNS, host-file/socket and shell/loader/memfd execution denials. Broker egress-denial contracts passed. Existing native-library pins and representative live lifecycle evidence are reused, not replaced by the syscall fixture |
 | P4 / bounded failure and operations | Enforced time/CPU/memory/process limits; cancellation, timeout, crash and concurrency cleanup on each declared supported deployment. Restart fails closed when keys/consent are unavailable; documented recovery and re-pairing behavior. No late mutation or unbounded orphaned process | Actual sandbox cancellation, timeout, crash-with-child, concurrent units, PID exhaustion and OOM tests passed with cgroup cleanup. Kernel CPU/memory/PID limits were verified. Existing reboot/unlock and isolated real-keychain restore evidence is retained |
@@ -293,6 +293,18 @@ confirmed the finding resolved. This is a scoped code review, not a penetration
 test or independent certification. Provider opaque-traffic/Auto choices
 remain explicit configuration and operator consent; no extra paid inference
 was needed for qualification.
+
+With explicit operator restart approval, app commit `d4610ed` was atomically
+installed at 23:24:42 UTC. Its SHA-256 is
+`f1f6798c383af6a634b336d272dc93d156b5d8115d0b33df4013e01d7d2672cc`;
+build metadata confirms Go 1.27.5 and the exact clean source commit. The old
+Go 1.27.3 app is retained as `ctrlaltdek.20261222-pre-production-gates` for
+operator rollback, not as an approved release. The service reports active,
+exit status 0, live/non-fixture health, and HTTPS UI status 200 with normal
+certificate verification. Runtime artifacts, encrypted data and existing
+time-bound consent/budget are unchanged. Browser re-pairing after restart
+remains the documented authentication behavior; normal-build inference stays
+disabled and no provider request was made.
 
 Backlog, not additional inference gates: cosmetic pre-existing staticcheck
 capitalization diagnostics and its deliberate private-struct JSON test warning;
