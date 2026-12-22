@@ -384,6 +384,29 @@ then provision the credential again. Until it exists, start the service
 without `--apex-trial-config` (a temporary `/run` drop-in), because trial
 startup requires a ready credential.
 
+Root-key recovery (OS key custody). While the keychain is unlocked, export the
+store root key under a separate recovery passphrase (12 characters or more),
+and keep the file and passphrase apart and offline:
+
+```
+ctrlaltdek vault export-root-key --runtime-dir <runtime-dir> --file /path/new-recovery-file
+```
+
+If the keychain is later lost but the store files survive, restore into a new
+keychain and start the service; it refuses to overwrite an existing root key:
+
+```
+ctrlaltdek vault import-root-key --runtime-dir <runtime-dir> --file /path/recovery-file
+```
+
+Both commands need an interactive terminal (no argv, stdin or environment
+passphrase) and run offline from the service, so they are not recorded in the
+audit chain. The file holds only the store root key, not the Copilot token or
+other credentials, which must be provisioned again. Anyone with the file, the
+passphrase and the store files can read the data. This is covered by unit
+tests only; a restore into a real keychain has not been tried live. Export is
+only useful if done before the keychain is lost.
+
 ### Moving opt-in feeds from earlier builds
 
 Earlier builds accepted `--http-sources` and `--git-repo` in the default fixture runtime. The fixture profile now refuses them. To keep using them:

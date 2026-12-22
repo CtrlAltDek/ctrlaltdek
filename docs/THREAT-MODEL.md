@@ -236,7 +236,10 @@ identity or production TLS inspection.
   `not_released` server path is not yet exercised by a test or live.
 - A keyring reset loses sources, the audit chain and the submission ledger
   (this happened on 22 December after the password was not recoverable);
-  consider an explicit, audited key backup or recovery path. The CLI now
+  an offline passphrase-wrapped root-key export/import
+  (`vault export-root-key` / `import-root-key`, see `docs/RUNNING.md`) now
+  exists; it is unit-tested only, not audited in the chain, and the Apex store
+  created after the 22 December reset has not been exported yet. The CLI now
   prints an actionable locked-keychain hint on stderr/journal; a
   browser-visible "locked" state is still open and would need a deliberate
   degraded listener that serves no data (a fail-closed design decision).

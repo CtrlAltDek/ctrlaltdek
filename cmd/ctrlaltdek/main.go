@@ -373,7 +373,7 @@ func migrateProfile(args []string, w io.Writer) error {
 
 func vaultCommand(args []string, w io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: ctrlaltdek vault init|change-passphrase|rotate-master-key|backup|restore")
+		return errors.New("usage: ctrlaltdek vault init|change-passphrase|rotate-master-key|backup|restore|export-root-key|import-root-key")
 	}
 	switch args[0] {
 	case "init":
@@ -399,6 +399,10 @@ func vaultCommand(args []string, w io.Writer) error {
 		return vaultWithUnlock(args[1:], "rotate-master-key", func(v *vault.Local, _ string) error {
 			return v.RotateMasterKey(context.Background())
 		})
+	case "export-root-key":
+		return rootKeyCommand(args[1:], w, true)
+	case "import-root-key":
+		return rootKeyCommand(args[1:], w, false)
 	case "backup":
 		return vaultBackup(args[1:])
 	case "restore":
@@ -478,6 +482,57 @@ func vaultWithUnlock(args []string, command string, action func(*vault.Local, st
 	clear(passphrase)
 	defer local.Lock()
 	return action(local, dir)
+}
+
+// rootKeyCommand exports or restores the OS-keychain store root key under a
+// recovery passphrase. It needs an interactive terminal and an unlocked
+// keychain, and it is not recorded in the audit chain because it runs offline
+// from the service.
+func rootKeyCommand(args []string, w io.Writer, export bool) error {
+	name := "vault import-root-key"
+	if export {
+		name = "vault export-root-key"
+	}
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	base := fs.String("runtime-dir", "", "runtime base directory (default: platform application-data directory)")
+	file := fs.String("file", "", "recovery file: a new private file to write (export) or an existing file to read (import)")
+	fs.Parse(args)
+	if *file == "" {
+		return fmt.Errorf("%s requires --file", name)
+	}
+	runtimeBase, err := resolveRuntimeBase(*base)
+	if err != nil {
+		return err
+	}
+	id, _, err := openExistingLiveProfile(runtimeBase)
+	if err != nil {
+		return err
+	}
+	pass, err := readTerminalSecret("Recovery passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer clear(pass)
+	if export {
+		confirm, err := readTerminalSecret("Repeat recovery passphrase: ")
+		if err != nil {
+			return err
+		}
+		defer clear(confirm)
+		if subtle.ConstantTimeCompare(pass, confirm) != 1 {
+			return errors.New("recovery passphrases do not match")
+		}
+		if err := store.ExportRootKey(context.Background(), vault.NewOS(), string(id.Profile), pass, *file); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "Wrote the wrapped store root key to %s.\nKeep the file and the passphrase apart and offline. Anyone with both and the store files can read the data. It does not include the Copilot token or other credentials; provision those again after a restore.\n", *file)
+		return err
+	}
+	if err := store.ImportRootKey(context.Background(), vault.NewOS(), string(id.Profile), pass, *file); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, "Restored the store root key into the OS credential store. Start the service and verify the store opens.")
+	return err
 }
 
 func vaultBackup(args []string) error {
