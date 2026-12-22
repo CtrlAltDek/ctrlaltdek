@@ -383,6 +383,13 @@ func (s *Store) PutObservations(sourceID string, snapshot any) error {
 	return err
 }
 
+// DeleteObservations removes the cached snapshot of one source.
+func (s *Store) DeleteObservations(sourceID string) error {
+	key := s.keys[partObs].Blind("obs", sourceID)
+	_, err := s.runtime.Exec(`DELETE FROM observations WHERE key=?`, key)
+	return err
+}
+
 // GetObservations loads a snapshot for one source; found=false if absent.
 func (s *Store) GetObservations(sourceID string, v any) (bool, error) {
 	key := s.keys[partObs].Blind("obs", sourceID)

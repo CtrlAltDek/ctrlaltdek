@@ -205,10 +205,15 @@ identity or production TLS inspection.
 - Approval card read `proposal.SelectedSourceID` while the API emits
   `selectedSourceId`, so it displayed "Selected public source: None". Fixed in
   the working tree (`web/static/assets/view-decisions.js`); not yet deployed.
-- A registered HTTP source cannot be removed from the UI (the test source
-  `inj-title-test` with an injection title is stuck). Needs a reviewed,
-  audited, broker-enforced removal path that also clears its view references
-  and refresh schedule.
+- Browser-registered HTTP sources can now be removed
+  (`POST /v1/admin/http-sources/{id}/remove`, body `approved:true`). The broker
+  commits an audit record and an insert-only `http-source-removed` tombstone,
+  drops the connection and refresh loop, and deletes stored observations.
+  Removal is refused while a view column or pending proposal references the
+  source (delete the view first), and file-configured sources are not
+  removable. A removed ID cannot be re-registered. Covered by unit tests only;
+  not yet deployed or exercised live. A collection in flight at removal time
+  could briefly re-persist observations (narrow race, mitigated not closed).
 - Status bar "agent calls" read the in-process fake agent's counter, which
   stays 0 on the live path. Changed in the working tree to show the
   broker-recorded trial submissions (ledger count, not successful responses)

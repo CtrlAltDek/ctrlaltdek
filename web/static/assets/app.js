@@ -1291,6 +1291,22 @@ function renderGrants() {
   );
 }
 
+function removeSourceButton(d) {
+  return h("button", {
+    type: "button",
+    class: "btn btn-danger btn-sm",
+    onclick: async (ev) => {
+      if (!confirm(`Remove source “${d.title}”? Its audit history is kept and the ID cannot be reused. Views that read it must be changed first.`)) return;
+      ev.target.disabled = true;
+      const r = await guarded(() => api("POST", `/v1/admin/http-sources/${encodeURIComponent(d.id)}/remove`, { approved: true }));
+      if (r) {
+        toast("Source removed.");
+        await loadSnapshot();
+      } else ev.target.disabled = false;
+    },
+  }, `Remove source ${d.id}`);
+}
+
 function renderSourceHealth(descriptor) {
   const health = R.sourceHealth(S.states[descriptor.id]);
   return h(
@@ -1413,6 +1429,7 @@ function renderConnections() {
         h("div", { class: "small muted mono" }, "Write operations: " + ((c.writeOps || []).join(", ") || "none supported")),
         h("div", { class: "small muted mono" }, "Configured destinations: " + ((c.egress || []).join(", ") || "none declared")),
         ...[...S.sources.values()].filter((d) => d.connectionId === c.id).map(renderSourceHealth),
+        ...(S.mode?.fixture || c.provider !== "http" ? [] : [...S.sources.values()].filter((d) => d.connectionId === c.id).map(removeSourceButton)),
       ),
     ),
   );

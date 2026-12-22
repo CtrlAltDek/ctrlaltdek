@@ -265,6 +265,88 @@ func TestBrowserHTTPSourcePersistsWithDisabledConnection(t *testing.T) {
 	}
 }
 
+func TestBrowserHTTPSourceRemovalIsAuditedPersistentAndNotReusable(t *testing.T) {
+	ctx := context.Background()
+	base := filepath.Join(t.TempDir(), "runtime")
+	keys := vault.NewFixture()
+	open := func() *App {
+		t.Helper()
+		a, err := New(ctx, Config{Mode: profile.Live, Store: store.Disk, Dir: base, storageVault: keys})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	a := open()
+	e := httpCfg("gone-source").Sources[0]
+	if err := a.AddHTTPSource(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveHTTPSource("go-blog"); !errors.Is(err, ErrSourceNotRemovable) {
+		t.Fatalf("operator-configured or unknown source removal: %v", err)
+	}
+	if err := a.RemoveHTTPSource(e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.Sched.Descriptor(e.ID); ok {
+		t.Fatal("removed source is still registered")
+	}
+	for _, c := range a.Broker.Connections() {
+		if c.ID == httpsrc.ConnectionID(e.ID) {
+			t.Fatal("removed source still has a connection")
+		}
+	}
+	if err := a.AddHTTPSource(e); err == nil {
+		t.Fatal("removed source ID was reused")
+	}
+	if err := a.RemoveHTTPSource(e.ID); err == nil {
+		t.Fatal("source removed twice")
+	}
+	var removals int
+	for _, r := range a.Audit.List(50) {
+		if r.Kind == "admin.http-source-removed" && r.Registration == e.ID {
+			removals++
+		}
+	}
+	if removals != 1 {
+		t.Fatalf("removal audit records: %d", removals)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = open()
+	defer a.Close()
+	if _, ok := a.Sched.Descriptor(e.ID); ok {
+		t.Fatal("removed source returned after restart")
+	}
+	if err := a.AddHTTPSource(e); err == nil {
+		t.Fatal("removed source ID was reusable after restart")
+	}
+}
+
+func TestBrowserHTTPSourceRemovalRefusedWhileAViewReadsIt(t *testing.T) {
+	ctx := context.Background()
+	a, err := New(ctx, Config{Mode: profile.Live, Store: store.Memory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	e := httpCfg("used-source").Sources[0]
+	if err := a.AddHTTPSource(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Views.Create("personal", "operator", &view.Input{ID: "uses-it", Title: "Uses it", Lifetime: "persistent",
+		Columns: []view.Column{{ID: "c", Title: "C", Renderer: "feed", SourceIDs: []string{e.ID}, Width: "normal"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveHTTPSource(e.ID); !errors.Is(err, ErrSourceReferenced) {
+		t.Fatalf("referenced source removal: %v", err)
+	}
+	if _, ok := a.Sched.Descriptor(e.ID); !ok {
+		t.Fatal("refused removal still unregistered the source")
+	}
+}
+
 func TestBrowserHTTPSourceRejectsUnsafeURLs(t *testing.T) {
 	for _, raw := range []string{"http://example.com/feed", "https://127.0.0.1/feed", "https://example.com/feed?token=secret", "https://user@example.com/feed"} {
 		e := httpCfg("unsafe").Sources[0]

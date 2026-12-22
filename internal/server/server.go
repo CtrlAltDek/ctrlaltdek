@@ -538,6 +538,25 @@ func (s *Server) register() {
 		writeJSON(w, http.StatusCreated, body.Source.Descriptor())
 		return nil
 	})
+	s.handle("POST", "/v1/admin/http-sources/{id}/remove", "admin", "Retire a browser-registered HTTPS source", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			Approved bool `json:"approved"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		if !body.Approved {
+			return schema.Errf("approved", "explicit removal approval is required")
+		}
+		if err := s.app.RemoveHTTPSource(r.PathValue("id")); err != nil {
+			if errors.Is(err, app.ErrSourceNotRemovable) || errors.Is(err, app.ErrSourceReferenced) || errors.Is(err, broker.ErrHTTPSourceInUse) {
+				return schema.Errf("id", "%s", err.Error())
+			}
+			return err
+		}
+		writeJSON(w, 200, map[string]string{"id": r.PathValue("id"), "status": "removed"})
+		return nil
+	})
 	s.handle("POST", "/v1/admin/pairing", "admin", "Issue a single-use pairing token for another browser", sess, func(w http.ResponseWriter, r *http.Request) error {
 		if err := decode(r, &struct{}{}); err != nil {
 			return err

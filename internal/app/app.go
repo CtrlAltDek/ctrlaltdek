@@ -91,17 +91,19 @@ type App struct {
 	StorageVault vault.Vault
 	CredVault    vault.Vault
 	// FixtureVault and World exist only in the fixture profile.
-	FixtureVault *vault.Fixture
-	Hub          *events.Hub
-	Views        *view.Service
-	Sched        *collect.Scheduler
-	Broker       *broker.Broker
-	Hooks        *hooks.Registry
-	Audit        *audit.Log
-	Agent        *agent.Runner
-	World        *fixture.World
-	Started      time.Time
-	sourceMu     sync.Mutex
+	FixtureVault   *vault.Fixture
+	Hub            *events.Hub
+	Views          *view.Service
+	Sched          *collect.Scheduler
+	Broker         *broker.Broker
+	Hooks          *hooks.Registry
+	Audit          *audit.Log
+	Agent          *agent.Runner
+	World          *fixture.World
+	Started        time.Time
+	sourceMu       sync.Mutex
+	browserSources map[string]httpsrc.Endpoint
+	removedSources map[string]bool
 }
 
 // Workspaces per profile. Workspaces organise views; they are not a security

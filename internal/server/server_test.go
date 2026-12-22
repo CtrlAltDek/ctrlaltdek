@@ -85,6 +85,37 @@ func TestHTTPSourceRegistrationRequiresOperatorApproval(t *testing.T) {
 	}
 }
 
+func TestHTTPSourceRemovalRequiresApprovalAndRefusesFileSources(t *testing.T) {
+	h := newHarnessWithConfig(t, app.Config{Mode: profile.Live})
+	body := struct {
+		Approved bool             `json:"approved"`
+		Source   httpsrc.Endpoint `json:"source"`
+	}{true, httpsrc.Endpoint{ID: "feed", Title: "Feed", Kind: "feed", Format: "atom", URL: "https://example.com/feed",
+		IntervalSeconds: 300, Classification: "public", ItemKind: "post"}}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": true}, nil); r.StatusCode != 401 {
+		t.Fatalf("unpaired removal: %d", r.StatusCode)
+	}
+	h.pair()
+	if r := h.do("POST", "/v1/admin/http-sources", body, nil); r.StatusCode != 201 {
+		t.Fatalf("register: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": true}, func(r *http.Request) { r.Header.Del("X-CAD-CSRF") }); r.StatusCode != 403 {
+		t.Fatalf("missing CSRF: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": false}, nil); r.StatusCode != 422 {
+		t.Fatalf("missing approval: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/unknown/remove", map[string]bool{"approved": true}, nil); r.StatusCode != 422 {
+		t.Fatalf("unknown source: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": true}, nil); r.StatusCode != 200 {
+		t.Fatalf("approved removal: %d", r.StatusCode)
+	}
+	if _, ok := h.app.Sched.Descriptor("feed"); ok {
+		t.Fatal("removed source is still registered")
+	}
+}
+
 func (h *harness) do(method, path string, body any, mod func(*http.Request)) *http.Response {
 	h.t.Helper()
 	var rd io.Reader

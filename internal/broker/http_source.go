@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
@@ -49,4 +50,66 @@ func (b *Broker) RegisterHTTPSource(e httpsrc.Endpoint) error {
 	notifyAudit(notify)
 	b.hub.Publish("connections", b.Connections())
 	return nil
+}
+
+type httpSourceRemoval struct {
+	ID            string `json:"id"`
+	PayloadDigest string `json:"payloadDigest"`
+}
+
+// ErrHTTPSourceInUse reports that a pending proposal still selects the source.
+var ErrHTTPSourceInUse = errors.New("a pending view proposal still selects this source")
+
+// RemoveHTTPSource retires a browser-registered source. The removal is an
+// insert-only record committed with its audit evidence before the connection
+// disappears; the registration record stays, and the ID is never reusable.
+func (b *Broker) RemoveHTTPSource(e httpsrc.Endpoint) error {
+	if b.sim {
+		return ErrReadOnly
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	digest := hex.EncodeToString(sha256Sum(raw))
+	connID := httpsrc.ConnectionID(e.ID)
+	b.dispatch.Lock()
+	b.mu.Lock()
+	if b.conns[connID] == nil {
+		b.mu.Unlock()
+		b.dispatch.Unlock()
+		return schema.Errf("id", "source is not registered")
+	}
+	for _, p := range b.viewProposals {
+		if p != nil && p.SelectedSourceID == e.ID && b.now().Before(p.ExpiresAt) {
+			b.mu.Unlock()
+			b.dispatch.Unlock()
+			return ErrHTTPSourceInUse
+		}
+	}
+	r := audit.Record{Kind: "admin.http-source-removed", Actor: b.operator.Principal, Registration: e.ID,
+		ConnectionID: connID, Destination: e.Host(), PayloadDigest: digest}
+	notify, err := b.commitLocked(r, write{slot{"http-source-removed", e.ID}, httpSourceRemoval{ID: e.ID, PayloadDigest: digest}})
+	if err == nil {
+		delete(b.conns, connID)
+		for i, id := range b.connIDs {
+			if id == connID {
+				b.connIDs = append(b.connIDs[:i], b.connIDs[i+1:]...)
+				break
+			}
+		}
+	}
+	b.mu.Unlock()
+	b.dispatch.Unlock()
+	if err != nil {
+		return err
+	}
+	notifyAudit(notify)
+	b.hub.Publish("connections", b.Connections())
+	return nil
+}
+
+func sha256Sum(b []byte) []byte {
+	d := sha256.Sum256(b)
+	return d[:]
 }
