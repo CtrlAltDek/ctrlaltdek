@@ -348,6 +348,17 @@ source-bound request on the Apex VM produced:
   `source_read` for the registered sources) and listed no unmatched peer; the
   only journal hits for tool or shell words were sysstat unit messages; no
   token patterns; the broker-recorded counter read 7. One run, one model.
+- Adapter-side process environment (run 8, 12:41 UTC; status-bar count 8).
+  The sampler caught `provider-adapter` and `apex-bootstrap` at first sight:
+  both had an empty environment (no variable names), no token patterns in it,
+  an unprivileged transient UID, no effective capabilities, no-new-privs set,
+  a seccomp filter (mode 2), working directory `/`, and no open files beyond
+  their cgroup's `cpu.max` (sockets, pipes and `/dev/null` are excluded from
+  the list). Egress matched logged connections again (none unmatched) and the
+  journal and files held no token patterns. Limits: first sight per PID only,
+  at 0.1 s polling; no `copilot` or `node` runtime child process was caught, so
+  its environment is unverified; empty-at-first-sight does not exclude later
+  change; one run.
 - A denial before transfer was observed when the selected view contained a
   live (non-synthetic) column; the broker failed closed and no submission was
   recorded.
