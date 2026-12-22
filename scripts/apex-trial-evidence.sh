@@ -25,6 +25,19 @@ sample-start)
 				cg=$(cat "$p/cgroup" 2>/dev/null | head -1)
 				ns=$(readlink "$p/ns/net" 2>/dev/null)
 				echo "P $now $pid $comm $cg $ns"
+				case "$comm" in
+				provider-adapte | apex-bootstrap | copilot | node)
+					if [ ! -e "$out/.seen-$pid" ]; then
+						: >"$out/.seen-$pid"
+						# Names, counts and flags only; values are never written.
+						names=$(tr '\0' '\n' <"$p/environ" 2>/dev/null | grep -aE '^[A-Za-z_][A-Za-z0-9_]*=' | cut -d= -f1 | sort | tr '\n' ',')
+						hits=$(grep -aEc '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|[Bb]earer [A-Za-z0-9._-]{20,})' "$p/environ" 2>/dev/null)
+						st=$(awk '/^(Uid|NoNewPrivs|Seccomp|CapEff):/ {printf "%s%s ", $1, $2}' "$p/status" 2>/dev/null)
+						fds=$(for f in "$p"/fd/*; do readlink "$f" 2>/dev/null; done | grep -Ev '^(socket:|pipe:|anon_inode:|/dev/null$)' | sort -u | tr '\n' ',')
+						echo "ENV $pid $comm names=[$names] secret-pattern-hits=${hits:-0} status=[$st] cwd=$(readlink "$p/cwd" 2>/dev/null) files=[$fds]" >>"$out/env.log"
+					fi
+					;;
+				esac
 			done >>"$out/procs.log"
 			sleep 0.1
 		done >>"$out/sockets.log"
@@ -41,6 +54,12 @@ sample-stop)
 	host_ns=$(readlink /proc/1/ns/net)
 	awk -v h="$host_ns" '$1=="P" && ($4 ~ /^(ctrlaltdek|copilot|node|apex-|provider-|\(sd-)/ || $5 ~ /ctrlaltdek|run-/) {
 		cls = ($NF==h) ? "host-netns" : "private-netns"; sub(/.*\//, "", $5); print $4, $5, cls}' "$out/procs.log" | sort | uniq -c | sort -rn | head -20
+	echo "== adapter-side process environment (names, flags only; first sight per pid)"
+	if [ -s "$out/env.log" ]; then
+		sed -E 's/^(ENV [0-9]+ [^ ]+) /\1\n  /; s/ (secret-pattern-hits=)/\n  \1/; s/ (status=)/\n  \1/; s/ (cwd=)/\n  \1/; s/ (files=)/\n  \1/' "$out/env.log"
+	else
+		echo "(no adapter-side process caught; the sampler can miss short-lived processes)"
+	fi
 	echo "== resolved addresses of approved destinations"
 	allowed=$(mktemp)
 	python3 - "$cfg" <<'E' | while read -r h; do getent ahosts "$h" | awk '{print $1}'; done | sort -u >"$allowed"
