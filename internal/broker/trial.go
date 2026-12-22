@@ -90,3 +90,14 @@ func (b *Broker) loadTrialBudget(selected *profile.Identity) error {
 	notifyAudit(notify)
 	return nil
 }
+
+// TrialSubmissions reports the broker-recorded live trial submissions. ok is
+// false when no live trial budget is bound.
+func (b *Broker) TrialSubmissions() (used int, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.trial == nil {
+		return 0, false
+	}
+	return b.trial.Submissions, true
+}

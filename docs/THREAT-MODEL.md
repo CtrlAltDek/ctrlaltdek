@@ -205,7 +205,10 @@ identity or production TLS inspection.
 - Approval card read `proposal.SelectedSourceID` while the API emits
   `selectedSourceId`, so it displayed "Selected public source: None". Fixed in
   the working tree (`web/static/assets/view-decisions.js`); not yet deployed.
-- Status bar "agent calls" stayed at 0 after a live call; cause not investigated.
+- Status bar "agent calls" read the in-process fake agent's counter, which
+  stays 0 on the live path. Changed in the working tree to show the
+  broker-recorded trial submissions (ledger count, not successful responses)
+  when a live trial budget is bound; not yet deployed.
 - The worker socket directory under `/run` and the manager units are recreated
   by hand after reboot; they need persistent, reviewed provisioning (tmpfiles
   and unit files) with a preflight that reports the actual refusal reason.

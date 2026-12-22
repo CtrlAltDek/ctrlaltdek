@@ -351,6 +351,14 @@ units must likewise be installed persistently (under `/etc/systemd/system`)
 rather than `/run/systemd/system`, or they are lost on reboot. A rebuilt
 keyring or store also loses registered sources and the submission ledger.
 
+`deploy/apex/install-trial-units.sh` (root, `--dry-run` first) installs the
+reviewed manager socket, template unit, live-service drop-in and tmpfiles entry
+persistently. The units point at dated `/opt` paths and an expiring trial
+config; they are experimental, and a restored service with an expired trial
+must deny rather than transfer. After a reboot the OS keychain needs the
+operator to unlock it before the broker can use credentials; the broker fails
+closed until then.
+
 ### Moving opt-in feeds from earlier builds
 
 Earlier builds accepted `--http-sources` and `--git-repo` in the default fixture runtime. The fixture profile now refuses them. To keep using them:

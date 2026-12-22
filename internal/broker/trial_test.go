@@ -222,6 +222,22 @@ func TestTrialBudgetSurvivesGrantReplacementAndBrokerRestart(t *testing.T) {
 	}
 }
 
+func TestTrialSubmissionsCountsBrokerRecordedTransfersAcrossRestart(t *testing.T) {
+	cfg, _, id := trialEnvironment(t)
+	b := openTrial(t, cfg, id)
+	if used, ok := b.TrialSubmissions(); !ok || used != 0 {
+		t.Fatalf("fresh trial reports %d, %v", used, ok)
+	}
+	for i := 0; i < 2; i++ {
+		if err := trialRelease(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if used, _ := openTrial(t, cfg, id).TrialSubmissions(); used != 2 {
+		t.Fatalf("reopened broker reports %d submissions, want 2", used)
+	}
+}
+
 func TestNewConsentAllowsFiveAdditionalSubmissionsWithoutResettingGlobalLedger(t *testing.T) {
 	cfg, _, id := trialEnvironment(t)
 	cfg.LiveTransfer.MaxReleases = 2

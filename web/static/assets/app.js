@@ -1538,7 +1538,9 @@ function renderStatus() {
   const live = states.filter((x) => x.freshness === "live").length;
   $("stat-sources").textContent = `${live}/${states.length} sources live`;
   $("stat-refreshes").textContent = `${S.counters.refreshes ?? 0} refreshes`;
-  $("stat-agent").textContent = `${S.counters.agentCalls ?? 0} agent calls`;
+  $("stat-agent").textContent = S.counters.modelSubmissions === undefined
+    ? `${S.counters.agentCalls ?? 0} agent calls`
+    : `${S.counters.modelSubmissions} model submissions (broker-recorded)`;
   $("stat-version").textContent = S.mode ? `v${S.mode.version.version}` : "";
 }
 

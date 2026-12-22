@@ -635,7 +635,7 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) error {
 		"views": views, "viewSummaries": summaries, "sources": descs, "states": states, "items": items,
 		"actions": s.app.Broker.Actions(), "grants": s.app.Broker.Grants(), "connections": s.app.Broker.Connections(),
 		"hooks": s.app.Hooks.List(), "org": s.app.Broker.Org(), "agent": s.app.Agent.Info(ctx), "agentExamples": examples,
-		"harnesses": agent.DetectHarnesses(), "counters": map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()},
+		"harnesses": agent.DetectHarnesses(), "counters": s.counters(),
 		"audit": s.app.Audit.List(50), "fixture": s.app.FixtureState(),
 	})
 	return nil
@@ -686,7 +686,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", s.app.Hub.WireID(ev.ID), ev.Type, ev.Data)
 			fl.Flush()
 		case <-counters.C:
-			b, _ := json.Marshal(map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()})
+			b, _ := json.Marshal(s.counters())
 			fmt.Fprintf(w, "event: counters\ndata: %s\n\n", b)
 			fl.Flush()
 		case <-keep.C:
@@ -768,4 +768,14 @@ func (s *Server) fixtureControl(w http.ResponseWriter, r *http.Request) error {
 	s.app.Hub.Publish("fixture", s.app.FixtureState())
 	writeJSON(w, 200, map[string]string{"detail": detail})
 	return nil
+}
+
+// counters reports activity totals. modelSubmissions appears only with a bound
+// live trial budget and counts broker-recorded transfers, not responses.
+func (s *Server) counters() map[string]int64 {
+	c := map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()}
+	if used, ok := s.app.Broker.TrialSubmissions(); ok {
+		c["modelSubmissions"] = int64(used)
+	}
+	return c
 }
