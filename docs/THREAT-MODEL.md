@@ -218,8 +218,11 @@ identity or production TLS inspection.
   and unit files) with a preflight that reports the actual refusal reason.
 - Unconfirmed-outcome errors were opaque to the operator; the server now logs
   the error string, but the UI should offer a safe, non-secret reason class.
-- A keyring reset loses sources and the submission ledger; document and test
-  recovery after power loss, including keyring unlock without echoing secrets.
+- A keyring reset loses sources, the audit chain and the submission ledger
+  (this happened on 22 December after the password was not recoverable);
+  consider an explicit, audited key backup or recovery path, and a visible
+  "keychain locked" state in the UI/CLI rather than a bare service failure.
+  Unlock procedure and its duplicate-daemon pitfall are in `docs/RUNNING.md`.
 - A service restart ends every in-memory browser session; consider the effect
   on pending proposals and trial approvals.
 
@@ -251,6 +254,35 @@ counter fix:
 5. Reboot Apex with the persistent units installed. Expect the OS keychain
    to need an operator unlock; the broker must fail closed until then and
    recover without hand-recreated `/run` state.
+
+### Gate 5 reboot evidence, 22 December 2026 (single Apex VM, not a general result)
+
+- Persistent manager socket, template unit, live drop-in and tmpfiles entry
+  were installed with `deploy/apex/install-trial-units.sh` (the repo files were
+  first confirmed identical to the hand-made `/run` copies, which were then
+  removed) and Apex was rebooted.
+- After the reboot the worker directory was recreated as `deks:deks` 0711, the
+  manager socket was active and the drop-in was loaded, with no hand-made
+  `/run` state.
+- With the keychain locked the service exited at start ("credential store
+  unavailable; refusing to open encrypted storage") and a restart failed the
+  same way: it failed closed.
+- Recovery after unlock was **not** verified on the original store. The login
+  keyring password was not recoverable (three candidates rejected by the
+  daemon and by an offline check of the keyring file; the check itself was not
+  validated against a known keyring). A duplicate-daemon pitfall made the first
+  attempts ineffective (see `docs/RUNNING.md`).
+- Because the store's key lived in that keyring, the old store (sources, audit
+  chain, 8-submission ledger) became unreadable and was moved aside, not
+  deleted. A new keyring and store were created, the credential was provisioned
+  again in the UI, the persistent trial drop-in was restored, and one
+  source-bound request (`go-blog`, "Add a column with a short title") returned
+  a proposal, rejected by the operator. Egress for that request was
+  `api.github.com` and `api.individual.githubcopilot.com` only, with no errors.
+  This shows a clean rebuild after a reboot works; it is not proof that the
+  original store recovers after an unlock.
+- The audit chain of the old store is no longer verifiable by the new store;
+  evidence recorded above from it stays as observation only.
 
 ### Apex trial evidence, 21 December 2026 (single run, not a containment proof)
 

@@ -359,6 +359,27 @@ must deny rather than transfer. After a reboot the OS keychain needs the
 operator to unlock it before the broker can use credentials; the broker fails
 closed until then.
 
+Unlocking the keyring on Apex: run exactly one `gnome-keyring-daemon` for the
+service user. A second daemon (for example one activated over D-Bus while an
+earlier one owns the control socket) holds the locked `login` collection while
+`--unlock` reaches the other, so the unlock silently has no effect. Stop all of
+them, then start one that unlocks as it starts, reading the password without
+echo from a prompt:
+
+```
+read -rs -p "Keyring password: " KP; echo
+printf %s "$KP" | gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null 2>&1; unset KP
+busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked   # b false = unlocked
+```
+
+A wrong password gives exit 0 and a still-locked collection, with no error.
+The store's root key lives in this keyring: if the password is lost, the only
+recovery is a new keyring, which makes the existing encrypted store, sources,
+audit history and ledger unreadable. Move them aside rather than deleting them,
+then provision the credential again. Until it exists, start the service
+without `--apex-trial-config` (a temporary `/run` drop-in), because trial
+startup requires a ready credential.
+
 ### Moving opt-in feeds from earlier builds
 
 Earlier builds accepted `--http-sources` and `--git-repo` in the default fixture runtime. The fixture profile now refuses them. To keep using them:
