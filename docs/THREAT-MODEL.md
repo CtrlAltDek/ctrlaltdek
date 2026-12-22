@@ -153,6 +153,14 @@ Here, Apex denotes the borrowed development/test VM, not the APEX product.
 Host-specific experimental harnesses are test infrastructure, not a product
 dependency or an additional source of CtrlAltDek production requirements.
 
+Assess this experimental Linux inference route against its actual boundary:
+the credential-bearing adapter and in-process native runtime, broker-authorized
+egress and data transfer, bounded resources, cleanup and explicit processor
+trust. Evidence must demonstrate those controls; it need not demonstrate a
+general-purpose autonomous-agent sandbox. Optional MCP/hosted integrations and
+qualification of additional platforms are separate scopes. This distinction
+does not waive artifact/license review or authorize a production release.
+
 The versioned upstream evidence and prototype design are in
 [ADR 0003](adr/0003-agent-transport.md#versioned-upstream-evidence-and-revised-scope).
 The new trusted-adapter decision separates three authorities: the broker
@@ -344,8 +352,31 @@ for this route. Earlier statements that its absence was an environment-capture
 failure were based on the wrong runtime assumption. The actual outstanding
 checks concern the adapter's process environment, native library identity and
 behavior, containment and lifecycle. An optional kernel lifecycle tracer
-passed its local synthetic contract test on Apex; it has not yet captured a
-live inference run and does not establish environment or library identity.
+passed its local synthetic contract test and captured a live inference run on
+Apex (below); it does not establish environment or library identity.
+
+### In-process lifecycle observation, 22 December 2026, 22:22 UTC
+
+- A paired operator submitted "Add a column with a short title" with `go-blog`
+  selected, received a proposal and rejected it.
+- The root-run kernel observer reported four successful exec events on two
+  PIDs, 33 fork events (including threads), 32 successful file-backed mappings
+  and three process exits, all in cgroup ID 20966. It reported no failed exec
+  event. The observer stopped cleanly and its error output was empty.
+- The observed processes were absent afterwards; the unit listing showed
+  only the persistent live app, not a remaining transient adapter service.
+  The production service remained active.
+- During the request window the broker logged model egress only to
+  `api.github.com:443` and `api.individual.githubcopilot.com:443`, plus a
+  scheduled source read to `www.githubstatus.com:443`. This is broker-log
+  evidence, not independent socket capture or proof of network enforcement.
+- The observer prints fixed event labels and numeric identities, not argv,
+  environment values or request content. File mapping events do not identify
+  the mapped file. This run improves lifecycle evidence; native-library
+  identity, process environment, denial tests and full containment remain
+  distinct checks. No APEX product integration was added.
+
+### Column-title injection details
 
 The Copilot path sends the whole selected view (including column titles) to
 the model. A public source `col-inj-test` was registered with the title
