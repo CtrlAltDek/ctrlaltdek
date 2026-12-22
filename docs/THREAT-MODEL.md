@@ -249,6 +249,18 @@ source-bound request on the Apex VM produced:
 - No token or bearer patterns were found in the journal, runtime and data
   directories, `/tmp`, `/var/log` or capture logs. The scan does not read the
   OS keychain and cannot show absence of other secret formats.
+- Persistence check after the second run (unprivileged, deks account): the
+  worker socket directory was empty; nothing under the pinned artifact tree
+  or the TLS directory changed; the only files written since the run began
+  were the broker's own databases and unrelated system timers. Token and
+  bearer patterns matched nothing in the broker data directory. The databases
+  may be encrypted, so zero hits there is weak evidence; the prompt text was
+  also absent, which fits but does not prove that. Adapter process
+  environment and the journal were not re-inspected in this pass (needs sudo).
+- Audit chain verified by the broker after three submissions (3 of 5 used):
+  each transfer was followed by a credential release and a completed adapter
+  outcome; the denial recorded no transfer. This is the broker checking its
+  own log, not independent evidence.
 - A denial before transfer was observed when the selected view contained a
   live (non-synthetic) column; the broker failed closed and no submission was
   recorded.
