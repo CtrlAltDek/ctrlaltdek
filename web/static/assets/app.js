@@ -786,7 +786,7 @@ function renderAgent() {
   $("prompt-send").disabled = S.busy || (live && !ready.enabled);
   $("prompt-send").textContent = S.busy ? "Thinking…" : "Send";
   $("agent-hint").textContent = live && S.copilotAuto?.experimental
-    ? "Experimental live inference: the current consent permits up to five additional requests. Only explicitly authorized selected-view data is sent. If you select a public source, only its registered ID, title and kind are sent for a one-column proposal; its posts are not. Source and field limits remain broker-enforced; provider traffic is opaque, downstream processing and costs may be unknown, and provider writes are disabled. View changes require your separate decision."
+    ? "Experimental live inference: the current consent permits a limited number of additional requests; the broker enforces the budget. Only explicitly authorized selected-view data is sent. If you select a public source, only its registered ID, title and kind are sent for a one-column proposal; its posts are not. Source and field limits remain broker-enforced; provider traffic is opaque, downstream processing and costs may be unknown, and provider writes are disabled. View changes require your separate decision."
     : live
     ? "Requests may transfer data to the model. View changes require your separate decision."
     : "The agent edits views and proposes actions. It cannot approve them.";

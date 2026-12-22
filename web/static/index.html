@@ -73,7 +73,7 @@
           <summary>Set up Copilot credential</summary>
           <p class="small">Inference is currently disabled; saving a token does not enable it.</p>
           <p class="small">Your token is sent to GitHub to identify your account and obtain its expiration, then saved in the OS keychain. Use a token that expires more than one hour from now. GitHub does not verify its permissions for CtrlAltDek.</p>
-          <p class="small">Current consent permits up to five additional inference requests. Prompts and selected-view metadata are sent; only authorized public/synthetic source items matching the view are included. Copilot traffic is opaque and downstream processing and costs may be unknown. Provider writes are disabled; view changes need your separate approval.</p>
+          <p class="small">Current consent permits a limited number of additional inference requests; the broker enforces the budget. Prompts and selected-view metadata are sent; only authorized public/synthetic source items matching the view are included. Copilot traffic is opaque and downstream processing and costs may be unknown. Provider writes are disabled; view changes need your separate approval.</p>
           <form id="copilot-credential-form">
             <label for="copilot-token">Fine-grained GitHub token</label>
             <input id="copilot-token" type="password" maxlength="8192" autocomplete="off" spellcheck="false" required>
