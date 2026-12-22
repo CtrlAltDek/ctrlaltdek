@@ -358,6 +358,10 @@ config; they are experimental, and a restored service with an expired trial
 must deny rather than transfer. After a reboot the OS keychain needs the
 operator to unlock it before the broker can use credentials; the broker fails
 closed until then.
+While locked the service exits at startup and serves nothing, so there is no
+browser state to show; it now prints a hint on stderr (visible in the journal)
+saying the credential store is locked or unreachable and how to proceed. A
+degraded browser-visible "locked" page is not implemented.
 
 Unlocking the keyring on Apex: run exactly one `gnome-keyring-daemon` for the
 service user. A second daemon (for example one activated over D-Bus while an

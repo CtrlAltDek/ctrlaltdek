@@ -229,8 +229,10 @@ identity or production TLS inspection.
   the error string, but the UI should offer a safe, non-secret reason class.
 - A keyring reset loses sources, the audit chain and the submission ledger
   (this happened on 22 December after the password was not recoverable);
-  consider an explicit, audited key backup or recovery path, and a visible
-  "keychain locked" state in the UI/CLI rather than a bare service failure.
+  consider an explicit, audited key backup or recovery path. The CLI now
+  prints an actionable locked-keychain hint on stderr/journal; a
+  browser-visible "locked" state is still open and would need a deliberate
+  degraded listener that serves no data (a fail-closed design decision).
   Unlock procedure and its duplicate-daemon pitfall are in `docs/RUNNING.md`.
 - A service restart ends every in-memory browser session; consider the effect
   on pending proposals and trial approvals.

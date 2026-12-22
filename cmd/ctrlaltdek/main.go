@@ -87,8 +87,23 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ctrlaltdek:", err)
+		if hint := vaultHint(err); hint != "" {
+			fmt.Fprintln(os.Stderr, hint)
+		}
 		os.Exit(1)
 	}
+}
+
+// vaultHint explains a fail-closed credential-store refusal. The service
+// serves nothing in this state, so the operator sees this on stderr or in the
+// journal rather than in the browser.
+func vaultHint(err error) string {
+	if !errors.Is(err, store.ErrVaultUnavailable) {
+		return ""
+	}
+	return "ctrlaltdek: the OS credential store is locked or unreachable, so encrypted storage was not opened and nothing is being served. " +
+		"Unlock the keychain for this user (after a reboot it stays locked until unlocked), then restart the service. " +
+		"Run `ctrlaltdek doctor` to check key custody. See docs/RUNNING.md (OS keychain unlock after a reboot)."
 }
 
 type multiFlag []string
