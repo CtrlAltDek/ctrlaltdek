@@ -211,8 +211,12 @@ identity or production TLS inspection.
   drops the connection and refresh loop, and deletes stored observations.
   Removal is refused while a view column or pending proposal references the
   source (delete the view first), and file-configured sources are not
-  removable. A removed ID cannot be re-registered. Covered by unit tests only;
-  not yet deployed or exercised live. A collection in flight at removal time
+  removable. A removed ID cannot be re-registered. Exercised live on Apex on
+  22 December 2026: add (14:57:39) and removal (14:58:22) both appear in the
+  audit trail, no egress to the source followed, and re-adding the same ID was
+  refused with "source already registered (id)". Not verified live: deletion
+  of stored observations (store is encrypted), and the refusal text does not
+  distinguish a removed ID from a live duplicate. A collection in flight at removal time
   could briefly re-persist observations (narrow race, mitigated not closed).
 - Status bar "agent calls" read the in-process fake agent's counter, which
   stays 0 on the live path. Changed in the working tree to show the
