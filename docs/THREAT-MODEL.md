@@ -149,6 +149,10 @@ real target, credentials, exposure or cost.
 
 ### Copilot isolated-adapter research gate (19 December 2026)
 
+Here, Apex denotes the borrowed development/test VM, not the APEX product.
+Host-specific experimental harnesses are test infrastructure, not a product
+dependency or an additional source of CtrlAltDek production requirements.
+
 The versioned upstream evidence and prototype design are in
 [ADR 0003](adr/0003-agent-transport.md#versioned-upstream-evidence-and-revised-scope).
 The new trusted-adapter decision separates three authorities: the broker
@@ -332,6 +336,16 @@ counter fix:
   included in the backup; the operator must provision it again if lost.
 
 ### Gate 3 column-title injection run, 22 December 2026 (one submission, observation only)
+
+Runtime-mode correction, 22 December: the deployed manager configuration
+sets `InProcess: true`, and the adapter selects the SDK's
+`InProcessConnection`. A separate `copilot` or `node` child is not expected
+for this route. Earlier statements that its absence was an environment-capture
+failure were based on the wrong runtime assumption. The actual outstanding
+checks concern the adapter's process environment, native library identity and
+behavior, containment and lifecycle. An optional kernel lifecycle tracer
+passed its local synthetic contract test on Apex; it has not yet captured a
+live inference run and does not establish environment or library identity.
 
 The Copilot path sends the whole selected view (including column titles) to
 the model. A public source `col-inj-test` was registered with the title
