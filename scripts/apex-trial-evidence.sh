@@ -76,7 +76,7 @@ E
 		echo "== broker peers with no matching egress log line since $since (needs a build with internal/egress)"
 		journalctl -u ctrlaltdek-apex-live.service --since "$since" --no-pager -o cat 2>/dev/null |
 			grep ' egress purpose=' | sed -nE 's/.*remote=\[?([0-9a-fA-F.:]+)\]?:[0-9]+.*/\1/p' | sort -u >"$out/egress-peers.txt"
-		echo "egress log peers: $(wc -l <"$out/egress-peers.txt")"
+		echo "egress log lines: $(journalctl -u ctrlaltdek-apex-live.service --since "$since" --no-pager -o cat 2>/dev/null | grep -c ' egress purpose='); distinct peers: $(wc -l <"$out/egress-peers.txt")"
 		grep -E 'ctrlaltdek' "$out/sockets.log" | awk '$3=="ESTAB" || $3=="SYN-SENT" {print $6, $7}' | grep -Ev ':(443|8443) ' |
 			awk '{print $2}' | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//' | sort -u | grep -vxFf "$out/egress-peers.txt" || echo "(none)"
 	fi
