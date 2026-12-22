@@ -1,5 +1,43 @@
 # Linux adapter launcher
 
+## Deployed-policy release tests
+
+On the approved Linux x64 systemd deployment, compile this package's test
+binary with Go 1.27.5 or newer and run from this directory (or stage the binary
+and `sandbox-gate-probe.c.txt` together):
+
+```sh
+sudo -v
+CAD_APEX_SANDBOX_GATES=1 \
+CAD_APEX_SANDBOX_CONFIG=/opt/ctrlaltdek-apex-trial-20261221/manager.json \
+./launcher.test -test.run '^TestApexRuntimeSandboxGates$' -test.v
+```
+
+The opt-in fixture overlays only the adapter entrypoint; it uses the deployed
+root/bootstrap/execution guard and production `startArgsFor` sandbox policy.
+It checks syscall denials, reachable host-only canaries, cancellation, runtime
+timeout, crash-with-child, concurrency and cgroup cleanup. Resource stress uses
+64 MiB/32-task diagnostic ceilings, not the live service's memory allocation;
+CPU limits are read from the actual cgroup. The OOM case briefly retains its
+failed test unit for result inspection, then explicitly collects it. No
+credentials, model request or production-store access is involved. This is
+OS-policy/guard qualification, not proof of every native-runtime behavior.
+
+The deployed adapter guard SHA-256
+`516c966878f4428f764e43c2cd930f4f8deb4da021f0e943c66bab511ec17825`
+was reproduced from `apex-exec-guard.c.txt` with Ubuntu GCC
+`13.3.0-6ubuntu2~24.04.2`:
+
+```sh
+cc -static -x c -std=c11 -O2 -Wall -Wextra -Werror \
+  -DCAD_PRIVATE_LOOPBACK_PROXY \
+  '-DCAD_RUNTIME_PATH="/opt/ctrlaltdek/provider-adapter"' \
+  apex-exec-guard.c.txt -o adapter-exec-guard
+```
+
+Keep the source basename: the unstripped ELF includes it. This builds a
+diagnostic comparison artifact only; it does not replace the deployed guard.
+
 This package is a fail-closed Linux process launcher. It does not execute
 Copilot CLI, start an SDK session, provide credentials, or enable a live
 provider route. The default network policy is **no network namespace sharing

@@ -18,9 +18,20 @@ CtrlAltDek is licensed under Apache-2.0. It redistributes or depends on the foll
 | github.com/zalando/go-keyring | v0.2.9 | MIT | OS credential store access. |
 | github.com/godbus/dbus/v5 | v5.2.2 | BSD-2-Clause | Linux Secret Service transport. |
 | github.com/danieljoos/wincred | v1.2.3 | MIT | Windows Credential Manager. |
-| golang.org/x/sys | v0.49.0 | BSD-3-Clause | |
+| golang.org/x/crypto | v0.62.0 | BSD-3-Clause | Argon2id recovery-key wrapping. |
+| golang.org/x/sys | v0.51.0 | BSD-3-Clause | |
+| golang.org/x/term | v0.49.0 | BSD-3-Clause | Terminal-only credential prompts. |
 
 The Go standard library and runtime are BSD-3-Clause (The Go Authors). Exact versions and checksums are pinned in `go.mod` and `go.sum`; `go version -m bin/ctrlaltdek` lists what a given build links.
+
+## Optional Copilot adapter
+
+The separately built adapter pins `github.com/microsoft/copilot-sdk/go/v2`
+v2.0.16 (MIT). The Copilot native runtime v1.0.129 has its own
+[GitHub license](https://github.com/github/copilot-cli/blob/v1.0.129/LICENSE.md)
+and provider terms; it is not embedded in or redistributed with the core.
+Operators must review those terms before installing it. Registry signatures
+and pinned hashes establish artifact integrity, not a source-build attestation.
 
 ## Fonts bundled in the web client
 

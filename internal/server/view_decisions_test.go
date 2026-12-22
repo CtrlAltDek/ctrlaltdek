@@ -31,7 +31,7 @@ func (s decisionSources) Snapshot() ([]source.Descriptor, []source.State, map[st
 }
 
 // Only this test constructs a synthetic adapter; application defaults stay disabled.
-func newViewDecisionHarness(t *testing.T) (*harness, broker.ViewPatchProposal) {
+func newViewDecisionSetup(t *testing.T) (*harness, broker.Config) {
 	t.Helper()
 	h := newLiveHarness(t)
 	a := h.app
@@ -86,6 +86,14 @@ func newViewDecisionHarness(t *testing.T) (*harness, broker.ViewPatchProposal) {
 			MaxOutputBytes: 4096, MaxReleases: 1,
 		},
 	}
+	return h, cfg
+}
+
+func newViewDecisionHarness(t *testing.T) (*harness, broker.ViewPatchProposal) {
+	t.Helper()
+	h, cfg := newViewDecisionSetup(t)
+	a := h.app
+	var err error
 	a.Broker, err = broker.New(cfg)
 	if err != nil {
 		t.Fatal(err)

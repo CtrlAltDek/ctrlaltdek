@@ -10,10 +10,101 @@ import (
 	"testing"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 )
 
 const copilotAutoPath = "/v1/agent/copilot-auto"
+
+type responseTrialStore struct {
+	*store.Store
+	identity profile.Identity
+	failure  string
+}
+
+func (s *responseTrialStore) Profile() profile.Identity { return s.identity }
+
+func (s *responseTrialStore) CommitPolicy(r audit.Record, changes []audit.Change) error {
+	if r.Kind == "model.transfer" && s.failure == "before" {
+		return errors.New("synthetic audit refusal")
+	}
+	if err := s.Store.CommitPolicy(r, changes); err != nil {
+		return err
+	}
+	if r.Kind == "model.transfer" && s.failure == "after" {
+		return audit.ErrUncertain
+	}
+	return nil
+}
+
+func TestCopilotAutoBoundTrialFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, failure, want string
+		release             bool
+		prior               bool
+	}{
+		{"preflight-refusal", "", "not_released", false, false},
+		{"completed-debit-then-failure", "", "outcome_unknown", true, false},
+		{"audit-refusal", "before", "outcome_unknown", true, false},
+		{"uncertain-audit-debit", "after", "outcome_unknown", true, false},
+		{"prior-debit-then-uncertain-audit", "after", "outcome_unknown", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cfg := newViewDecisionSetup(t)
+			id := h.app.Profile
+			id.Persistent = true
+			storage := &responseTrialStore{Store: h.app.Store, identity: id}
+			cfg.Persist = storage
+			var err error
+			cfg.Audit, err = audit.Open(storage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.LiveTransfer.LiveTrial = true
+			cfg.LiveTransfer.MaxTotalReleases = 2
+			cfg.LiveTransfer.MaxReleases = 2
+			h.app.Broker, err = broker.NewLiveTrial(cfg, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.prior {
+				transfer, ok := h.app.Broker.CopilotAutoTransfer()
+				if !ok {
+					t.Fatal("missing synthetic trial authority")
+				}
+				if err := transfer.Release(t.Context(), "Prior synthetic debit.", func(broker.CopilotAutoRequest) {}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			storage.failure = tc.failure
+			req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal"}`))
+			w := httptest.NewRecorder()
+			released := false
+			err = h.srv.handleCopilotAuto(w, req, func(ctx context.Context, _ copilotAutoRequest) (copilotAutoResult, error) {
+				if tc.release {
+					transfer, ok := h.app.Broker.CopilotAutoTransfer()
+					if !ok {
+						t.Fatal("missing synthetic trial authority")
+					}
+					if err := transfer.Release(ctx, "Synthetic route contract.", func(broker.CopilotAutoRequest) { released = true }); err != nil {
+						return copilotAutoResult{}, err
+					}
+				}
+				return copilotAutoResult{}, errors.New("sensitive synthetic runtime detail")
+			})
+			if err != nil || w.Code != http.StatusServiceUnavailable ||
+				!strings.Contains(w.Body.String(), `"code":"`+tc.want+`"`) ||
+				strings.Contains(w.Body.String(), "sensitive") || released != (tc.release && tc.failure == "") {
+				t.Fatalf("status=%d released=%v error=%v body=%s", w.Code, released, err, w.Body.String())
+			}
+			if tc.prior && h.srv.counters()["modelSubmissions"] != 1 {
+				t.Fatal("uncertain commit hid the last confirmed submission count")
+			}
+		})
+	}
+}
 
 func TestCopilotAutoAvailability(t *testing.T) {
 	for _, live := range []bool{false, true} {

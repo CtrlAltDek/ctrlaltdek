@@ -791,9 +791,10 @@ func (s *Server) fixtureControl(w http.ResponseWriter, r *http.Request) error {
 
 // counters reports activity totals. modelSubmissions appears only with a bound
 // live trial budget and counts broker-recorded transfers, not responses.
+// Preserve the last confirmed lower bound if a commit faults the broker.
 func (s *Server) counters() map[string]int64 {
 	c := map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()}
-	if used, ok := s.app.Broker.TrialSubmissions(); ok {
+	if used, ok := s.app.Broker.TrialSubmissions(); ok || used > 0 {
 		c["modelSubmissions"] = int64(used)
 	}
 	return c

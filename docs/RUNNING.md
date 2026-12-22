@@ -401,7 +401,19 @@ ctrlaltdek vault import-root-key --runtime-dir <runtime-dir> --file /path/recove
 
 Both commands need an interactive terminal (no argv, stdin or environment
 passphrase) and run offline from the service, so they are not recorded in the
-audit chain. The file holds only the store root key, not the Copilot token or
+audit chain. They require the existing persistent live profile, verify its
+identity without creating profile state, and hold the same profile lock as the
+broker; stop the broker before running either command. Backup input is bounded
+and must be a private regular file. Export requires an already-private parent
+directory and never overwrites its destination or changes the parent permissions.
+Export and import check, read-only, that the key unwraps every existing runtime
+and policy partition key; both encrypted store databases must be present.
+If a restore's keychain write has an ambiguous outcome, a private pending marker
+blocks profile startup and further restores. Repeating the same restore
+reconciles only if the keychain already contains the exact recovered key; if
+the outcome remains unknown, do not remove the marker or retry with another
+backup until the credential-store state has been independently resolved.
+The file holds only the store root key, not the Copilot token or
 other credentials, which must be provisioned again. Anyone with the file, the
 passphrase and the store files can read the data. An isolated restore into a
 real Linux Secret Service keychain was exercised on Apex on 22 December 2026:

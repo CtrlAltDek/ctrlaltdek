@@ -335,6 +335,9 @@ func TestTrialBudgetFailedAndUncertainCommits(t *testing.T) {
 			if err == nil || called {
 				t.Fatalf("ambiguous or failed commit delivered a request: %v", err)
 			}
+			if _, reliable := b.TrialSubmissions(); reliable {
+				t.Fatal("failed commit reported a reliable submission count")
+			}
 			want := 5
 			if failure == "after" {
 				want--

@@ -504,31 +504,39 @@ func rootKeyCommand(args []string, w io.Writer, export bool) error {
 	if err != nil {
 		return err
 	}
-	id, _, err := openExistingLiveProfile(runtimeBase)
+	id, dir, err := openExistingLiveProfile(runtimeBase)
 	if err != nil {
 		return err
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	pass, err := readTerminalSecret("Recovery passphrase: ")
 	if err != nil {
 		return err
 	}
 	defer clear(pass)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if export {
 		confirm, err := readTerminalSecret("Repeat recovery passphrase: ")
 		if err != nil {
 			return err
 		}
 		defer clear(confirm)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if subtle.ConstantTimeCompare(pass, confirm) != 1 {
 			return errors.New("recovery passphrases do not match")
 		}
-		if err := store.ExportRootKey(context.Background(), vault.NewOS(), string(id.Profile), pass, *file); err != nil {
+		if err := store.ExportRootKey(ctx, vault.NewOS(), id, dir, pass, *file); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(w, "Wrote the wrapped store root key to %s.\nKeep the file and the passphrase apart and offline. Anyone with both and the store files can read the data. It does not include the Copilot token or other credentials; provision those again after a restore.\n", *file)
 		return err
 	}
-	if err := store.ImportRootKey(context.Background(), vault.NewOS(), string(id.Profile), pass, *file); err != nil {
+	if err := store.ImportRootKey(ctx, vault.NewOS(), id, dir, pass, *file); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(w, "Restored the store root key into the OS credential store. Start the service and verify the store opens.")
@@ -578,7 +586,7 @@ func openExistingLiveProfile(runtimeBase string) (profile.Identity, string, erro
 	if _, err := os.Lstat(filepath.Join(runtimeBase, string(profile.Live), profile.ProfileFile)); err != nil {
 		return profile.Identity{}, "", errors.New("live profile identity is missing; keep the runtime data and inspect it before recovery")
 	}
-	return profile.Open(runtimeBase, profile.Live)
+	return profile.Inspect(runtimeBase, profile.Live)
 }
 
 func resolveRuntimeBase(path string) (string, error) {

@@ -92,12 +92,13 @@ func (b *Broker) loadTrialBudget(selected *profile.Identity) error {
 }
 
 // TrialSubmissions reports the broker-recorded live trial submissions. ok is
-// false when no live trial budget is bound.
+// false when no live trial budget is bound or a failed commit has made the
+// in-memory count unreliable until storage is reopened.
 func (b *Broker) TrialSubmissions() (used int, ok bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.trial == nil {
 		return 0, false
 	}
-	return b.trial.Submissions, true
+	return b.trial.Submissions, b.fault == nil
 }

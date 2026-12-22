@@ -1,2 +1,4 @@
 # Synthetic generation identifier in a broker handoff test, not a credential.
 ba576984184638bdbc15c964c48663ad07e612d8:internal/copilotauth/handoff_test.go:generic-api-key:14
+# Reviewed SHA-256 native entrypoint pin, not a Sentry credential.
+a277ea8d333a52c7465d343f4ed595057c649812:research/copilot-adapter/launcher/apex_linux.go:sentry-access-token:30

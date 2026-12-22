@@ -144,6 +144,13 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 		s.unlock = unlock
 		s.Dir = dir
+		if _, err := os.Lstat(filepath.Join(dir, keyRestoreMarker)); err == nil {
+			unlock()
+			return nil, ErrRootKeyRestoreUncertain
+		} else if !errors.Is(err, os.ErrNotExist) {
+			unlock()
+			return nil, err
+		}
 		meta, isNew, err := loadOrCreateMeta(dir, cfg.Profile)
 		if err != nil {
 			unlock()
@@ -190,7 +197,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 }
 
 // storeFiles are every file the store creates or SQLite may create beside it.
-var storeFiles = []string{"install.json", "broker.lock", "runtime.db", "runtime.db-wal", "runtime.db-shm", "runtime.db-journal", "policy.db", "policy.db-wal", "policy.db-shm", "policy.db-journal"}
+var storeFiles = []string{"install.json", "broker.lock", keyRestoreMarker, "runtime.db", "runtime.db-wal", "runtime.db-shm", "runtime.db-journal", "policy.db", "policy.db-wal", "policy.db-shm", "policy.db-journal"}
 
 // ensureFilesPrivate verifies existing store files before use (see privfs).
 func ensureFilesPrivate(dir string) error {
@@ -233,11 +240,7 @@ func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*cr
 	var wrapped []byte
 	err := db.QueryRow(`SELECT wrapped FROM keys WHERE partition = ?`, partition).Scan(&wrapped)
 	if err == nil {
-		k, err := root.Unwrap(wrapped, s.installID, partition)
-		if err != nil {
-			return nil, fmt.Errorf("store: cannot unwrap %s key (wrong root key or tampered data)", partition)
-		}
-		return k, nil
+		return unwrapPartitionKey(root, s.installID, partition, wrapped)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -252,6 +255,14 @@ func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*cr
 	}
 	_, err = db.Exec(`INSERT INTO keys(partition, key_id, wrapped, created_at) VALUES(?,?,?,?)`, partition, k.IDHex(), w, time.Now().UTC().Format(time.RFC3339))
 	return k, err
+}
+
+func unwrapPartitionKey(root *crypt.Key, installID, partition string, wrapped []byte) (*crypt.Key, error) {
+	k, err := root.Unwrap(wrapped, installID, partition)
+	if err != nil {
+		return nil, fmt.Errorf("store: cannot unwrap %s key (wrong root key or tampered data)", partition)
+	}
+	return k, nil
 }
 
 func loadOrCreateMeta(dir string, id profile.Identity) (installMeta, bool, error) {

@@ -214,11 +214,11 @@ tools, provider writes or a general-purpose autonomous-agent sandbox.
 
 | Gate retained | Minimum release evidence | Current position |
 |---|---|---|
-| P1 / artifacts and custody | Reviewed official artifact origin, exact SDK/native-runtime hashes and compatibility, license/notices and dependency checks; immutable deployed artifacts with no first-run download/update. OS keychain custody, private encrypted storage and redacted diagnostics; scoped independent review of the implemented trust boundaries, including recovery if shipped | Artifact pins and native keychain operation exist; backup/restore was exercised. Artifact/license and security review are not signed off |
-| P2 / broker authority and data | Current authenticated consent, exact processor/source/projection binding, required checks and revocation; durable debit/audit before send, no automatic retry of unknown outcomes. Strict untrusted result validation and a separate operator decision before a view change. Focused success, denial, race and persistence-failure tests | Approved public-source requests and rejected proposals were exercised. Those observations do not replace the full applicable authorization/failure tests |
-| P3 / actual runtime and egress | Non-root, resource-limited confinement before runtime execution; no host credential/control sockets or unauthorized tools. Adapter egress only through the authorized broker path, with enforced destination policy. Test relevant direct IPv4/IPv6, DNS, relay/proxy and file/exec bypasses; independently observe representative startup, inference and failure/cleanup runs | Private-namespace and lifecycle observations exist. Enforcement-level negative tests and native-runtime/environment evidence remain incomplete; logs alone do not close this gate |
-| P4 / bounded failure and operations | Enforced time/CPU/memory/process limits; cancellation, timeout, crash and concurrency cleanup on each declared supported deployment. Restart fails closed when keys/consent are unavailable; documented recovery and re-pairing behavior. No late mutation or unbounded orphaned process | Apex restart/unlock, one isolated key restore and normal process cleanup were observed. Cancellation/crash/concurrency and enforced resource-limit qualification remain open |
-| P5 / informed processor and account trust | Verify account identity and document applicable permission/entitlement and billing evidence, labeling operator assertions and unknowns. Explicit consent for opaque provider traffic and unknown Auto downstream processors; enforce local disclosure/submission budgets. Never treat optional model/usage events as pre-transfer authority or unknown cost as zero | Explicit experimental consent and a local ledger exist. A production trust decision and account/permission/entitlement/billing evidence still need review |
+| P1 / artifacts and custody | Reviewed official artifact origin, exact SDK/native-runtime hashes and compatibility, license/notices and dependency checks; immutable deployed artifacts with no first-run download/update. OS keychain custody, private encrypted storage and redacted diagnostics; scoped independent review of the implemented trust boundaries, including recovery if shipped | Candidate artifact/dependency/custody checks passed; exact guard reproduction and scoped independent recovery review are complete, including correction of stale-key export. Native runtime terms remain an operator acceptance decision. The live app's Go 1.27.3 build must be replaced with the scanned Go 1.27.5 candidate |
+| P2 / broker authority and data | Current authenticated consent, exact processor/source/projection binding, required checks and revocation; durable debit/audit before send, no automatic retry of unknown outcomes. Strict untrusted result validation and a separate operator decision before a view change. Focused success, denial, race and persistence-failure tests | Focused consent expiry/revocation, revision/hook conflict, concurrent budget/decision, restart, audit-failure and no-duplicate-dispatch tests passed. Failed commits now invalidate counter-based safe-retry claims; confirmed counters are retained as lower bounds |
+| P3 / actual runtime and egress | Non-root, resource-limited confinement before runtime execution; no host credential/control sockets or unauthorized tools. Adapter egress only through the authorized broker path, with enforced destination policy. Test relevant direct IPv4/IPv6, DNS, relay/proxy and file/exec bypasses; independently observe representative startup, inference and failure/cleanup runs | Qualified for the declared Linux x64 policy: actual deployed bootstrap/guard and systemd confinement passed direct IPv4/IPv6, DNS, host-file/socket and shell/loader/memfd execution denials. Broker egress-denial contracts passed. Existing native-library pins and representative live lifecycle evidence are reused, not replaced by the syscall fixture |
+| P4 / bounded failure and operations | Enforced time/CPU/memory/process limits; cancellation, timeout, crash and concurrency cleanup on each declared supported deployment. Restart fails closed when keys/consent are unavailable; documented recovery and re-pairing behavior. No late mutation or unbounded orphaned process | Actual sandbox cancellation, timeout, crash-with-child, concurrent units, PID exhaustion and OOM tests passed with cgroup cleanup. Kernel CPU/memory/PID limits were verified. Existing reboot/unlock and isolated real-keychain restore evidence is retained |
+| P5 / operator provider-trust decision | Explicit, configurable consent for opaque provider traffic and unknown Auto downstream processors; enforce local disclosure/submission budgets. Review the configured account, applicable permission/entitlement and provider terms, labeling operator assertions and unknowns. Never treat optional model/usage events as pre-transfer authority or unknown cost as zero | Technical consent/budget controls are implemented and tested; prior authorized requests establish observed account usability, not guaranteed ongoing entitlement or exact cost. Production provider/license/billing acceptance remains an operator decision, not another sandbox research programme or a blocker to the independent core |
 
 The following requirements are dropped, narrowed or separated:
 
@@ -261,6 +261,44 @@ The following requirements are dropped, narrowed or separated:
 
 No gate was closed merely by this scope review. Known enforcement defects
 remain defects; fixture or observer results are not production proof.
+
+### 22 December 2026 release qualification
+
+The declared inference deployment is Linux x64, currently the borrowed Apex VM
+on kernel `7.0.0-1020-azure`. The
+[deployed-policy tests](../research/copilot-adapter/launcher/README.md#deployed-policy-release-tests)
+use its existing root/bootstrap/execution guard, with only a read-only local
+adapter fixture. Host-readable file and reachable Unix-socket canaries provide
+negative-test controls. No production store, credential or provider request
+is used. Six fault/denial cases and two concurrent isolated runs verified
+cleanup; stress uses 64 MiB/32-task diagnostic ceilings. The memory case records
+`Result=oom-kill`, signal 9, and the configured CPU quota from the kernel.
+This qualifies OS enforcement, not every optional native-runtime feature.
+
+The deployed adapter guard was rebuilt byte-for-byte from the existing source
+and recorded compiler recipe. SDK v2.0.16/native v1.0.129 pins and the previous
+live startup/inference/cleanup observation are unchanged. Both Go modules now
+require Go 1.27.5: source/dependency and Linux candidate-binary vulnerability
+scans and module-integrity checks passed. The secret-history scan passed after
+an exact reviewed exclusion for a SHA-256 entrypoint pin misidentified as a
+Sentry token; no general secret rule was weakened.
+
+Existing real Secret Service custody, wrong-passphrase refusal and copied-store
+restore evidence is reused. Focused recovery tests cover private bounded
+backups, current-profile locking, mismatched-store-key refusal and uncertain
+writes without replacing an existing key. A separate code-review context found
+that export could wrap a stale key without validating the store; the existing
+read-only validator and a refusal regression now cover export too. The reviewer
+confirmed the finding resolved. This is a scoped code review, not a penetration
+test or independent certification. Provider opaque-traffic/Auto choices
+remain explicit configuration and operator consent; no extra paid inference
+was needed for qualification.
+
+Backlog, not additional inference gates: cosmetic pre-existing staticcheck
+capitalization diagnostics and its deliberate private-struct JSON test warning;
+broader platform/performance work, universal TLS inspection, signed source-build
+attestations and enterprise controls remain scoped follow-ups. Vet and targeted
+build/tests passed; the existing full staticcheck command is not claimed clean.
 
 ### Trial follow-ups and operational notes (updated 22 December 2026)
 
