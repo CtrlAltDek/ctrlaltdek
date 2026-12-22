@@ -403,9 +403,12 @@ Both commands need an interactive terminal (no argv, stdin or environment
 passphrase) and run offline from the service, so they are not recorded in the
 audit chain. The file holds only the store root key, not the Copilot token or
 other credentials, which must be provisioned again. Anyone with the file, the
-passphrase and the store files can read the data. This is covered by unit
-tests only; a restore into a real keychain has not been tried live. Export is
-only useful if done before the keychain is lost.
+passphrase and the store files can read the data. An isolated restore into a
+real Linux Secret Service keychain was exercised on Apex on 22 December 2026:
+wrong-passphrase refusal, successful store opening and preservation of all
+19 original audit records were verified. See `docs/THREAT-MODEL.md` for the
+scope and limitations. Export is only useful if done before the keychain is
+lost.
 
 ### Moving opt-in feeds from earlier builds
 

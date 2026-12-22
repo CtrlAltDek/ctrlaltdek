@@ -238,8 +238,9 @@ identity or production TLS inspection.
   (this happened on 22 December after the password was not recoverable);
   an offline passphrase-wrapped root-key export/import
   (`vault export-root-key` / `import-root-key`, see `docs/RUNNING.md`) now
-  exists; it is unit-tested only, not audited in the chain, and the Apex store
-  created after the 22 December reset has not been exported yet. The CLI now
+  exists; export and an isolated real OS-keychain restore were exercised on
+  Apex on 22 December (see recovery-drill evidence below). These offline
+  commands are not audited in the chain. The CLI now
   prints an actionable locked-keychain hint on stderr/journal; a
   browser-visible "locked" state is still open and would need a deliberate
   degraded listener that serves no data (a fail-closed design decision).
@@ -304,6 +305,31 @@ counter fix:
   original store recovers after an unlock.
 - The audit chain of the old store is no longer verifiable by the new store;
   evidence recorded above from it stays as observation only.
+
+### Root-key recovery drill, 22 December 2026 (single Apex VM)
+
+- After the scheduled Azure reboot, the service failed closed while the
+  keychain was locked. Following an operator unlock with exactly one daemon,
+  the service opened the existing post-reset store and HTTPS returned 200.
+  This does not recover the older store whose keyring password was lost.
+- The operator exported the current root key under a recovery passphrase.
+  The backup was owned by `deks`, mode 0600, and 226 bytes.
+- The service was briefly stopped to copy a consistent encrypted store
+  snapshot, then restarted. The drill used a disposable HOME, data directory,
+  keychain, private D-Bus session and an OS network namespace with only
+  loopback enabled. It did not load source configuration or trial adapters.
+- An intentionally wrong recovery passphrase was refused. The correct
+  passphrase restored the key into the disposable Secret Service keychain.
+  The copied live store then started successfully, verifying its audit chain,
+  and shut down cleanly.
+- All 19 original encrypted audit records were preserved byte-for-byte.
+  Isolated startup added one record, so the initial unchanged-total check
+  failed; a subsequent comparison verified every original record was still
+  present unchanged. The extra record's kind was not inspected.
+- The disposable processes exited and the production service remained active.
+  This verifies one root-key recovery path, not credential recovery, backup
+  rotation or supported-platform coverage. The provider credential is not
+  included in the backup; the operator must provision it again if lost.
 
 ### Gate 3 column-title injection run, 22 December 2026 (one submission, observation only)
 
