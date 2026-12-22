@@ -254,6 +254,46 @@ an automatic fallback from Copilot Auto.
 
 ## Synthetic evidence and blockers
 
+### Inference release-gate review, 22 December 2026
+
+The [scoped inference release gates](../THREAT-MODEL.md#scoped-inference-release-gates-reviewed-22-december-2026)
+are the current checklist for the experimental provider-adapter route. They
+supersede the broad historical L0-L6 checklist below where it requires a
+spawned CLI, exhaustive operation-level capture, mandatory signed vendor
+attestations or Gaia-specific qualification. This review changes acceptance
+scope, not runtime permissions, consent or the disabled general-release status.
+
+Qualify the actual adapter/runtime mode and each declared supported deployment.
+The current Apex test configuration is in-process; the credential-bearing
+native runtime is inside `provider-adapter`, not a missing separate CLI child.
+Apex is the borrowed test VM, not an APEX product integration. CtrlAltDek need
+not implement a general-purpose autonomous-agent sandbox to qualify this
+bounded inference route.
+
+Keep reviewed pinned artifacts/licenses, native credential custody, broker
+authorization and durable pre-dispatch audit, OS isolation/egress enforcement,
+strict output/decision separation, bounded failure cleanup and explicit
+processor trust mandatory. Require scoped independent security review and
+representative independent observations plus meaningful denial tests; do not
+replace enforcement with logs or a model's apparent obedience.
+
+The accepted destination-only trust decision does not require universal TLS
+inspection or pre-transfer knowledge of Auto's downstream provider. Those
+unknowns must be explicitly permitted and disclosed; a policy that requires
+stronger facts or inspection must deny when they cannot be established.
+Official artifact provenance needs a documented review and trust decision;
+signed attestations are preferred but not the sole acceptable evidence.
+Permission, entitlement and billing evidence must support the approved account
+and budget with honest labels, not claim forensic certainty about provider
+behavior or use post-dispatch usage as authorization.
+
+Resource/failure qualification is required on supported deployments;
+cross-platform optimization and optional MCP, hosted, BYOK or broader agent
+capabilities are separate scopes. A locked-keychain browser page and persistent
+browser sessions are optional UX, provided startup fails closed and recovery
+and re-pairing behavior are documented. Known security defects remain defects.
+This review neither closes the remaining gates nor authorizes production use.
+
 The following research snapshot, operation matrix and proposed experiment
 sequence retain the earlier operation-mediation design as historical evidence.
 Where they require inspection or denial of opaque native operations, the
@@ -407,11 +447,12 @@ milestone above or the accepted trusted-adapter boundary.
 | L5 — Gaia resource gate | ARM64 startup, idle/peak memory, CPU, first-response/retrieval latency and cancellation benchmarks under the enforced limits, plus concurrency/race and crash/rotation tests. | No finite memory control or resource use exceeds the operator-approved limit. |
 | L6 — separately authorized live trial | After L0–L5 pass, obtain separate approval for OAuth app creation, exact scopes, real user authentication, one synthetic inference request, billing and any source transfer. Review fresh CI and independent security evidence; enable only the approved profile. | No approval, any previous gate open, real source data in a synthetic trial, unknown billing, or any containment/policy regression. |
 
-This sequence is a proposal, not authorization or a claim that the live
-integration is available. The current research is at L0's offline contract and
-configuration-testing stage only. The missing cgroup memory controller blocks
-L1 and L5 on Gaia. The full runtime has not been started; all live gates remain
-open and the production runner remains disabled.
+This sequence is historical research evidence, not current stage reporting or
+authorization. At the time of that snapshot only L0's offline contract and
+configuration testing had been exercised; Gaia lacked the memory controller
+and the full runtime had not started. Later approved Apex trials are recorded
+in the threat model. Apply the scoped inference gates above to the actual
+route; general production release remains disabled.
 
 ## Proposed outbound boundary
 

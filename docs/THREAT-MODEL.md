@@ -141,7 +141,7 @@ real target, credentials, exposure or cost.
 | M / remote OAuth | Verify exact issuer/resource, authorised discovery and S256 flow through the selected remote path | Reject local credential fallback, wrong audience, missing scope, unapproved metadata fetch and replayed code/refresh, even behind a loopback relay |
 | V / presentation | Multiple direct temporary edits within one grant, attributable revisions, conflict handling, restore, delete and revocation | Reject quota excess, stale revision, source creation, persistence or sharing escalation, hidden operations and executable content. Remove viewer access and check titles, aggregates, history, caches and streams; no implicit external calls |
 | A / outbound | Verified artifacts, cold-start confinement, approved broker-only wire request, strict output validation and complete job cleanup | Missing or changed dependency, lazy download, direct network, inherited credentials, host files, tools, transport fallback, excessive output or late completion: no unauthorised send, mutation or orphan |
-| A / provider adapter | **Target decision; experimental pieces exist, production route not implemented.** A trusted credential-bearing adapter with a provider-neutral bounded protocol; broker-only token resolution; zero-egress, credential-free worker; independent process, file, DNS and socket capture; kernel/name-only destination policy; explicit informed trust for disclosed opaque native auth, refresh, catalog/discovery, inference and telemetry; Auto processor policy explicitly permits or denies unknown downstream processors | Reject callback-only claims, MODE_EMPTY-as-isolation claims, proxy/DNS/route bypass, ambient proxy/PAC/WPAD, raw token in worker/logs, unknown destination, undisclosed opaque native traffic, over-limit or malformed output, unbounded persistence, uncontained child process, and any Auto transfer without explicit unknown-processor authorization |
+| A / provider adapter | **Experimental live inference; not production approved.** Qualify the actual adapter/runtime and supported deployment using the scoped inference gates below: reviewed pinned artifacts, trusted credential custody, enforced isolation and destination policy, representative independent observations, bounded lifecycle and explicit informed processor trust. A separate worker must be credential-free and zero-egress if one exists | Reject callback-only or MODE_EMPTY-as-isolation claims, unauthorized transfer, direct-network or required-proxy bypass, raw tokens outside authorized custody, malformed/over-limit output, uncontrolled tools or persistence, orphaned processes, and Auto transfer without explicit unknown-processor authorization |
 | T / remote profile | Authenticated edge-to-broker routing, OAuth across the actual topology, least disclosure, isolation, redacted logs and teardown | Reject cross-customer routing, stripped auth, control-plane exposure, a broker-access key outside broker custody or policy bypass; infrastructure identity alone never grants data |
 | S / personal hosted, optional | For the chosen route: documented support, a registered client presenting its own credential or key with identity and custody the broker can verify, short-lived, audience-bound, sender-constrained user OAuth, distinct processor and transfer grants, a separate one-shot consent and one request to an isolated fixture-only broker. A fresh, independent broker nonce bound to the run and request returns through the authenticated round trip, and the receipt matches the host tool result and trusted broker evidence | Static Sites-only output; unverifiable client identity or custody; broker credentials or keys in the adapter or host; a forwarded bearer; an IP address, client label, personal visibility, unsigned header or DPoP alone treated as identity; replayed, expired or revoked token, grant or nonce; unchecked error bodies; fixture or control endpoint reuse; relay or route fallback; live data or a second request. Unknown stays unknown |
 | W / external effect | Independently reviewed decision, matched actor, exact target, current permission, payload, audience and provider evidence | Deny changed head, unverifiable required condition, new member or altered mentions. Ambiguous delivery requires reconciliation; cleanup is another operation |
@@ -191,9 +191,9 @@ The experimental branch now has an optional, disabled-by-default
 source-bound column proposal path. When separately approved, it projects only
 an operator-selected registered Public/read-only source's ID, title and kind;
 the broker accepts only one `addColumn` for that exact ID and rechecks source
-eligibility before the separate one-shot view decision. Synthetic contract
-tests cover the local path, not live provider dispatch or Apex deployment. The
-new metadata scope is not enabled by this code change.
+eligibility before the separate one-shot view decision. Contract tests cover the local path; the live Apex observations below are
+separate evidence, not production qualification. The metadata scope requires
+explicit trusted configuration and consent, not merely enabling code.
 
 The CLI release is mutable and no independent signed provenance attestation
 has been established. The development host's ARM64 cgroup v2 controllers do
@@ -202,21 +202,71 @@ to bypass this limitation. Configuration tests and a separate
 network-namespace smoke test do not establish runtime containment or actual
 subscription behavior.
 
-Production gates remain: independently reviewed artifact provenance and
-license handling; end-to-end resource-limited containment from first
-instruction through cleanup; complete startup/auth/refresh/catalog/inference/
-telemetry socket capture; proof that only authorized broker egress is
-reachable; credential, log, persistence, tool and extension attacks; model
-Auto and usage-event validation; independent credential-permission and billing
-verification; and supported-platform resource/cancellation benchmarks. An
-offline synthetic endpoint cannot establish entitlement, downstream processor
-identity or production TLS inspection.
+### Scoped inference release gates (reviewed 22 December 2026)
 
-### Open follow-ups from the 21 December 2026 Apex trial
+These replace the preceding broad research checklist for this inference route,
+consistent with the accepted trusted-adapter boundary in ADR 0003. They are
+acceptance criteria, not a release approval. Qualify the actual runtime and
+declared supported deployment; an unsupported platform or optional feature
+stays disabled without blocking other qualified configurations. The current
+public/synthetic metadata scope does not qualify private content, arbitrary
+tools, provider writes or a general-purpose autonomous-agent sandbox.
+
+| Gate retained | Minimum release evidence | Current position |
+|---|---|---|
+| P1 / artifacts and custody | Reviewed official artifact origin, exact SDK/native-runtime hashes and compatibility, license/notices and dependency checks; immutable deployed artifacts with no first-run download/update. OS keychain custody, private encrypted storage and redacted diagnostics; scoped independent review of the implemented trust boundaries, including recovery if shipped | Artifact pins and native keychain operation exist; backup/restore was exercised. Artifact/license and security review are not signed off |
+| P2 / broker authority and data | Current authenticated consent, exact processor/source/projection binding, required checks and revocation; durable debit/audit before send, no automatic retry of unknown outcomes. Strict untrusted result validation and a separate operator decision before a view change. Focused success, denial, race and persistence-failure tests | Approved public-source requests and rejected proposals were exercised. Those observations do not replace the full applicable authorization/failure tests |
+| P3 / actual runtime and egress | Non-root, resource-limited confinement before runtime execution; no host credential/control sockets or unauthorized tools. Adapter egress only through the authorized broker path, with enforced destination policy. Test relevant direct IPv4/IPv6, DNS, relay/proxy and file/exec bypasses; independently observe representative startup, inference and failure/cleanup runs | Private-namespace and lifecycle observations exist. Enforcement-level negative tests and native-runtime/environment evidence remain incomplete; logs alone do not close this gate |
+| P4 / bounded failure and operations | Enforced time/CPU/memory/process limits; cancellation, timeout, crash and concurrency cleanup on each declared supported deployment. Restart fails closed when keys/consent are unavailable; documented recovery and re-pairing behavior. No late mutation or unbounded orphaned process | Apex restart/unlock, one isolated key restore and normal process cleanup were observed. Cancellation/crash/concurrency and enforced resource-limit qualification remain open |
+| P5 / informed processor and account trust | Verify account identity and document applicable permission/entitlement and billing evidence, labeling operator assertions and unknowns. Explicit consent for opaque provider traffic and unknown Auto downstream processors; enforce local disclosure/submission budgets. Never treat optional model/usage events as pre-transfer authority or unknown cost as zero | Explicit experimental consent and a local ledger exist. A production trust decision and account/permission/entitlement/billing evidence still need review |
+
+The following requirements are dropped, narrowed or separated:
+
+- **No separate Copilot-child gate for in-process mode.** Inspect the actual
+  adapter/native library and any children it creates. Do not require a
+  credential-free adapter: it is explicitly the credential-bearing trust
+  boundary. Any separate untrusted worker still receives no credentials.
+- **Representative independent evidence, not exhaustive continuous capture.**
+  Keep OS enforcement and focused bypass tests mandatory. Capture the relevant
+  lifecycle/traffic paths; an unexercised optional path remains disabled.
+  Do not require every opaque provider sub-operation to be independently
+  decrypted or identified when destination-only policy and informed trust
+  satisfy the declared deployment requirements.
+- **TLS inspection is deployment-specific.** It is not a blanket blocker for
+  the accepted destination-only route. If an operator requires operation-level
+  inspection, required proxies or enterprise hooks, that deployment must
+  enforce them or deny the affected operation; no fallback around a denial.
+- **Signed attestations are preferred evidence, not an unconditional vendor
+  dependency.** Reviewed official origin, immutable pins, compatibility and
+  license handling remain mandatory. An unsigned artifact needs an explicit
+  documented provenance/trust decision; a hash alone is not source provenance.
+- **Provider billing and permission evidence, not forensic certainty.**
+  Require a reviewed account/permission/entitlement/budget basis with honest
+  unknowns, not independent reconstruction of every provider charge. Do not
+  claim least privilege, known downstream identity or exact costs without
+  supporting evidence; deny when the declared policy requires unavailable facts.
+- **Bounded resource/failure tests, not a cross-platform performance project.**
+  Measure enough to validate configured limits and deadlines on supported
+  deployments. Optimizing idle memory, latency or other platforms is follow-up
+  work unless a published support/SLO claim requires it. Gaia's missing memory
+  controller blocks qualification there, not an independently qualified host.
+- **Focused injection/tool denial tests, not perfect model obedience.**
+  Prompt-injection resistance is not proven by a normal model response.
+  Enforce host/data/action boundaries and test representative malicious inputs;
+  do not require proof that all possible prompts are harmless.
+- **Optional features are not inference blockers.** A browser-visible locked
+  page, persistent browser sessions, MCP/hosted/BYOK integrations and broader
+  autonomous-agent features are separate work. Fail-closed startup with an
+  actionable CLI/journal message and documented re-pairing is acceptable.
+
+No gate was closed merely by this scope review. Known enforcement defects
+remain defects; fixture or observer results are not production proof.
+
+### Trial follow-ups and operational notes (updated 22 December 2026)
 
 - Approval card read `proposal.SelectedSourceID` while the API emits
   `selectedSourceId`, so it displayed "Selected public source: None". Fixed in
-  the working tree (`web/static/assets/view-decisions.js`); not yet deployed.
+  `web/static/assets/view-decisions.js` and deployed in the experimental build.
 - Browser-registered HTTP sources can now be removed
   (`POST /v1/admin/http-sources/{id}/remove`, body `approved:true`). The broker
   commits an audit record and an insert-only `http-source-removed` tombstone,
@@ -232,12 +282,11 @@ identity or production TLS inspection.
   message ("source ID was removed and cannot be reused"), unit-tested only. A collection in flight at removal time
   could briefly re-persist observations (narrow race, mitigated not closed).
 - Status bar "agent calls" read the in-process fake agent's counter, which
-  stays 0 on the live path. Changed in the working tree to show the
+  stays 0 on the live path. Changed and deployed to show the
   broker-recorded trial submissions (ledger count, not successful responses)
-  when a live trial budget is bound; not yet deployed.
-- The worker socket directory under `/run` and the manager units are recreated
-  by hand after reboot; they need persistent, reviewed provisioning (tmpfiles
-  and unit files) with a preflight that reports the actual refusal reason.
+  when a live trial budget is bound.
+- The worker socket directory under `/run` and manager units now use persistent
+  provisioning (tmpfiles and unit files); reboot evidence is recorded below.
 - Unconfirmed-outcome errors were opaque to the operator; the server logs the
   error string. The 503 now carries a fixed `code`: `not_released` when the
   broker's recorded submission count did not change (the debit is committed
@@ -254,11 +303,13 @@ identity or production TLS inspection.
   Apex on 22 December (see recovery-drill evidence below). These offline
   commands are not audited in the chain. The CLI now
   prints an actionable locked-keychain hint on stderr/journal; a
-  browser-visible "locked" state is still open and would need a deliberate
-  degraded listener that serves no data (a fail-closed design decision).
+  browser-visible "locked" state is optional UX work, not an inference release
+  gate; it would need a deliberate degraded listener that serves no data.
   Unlock procedure and its duplicate-daemon pitfall are in `docs/RUNNING.md`.
-- A service restart ends every in-memory browser session; consider the effect
-  on pending proposals and trial approvals.
+- A service restart ends every in-memory browser session; re-pairing is
+  documented behavior, not itself a release blocker. Verify durable proposal
+  decisions and current consent across restart under P2/P4; persistent sessions
+  are optional.
 
 ### Plan for the next trial consent (not yet approved)
 
