@@ -116,7 +116,7 @@ A disk runtime directory holds one installation and at most one store per profil
 
 - Each profile has its own databases, lock, root key entry in the OS credential store (`root/<profile id>`), cached observations, audit, grants and connection settings. A record from one profile does not decrypt in the other.
 - Each run also has its own event stream. After a restart or a profile switch the browser reloads its snapshot instead of resuming from an old event ID.
-- The fixture profile never registers live sources, and the live profile has no simulated world, fixture vault, fixture hooks, lab routes (`/v1/fixture/*`), seeded views or agent.
+- The fixture profile never registers live sources, and the live profile has no simulated world, fixture vault, fixture hooks, lab routes (`/v1/fixture/*`), fixture-seeded views or fixture agent.
 - Memory storage creates a new identity on every start and keeps nothing.
 - One local operator (`local`) owns every profile. Workspaces organise views and are not security boundaries.
 
@@ -285,6 +285,7 @@ Without `--mode live` CtrlAltDek makes no outbound requests. `ctrlaltdek routes 
 - In the trusted **Connections** panel, a paired operator can add a public Atom, RSS or JSON source and approve its destination. Browser-registered URLs cannot contain credentials or query strings; JSON needs ID and title field mappings. Registration is audited, persists with disk storage, and starts collection without a restart. A source may be disabled using its connection; deletion and editing are not yet supported.
 - Git sources run a hardened `git log` that cannot execute repository-configured programs.
 - Live sources are labelled **LIVE**; each HTTP source has its own connection in the trusted panel that can be disabled.
+- At startup, registered live sources create a **Live overview** in the personal workspace, with one read-only column per source, plus **Service status**, **Reading list** and **Repository activity** views for matching source types. These starter views are created only when that workspace has no view history; with disk storage they persist and are not recreated after deletion.
 - Normal Linux x64 builds support configured user-requested inference; provider writes remain disabled. HTTPS credential setup uses OS custody and does not itself configure inference. A live profile without registered sources has no synthetic observations.
 
 ### Production inference (Linux x64)
@@ -514,7 +515,7 @@ Earlier builds accepted `--http-sources` and `--git-repo` in the default fixture
 3. Settings made on the earlier runtime are not carried over: every registered source starts enabled. Remove a source from the file, or disable its connection again, before relying on it being off.
 4. The `--fixture` flag no longer exists; use `--mode`.
 
-Live GitHub reads, provider writes and the Copilot adapter are **not enabled** in this build (see [ADR 0003](adr/0003-agent-transport.md) and the [roadmap](../ROADMAP.md)).
+Live GitHub reads and provider writes remain disabled. Configured managed Copilot inference is supported in normal builds on the qualified Linux x64 deployment; see [Production inference](#production-inference-linux-x64) and [ADR 0003](adr/0003-agent-transport.md).
 
 The provider-neutral custody architecture and current experimental status are
 tracked in [ADR 0009](adr/0009-headless-vault-and-provider-custody.md). Do not
