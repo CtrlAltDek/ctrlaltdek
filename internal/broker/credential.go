@@ -62,7 +62,7 @@ func (a CopilotAutoAdapter) serveCredentials(ctx context.Context, conn net.Conn,
 					g.Releases < 1 || !g.Terms.AllowCredentialHandoff || cfg == nil || !cfg.Consent.AllowCredentialHandoff ||
 					!b.permitsLive(g.Terms.Scope) || contains(b.org.DenyOperations, ModelCredentialOp) ||
 					digest("processor-terms", g.Terms) != digest("processor-terms", b.liveTerms()) ||
-					b.now().Before(g.Terms.IssuedAt) || !b.now().Before(g.Terms.ExpiresAt) ||
+					!g.Terms.activeAt(b.now()) ||
 					!waiting || wait.grant != g.Terms.Scope.ID ||
 					current.RequestID != req.RequestID || current.ProfileID != cfg.ProfileID ||
 					current.ProcessorID != g.Terms.Binding.Registration || current.CredentialGeneration != cfg.CredentialGeneration ||

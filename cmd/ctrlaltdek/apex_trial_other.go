@@ -16,6 +16,8 @@ import (
 
 type apexTrialStartup struct{}
 
+func (*apexTrialStartup) production() bool { return false }
+
 func newApexTrialStartup(path string) (*apexTrialStartup, error) {
 	if path != "" {
 		return nil, errors.New("Apex trial requires Linux")

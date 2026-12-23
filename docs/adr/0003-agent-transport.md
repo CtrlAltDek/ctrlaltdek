@@ -1,7 +1,19 @@
 # ADR 0003 — Agent transport and the Copilot adapter
 
-Status: **simulated adapter accepted; trusted provider-adapter target accepted;
-general release disabled** (December 2026).
+Status: **managed Copilot inference accepted on the qualified Linux x64
+deployment** (December 2026). Normal builds support configured user-requested
+inference without expiring trial consent or mandatory submission budgets.
+OS credential custody, pinned isolated execution, mediated egress, source/data
+authority, hooks, revocation and durable pre-send audit remain required.
+Projection/resource limits apply per request; view mutations still require
+a separate operator decision. Provider opacity and Auto routing are disclosed,
+configurable trust choices. Other runtime profiles and provider writes are
+not qualified by this decision. APEX is not a product dependency.
+
+The experimental assessments below are historical evidence, not standing
+requirements to renew production inference approval.
+
+## Historical trial scope
 
 On 21 December the operator authorized a time-limited Apex experiment for up to
 five additional broker-authorized submissions using ordinary prompts and

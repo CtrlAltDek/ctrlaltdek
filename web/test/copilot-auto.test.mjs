@@ -61,6 +61,14 @@ test("selected-view experimental inference is clearly labelled", async () => {
   assert.match(C.readiness(state, view, false).message, /Experimental live inference/);
 });
 
+test("production inference discloses provider limitations without a trial approval", async () => {
+  const state = await C.availability(async () => ({ available: true }));
+  const ready = C.readiness(state, view, false);
+  assert.equal(ready.enabled, true);
+  assert.match(ready.message, /Auto selects the model.*Provider traffic is opaque/);
+  assert.doesNotMatch(ready.message, /Experimental|approval|budget/);
+});
+
 test("availability exposes only validated public source selector metadata", async () => {
   const state = await C.availability(async () => ({
     available: true,

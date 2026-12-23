@@ -177,48 +177,43 @@ network reachability must be independently confined from process creation.
 Destination-only confinement is not evidence that native auth, discovery,
 inference or telemetry is operation-controlled or transparent.
 
-This design is accepted as a target decision. Experimental protocol, launcher,
-channel and OAuth pieces exist. A product-side Apex exchange coordinator now
-connects the broker's managed-egress and credential exchange to the experimental
-supervisor lifecycle interface. A trusted-only in-process app entrypoint binds
-an exact selected view and returns the bounded message from the broker's
-retained, validated response, with a broker-owned proposal only when a valid
-patch is present; it does not apply the proposal. Both handoff entry points
-remain hard-disabled, and the default app has no configured live broker or runner.
-Trusted in-process setup can now bind a persistent live app to the existing
-five-submission Apex trial broker and its own view service. This does not
-configure a runner, collect credentials, or enable inference.
-Trusted startup can also resolve that trial configuration after opening the
-profile's store and audit, allowing credential readiness to be checked before
-the broker is constructed. Missing credentials or invalid setup stop startup;
-the broker is not replaced while requests are active.
+The managed Copilot path is qualified for the supported Linux x64 deployment
+and enabled in normal builds when explicitly configured. Trusted startup binds
+the persistent profile, OS-held credential, pinned runtime and mediated egress
+before constructing the broker. A paired user's explicit request does not need
+an expiring trial approval or mandatory usage budget. Source/read authority,
+processor configuration, selected revision, field projection, hooks, revocation
+and durable pre-send audit remain enforced. Legacy trial configuration retains
+its own expiry and budget. Missing credentials or invalid setup stop startup;
+the broker is not replaced while requests are active. Validated model output
+returns a bounded message and optional broker-owned proposal, never an applied
+view mutation.
 The authenticated operator API accepts a selected-view prompt, but cannot configure
 the runner: its launch binding is injected explicitly by trusted in-process code.
 Fixture and unconfigured requests fail closed. Synthetic tests use a
 fake supervisor, in-memory fixture credentials and a local rejecting proxy; they
 do not establish runtime containment or actual inference. The concrete Apex
-manager remains in the separate research module. The actual process boundary,
-key lifecycle, network capture, proxy behavior, opaque native traffic and
-independent containment gates remain outstanding; see
+manager remains in the separate module. Actual runtime denial/failure evidence
+and the supported-profile limitations are recorded in the
+[threat model](THREAT-MODEL.md#22-december-2026-release-qualification); see
 [ADR 0003](adr/0003-agent-transport.md#accepted-provider-neutral-target-boundary) and
 its [architecture](diagrams/copilot-adapter-architecture.mmd) and
 [trust-boundary](diagrams/copilot-adapter-trust-boundaries.mmd) diagrams.
 
-The paired control API's `GET /v1/agent/copilot-auto` currently returns
-`{"available":false,"reason":"Copilot Auto runtime is disabled"}`, including
-when a launch binding is injected. `POST /v1/agent/copilot-auto` requires a
+The paired control API's `GET /v1/agent/copilot-auto` reports configured
+availability, not authorization. `POST /v1/agent/copilot-auto` requires a
 session, CSRF token and approved origin. Its strict JSON body is
 `{"prompt":"...","workspace":"personal","viewId":"...","revision":1}`.
-The prompt is 1–1000 characters and nonblank, identifiers use the standard
+The prompt is 1–4000 characters and nonblank, identifiers use the standard
 view identifier format, and revision is a positive integer. On confirmed
 success it returns `{"message":"...","proposal":null}` or a broker-owned
 proposal in place of `null`; it never applies a proposal. Invalid bodies
 return 422. Unavailable or unconfirmed execution returns 503 without internal
-error details and must not be automatically retried. The runtime remains
-disabled even with the process-local launch binding.
-Availability is advisory, not transfer authorization: the runtime gate, a valid
-trusted launch, a matching live app/view binding and current broker transfer
-consent are all required. The request path rechecks the binding and consent.
+error details and must not be automatically retried. One request runs at a time
+through cleanup; overlaps return 409 without starting another operation.
+A trusted launch, matching live app/view binding and current broker data
+authority remain required. Provider opacity and Auto routing are disclosed
+operator choices, not additional technical release gates.
 
 ### Registration, not provider name
 

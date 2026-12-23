@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +34,7 @@ func NewApexManagedLifecycle(cfg ApexSystemdConfig, socket string) (*ApexManaged
 }
 
 func (l *ApexManagedLifecycle) RunWithSupervisor(ctx context.Context, action func(context.Context, *net.UnixConn) error) error {
-	if !verifiedApexCapabilityHandoff && !experimentalApexTrialBuild {
+	if runtime.GOARCH != "amd64" && !experimentalApexTrialBuild {
 		return ErrApexLiveDisabled
 	}
 	return l.run(ctx, action)

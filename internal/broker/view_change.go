@@ -176,7 +176,7 @@ func (b *Broker) viewAuthorityLocked(p ViewPatchProposal) bool {
 		p.PolicyDigest == b.transferPolicyDigest() && p.TermsDigest == digest("processor-terms", b.liveTerms()) &&
 		p.TermsDigest == digest("processor-terms", g.Terms) &&
 		contains(g.Terms.Scope.Workspaces, p.Patch.WorkspaceID) &&
-		!b.now().Before(g.Terms.IssuedAt) && b.now().Before(g.Terms.ExpiresAt) && b.now().Before(p.ExpiresAt) &&
+		g.Terms.activeAt(b.now()) && b.now().Before(p.ExpiresAt) &&
 		slices.Equal(p.RequiredHooks, b.hooks.RequiredFor(ViewPatchOp, b.org.RequireHooks[ViewPatchOp]))
 }
 
@@ -488,7 +488,7 @@ func (o LiveViewOperator) Decide(ctx context.Context, decision ViewPatchDecision
 			}
 			b.viewClaims[p.ModelRequestID] = claim
 			if ctx.Err() != nil || !b.now().Before(p.ExpiresAt) ||
-				!b.now().Before(b.transfers[p.GrantID].Terms.ExpiresAt) {
+				!b.transfers[p.GrantID].Terms.activeAt(b.now()) {
 				return ErrViewOutcomeUnknown
 			}
 			mutationErr := mutate()

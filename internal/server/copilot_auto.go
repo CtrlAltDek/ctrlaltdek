@@ -76,7 +76,14 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 		writeErr(w, http.StatusServiceUnavailable, "Copilot Auto request unavailable or not confirmed; do not retry automatically")
 		return nil
 	}
-	usedBefore, boundBefore := s.app.Broker.TrialSubmissions()
+	if !s.copilotBusy.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code": "request_in_progress", "error": "An inference request is already in progress; this request was not sent.",
+		})
+		return nil
+	}
+	defer s.copilotBusy.Store(false)
+	usedBefore, boundBefore := s.app.Broker.ModelSubmissions()
 	result, err := run(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, broker.ErrSelectedQueryUnauthorized) {
@@ -94,10 +101,10 @@ func (s *Server) handleCopilotAuto(w http.ResponseWriter, r *http.Request, run f
 			return nil
 		}
 		s.log.Warn("copilot auto request not confirmed", "error", err.Error())
-		// The broker commits the submission debit before any send, so an
+		// The broker commits the transfer record before any send, so an
 		// unchanged recorded count proves nothing was released. Any other
 		// state stays unconfirmed; the error text is never exposed.
-		if usedAfter, boundAfter := s.app.Broker.TrialSubmissions(); boundBefore && boundAfter && usedAfter == usedBefore {
+		if usedAfter, boundAfter := s.app.Broker.ModelSubmissions(); boundBefore && boundAfter && usedAfter == usedBefore {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"code":  "not_released",
 				"error": "Copilot Auto request was refused before anything was sent; no model submission was recorded.",

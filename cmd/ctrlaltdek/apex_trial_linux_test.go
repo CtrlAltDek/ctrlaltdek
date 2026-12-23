@@ -34,6 +34,56 @@ func testApexTrialFile() apexTrialFile {
 		AcceptOpaqueNativeTraffic: true, AllowUnknownDownstream: true, AllowCredentialHandoff: true}
 }
 
+func TestProductionInferenceConfigurationNeedsNoTrialApproval(t *testing.T) {
+	config := testApexTrialFile()
+	config.Production, config.SelectedViewOnly = true, true
+	config.ConsentID, config.ApprovedAt, config.TTLSeconds = "", time.Time{}, 0
+	config.IncludeSelectedPublicSourceMetadata = true
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeApexTrialFile(raw, time.Now().Add(30*24*time.Hour))
+	if err != nil {
+		t.Fatal("production configuration expired:", err)
+	}
+	startup := &apexTrialStartup{config: decoded, digest: sha256.Sum256(raw)}
+	transfer := startup.trial(profile.Identity{Operator: profile.LocalOperator}, "generation", "123").Transfer
+	if !startup.production() || !transfer.UserRequested || transfer.LiveTrial ||
+		transfer.MaxReleases != 0 || transfer.MaxTotalReleases != 0 || transfer.Scope.TTL != 0 ||
+		transfer.Consent.ID != "" || !transfer.Consent.ApprovedAt.IsZero() ||
+		!transfer.Scope.SelectedViewOnly || !transfer.Scope.SelectedPublicSourceMetadata {
+		t.Fatal("production formatter introduced trial restrictions or lost the selected-source projection")
+	}
+	if err := validateApexTrialCurrent(raw, startup.digest, time.Now().Add(30*24*time.Hour)); err != nil {
+		t.Fatal("current production configuration expired:", err)
+	}
+	for _, change := range []func(*apexTrialFile){
+		func(c *apexTrialFile) { c.ConsentID = "legacy-consent" },
+		func(c *apexTrialFile) { c.ApprovedAt = time.Now() },
+		func(c *apexTrialFile) { c.TTLSeconds = 3600 },
+		func(c *apexTrialFile) { c.MaxTotalSubmissions = 5 },
+		func(c *apexTrialFile) { c.MaxConsentSubmissions = 5 },
+		func(c *apexTrialFile) { c.SelectedViewOnly = false },
+		func(c *apexTrialFile) { c.AcceptOpaqueNativeTraffic = false },
+		func(c *apexTrialFile) { c.AllowUnknownDownstream = false },
+		func(c *apexTrialFile) { c.AllowCredentialHandoff = false },
+	} {
+		changed := config
+		change(&changed)
+		raw, err := json.Marshal(changed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeApexTrialFile(raw, time.Now()); err == nil {
+			t.Fatal("production mode silently ignored trial controls or provider configuration")
+		}
+		if err := validateApexTrialCurrent(raw, startup.digest, time.Now()); err == nil {
+			t.Fatal("changed production configuration retained old authority")
+		}
+	}
+}
+
 func TestDecodeApexTrialFileRequiresExplicitCurrentConsent(t *testing.T) {
 	config := testApexTrialFile()
 	raw, err := json.Marshal(config)

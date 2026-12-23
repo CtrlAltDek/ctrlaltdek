@@ -34,7 +34,8 @@ Useful flags:
 | `--fixture-sources n` | `0` | Fixture profile only: extra synthetic sources for benchmarks. |
 | `--http-sources file` | none | Live profile only: registered read-only HTTP JSON/RSS/Atom sources. |
 | `--enable-copilot-credential-setup` | false | Enable experimental HTTPS token setup for a persistent Linux live profile using OS key custody; does not enable inference. |
-| `--apex-trial-config file` | none | Experimental Linux-only trial composition; disabled in normal builds. See [Apex Copilot trial](#apex-copilot-trial-experimental). |
+| `--inference-config file` | none | Configured user-requested inference on qualified Linux x64; no trial expiry or mandatory submission budget. |
+| `--apex-trial-config file` | none | Legacy experimental Linux trial composition, retaining explicit expiry and budgets. Mutually exclusive with `--inference-config`. |
 | `--git-repo path` | none | Live profile only: local Git commit metadata (repeatable; no network). |
 
 A flag that belongs to the other profile is refused at startup (`mixed fixture and live inputs`), as is a simulated vault with disk storage. Use `./bin/ctrlaltdek routes --mode fixture|live` to print a profile's default route and egress manifest.
@@ -256,17 +257,71 @@ Without `--mode live` CtrlAltDek makes no outbound requests. `ctrlaltdek routes 
 - In the trusted **Connections** panel, a paired operator can add a public Atom, RSS or JSON source and approve its destination. Browser-registered URLs cannot contain credentials or query strings; JSON needs ID and title field mappings. Registration is audited, persists with disk storage, and starts collection without a restart. A source may be disabled using its connection; deletion and editing are not yet supported.
 - Git sources run a hardened `git log` that cannot execute repository-configured programs.
 - Live sources are labelled **LIVE**; each HTTP source has its own connection in the trusted panel that can be disabled.
-- Live inference is disabled in normal builds; provider writes are disabled. The optional HTTPS credential setup uses OS custody on supported Linux systems and does not enable inference. A live profile with no registered sources is empty unless the experimental synthetic trial is configured.
+- Normal Linux x64 builds support configured user-requested inference; provider writes remain disabled. HTTPS credential setup uses OS custody and does not itself configure inference. A live profile without registered sources has no synthetic observations.
+
+### Production inference (Linux x64)
+
+Use the normal `make build` binary with `--inference-config /absolute/trusted/inference.json`.
+The qualified deployment uses Linux x64, systemd and the existing pinned managed
+runtime; other runtime deployments are not qualified. APEX is not a product
+dependency: the borrowed Apex VM and historical file names are deployment details.
+The runtime root, manifest, manager and exact destination allowlist must already
+be installed and verified as described below. Disk storage, OS key custody,
+HTTPS and a ready provider credential are required.
+
+```json
+{
+  "version": 1,
+  "production": true,
+  "root": "/absolute/trusted/runtime-root",
+  "manifest": "/absolute/trusted/runtime-manifest.json",
+  "manifestSha256": "<sha256-of-exact-manifest-bytes>",
+  "socketDir": "/absolute/trusted/socket-directory",
+  "managerSocket": "/absolute/trusted/manager.sock",
+  "destinations": ["<configured-provider-host>:443"],
+  "selectedViewOnly": true,
+  "includeSelectedViewData": false,
+  "includeSelectedViewQuery": false,
+  "includeSelectedPublicSourceMetadata": true,
+  "acceptOpaqueNativeTraffic": true,
+  "allowUnknownDownstream": true,
+  "allowCredentialHandoff": true
+}
+```
+
+Omit `consentId`, `approvedAt`, `ttlSeconds` and submission-budget fields.
+A paired operator's explicit request initiates inference; there is no additional
+time-bound approval or mandatory usage budget. Source/read policy, selected
+revision, permitted fields, required hooks, revocation and durable audit still
+control disclosure. Projection limits apply per request, not over the profile's
+lifetime. One HTTP inference runs at a time, including cancellation cleanup;
+overlapping requests are refused without submission. Model output cannot apply
+a view change: review its proposal separately in **Needs you**.
+
+Auto chooses the model and its downstream processor may be unknown; native
+provider traffic is opaque. These are disclosed operator/provider trust choices,
+not claims of operation-level TLS inspection or exact billing control. The
+configuration records acceptance; refusing those choices leaves this provider
+unavailable without blocking the independent core or other qualified providers.
+Provider credential expiry and request/resource limits still apply.
+
+Trusted configuration and manifest changes are checked before launch and
+handoff. Apply changes with a controlled restart; editing a file does not cancel
+an already-running request. Preserve encrypted data and historical trial audit
+when switching modes. Restart requires browser re-pairing, not renewed inference
+consent.
+
+Production audit/grant records extend the persistent format. Before the first
+upgrade, stop the service and take a private consistent snapshot of the encrypted
+profile. Rolling back to an older binary requires that matching snapshot; do not
+expect it to decode the new records. Provider credentials remain in OS custody.
 
 ### Apex Copilot trial (experimental)
 
-Normal builds keep both live gates disabled. `make build-apex-trial` (or a
-Linux build with `-tags cad_apex_experimental_trial`) enables only the managed
-path; it is not production-release verification. It still requires the
-root-owned, time-limited trial configuration, broker authorization and the
-runtime's confinement checks. The native runtime can read some host kernel
-metadata, and isolation has not been proven throughout its lifetime. Saving
-a credential does not enable inference.
+This legacy mode deliberately retains root-owned, time-limited trial approval
+and submission budgets. The qualified managed Linux x64 path works in normal
+builds; `make build-apex-trial` remains for explicitly experimental builds, not
+as a production requirement. Saving a credential does not configure inference.
 
 The optional `--apex-trial-config` requires a Linux live profile, persistent
 disk storage, OS key custody and HTTPS. First, start the normal HTTPS service

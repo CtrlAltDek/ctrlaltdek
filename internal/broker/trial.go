@@ -49,6 +49,11 @@ func (b *Broker) loadTrialBudget(selected *profile.Identity) error {
 	for i := len(history) - 1; i >= 0; i-- {
 		r := history[i]
 		switch {
+		case r.UserRequestedInference:
+			if r.Kind != "model.transfer" || r.Simulated || r.Decision != ModelPolicyAuto ||
+				r.TrialState != "" || r.TrialSubmission != 0 {
+				return errors.New("broker: inconsistent user-requested inference evidence")
+			}
 		case r.Kind == "model.trial.bound":
 			if bound || budget == nil || r.Simulated || r.TrialSubmission != 0 ||
 				r.TrialState != digest("trial-budget", trialBudget{Profile: budget.Profile}) {
@@ -75,7 +80,7 @@ func (b *Broker) loadTrialBudget(selected *profile.Identity) error {
 		b.trial = budget
 		return nil
 	}
-	if selected == nil {
+	if selected == nil || b.liveTransfer != nil && b.liveTransfer.UserRequested {
 		return nil
 	}
 	initial := trialBudget{Profile: *selected}
@@ -100,5 +105,22 @@ func (b *Broker) TrialSubmissions() (used int, ok bool) {
 	if b.trial == nil {
 		return 0, false
 	}
+
 	return b.trial.Submissions, b.fault == nil
+}
+
+// ModelSubmissions reports confirmed broker transfers, not provider charges.
+// A fault makes the count a lower bound rather than safe-retry evidence.
+func (b *Broker) ModelSubmissions() (used int, reliable bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sim || b.liveTransfer == nil {
+		return 0, false
+	}
+	for _, record := range b.audit.List(math.MaxInt) {
+		if record.Kind == "model.transfer" && !record.Simulated {
+			used++
+		}
+	}
+	return used, b.fault == nil
 }

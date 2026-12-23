@@ -116,12 +116,28 @@ func New(cfg Config) (*Broker, error) {
 // NewLiveTrial binds this trusted entrypoint to one explicitly selected,
 // persistent live profile. It does not configure or launch a worker.
 func NewLiveTrial(cfg Config, selected profile.Identity) (*Broker, error) {
+	if cfg.LiveTransfer == nil || !cfg.LiveTransfer.LiveTrial || cfg.LiveTransfer.UserRequested {
+		return nil, ErrReadOnly
+	}
+	return newLiveProfileBroker(cfg, selected)
+}
+
+// NewLiveInference binds normal user-requested inference to the actual live
+// profile without imposing the experimental trial's expiry or debit ceiling.
+func NewLiveInference(cfg Config, selected profile.Identity) (*Broker, error) {
+	if cfg.LiveTransfer == nil || cfg.LiveTransfer.LiveTrial || !cfg.LiveTransfer.UserRequested {
+		return nil, ErrReadOnly
+	}
+	return newLiveProfileBroker(cfg, selected)
+}
+
+func newLiveProfileBroker(cfg Config, selected profile.Identity) (*Broker, error) {
 	store, ok := cfg.Persist.(interface{ Profile() profile.Identity })
 	if !ok || cfg.Audit == nil || !cfg.Audit.Uses(cfg.Persist) ||
 		selected.Validate() != nil || selected.Mode != profile.Live ||
 		selected.Operator != profile.LocalOperator || !selected.Persistent ||
 		store.Profile() != selected || cfg.Simulated || cfg.LiveTransfer == nil ||
-		!cfg.LiveTransfer.LiveTrial || cfg.LiveTransfer.Installation != string(selected.Installation) ||
+		cfg.LiveTransfer.Installation != string(selected.Installation) ||
 		cfg.LiveTransfer.ProfileID != string(selected.Profile) {
 		return nil, ErrReadOnly
 	}
@@ -129,7 +145,7 @@ func NewLiveTrial(cfg Config, selected profile.Identity) (*Broker, error) {
 }
 
 func newBroker(cfg Config, selected *profile.Identity) (*Broker, error) {
-	if cfg.LiveTransfer != nil && cfg.LiveTransfer.LiveTrial {
+	if cfg.LiveTransfer != nil && (cfg.LiveTransfer.LiveTrial || cfg.LiveTransfer.UserRequested) {
 		if selected == nil {
 			return nil, ErrReadOnly
 		}

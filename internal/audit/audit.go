@@ -36,6 +36,7 @@ type Record struct {
 	TransferState             string    `json:"transferState,omitempty"`
 	TrialState                string    `json:"trialState,omitempty"`
 	TrialSubmission           int       `json:"trialSubmission,omitempty"`
+	UserRequestedInference    bool      `json:"userRequestedInference,omitempty"`
 	Classification            string    `json:"classification,omitempty"`
 	DistinctItems             int       `json:"distinctItems,omitempty"`
 	DistinctFields            int       `json:"distinctFields,omitempty"`

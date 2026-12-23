@@ -99,6 +99,9 @@ type LiveTransferConfig struct {
 	MaxTotalReleases                int
 	// LiveTrial requires the separately bound NewLiveTrial entrypoint.
 	LiveTrial bool
+	// UserRequested enables configured inference initiated by the trusted user
+	// interface, without an expiring trial approval or mandatory usage budget.
+	UserRequested bool
 }
 
 func (c LiveTransferConfig) clone() LiveTransferConfig {
@@ -122,7 +125,12 @@ type processorTerms struct {
 	MaxReleases            int    `json:"MaxReleases,omitempty"`
 	MaxTotalReleases       int    `json:"MaxTotalReleases,omitempty"`
 	Live                   bool   `json:"Live,omitempty"`
+	UserRequested          bool   `json:"UserRequested,omitempty"`
 	IssuedAt, ExpiresAt    time.Time
+}
+
+func (t processorTerms) activeAt(now time.Time) bool {
+	return !now.Before(t.IssuedAt) && (t.UserRequested || now.Before(t.ExpiresAt))
 }
 
 // The ledger keeps consent terms and opaque disclosure fingerprints, not
@@ -160,7 +168,10 @@ func (b *Broker) loadTransfers() error {
 		if id == "" || b.transfers[id] != nil || g.Releases < 0 ||
 			g.Terms.Live && g.Terms.Scope.Operation != ModelRequestOp ||
 			!g.Terms.Live && !transferOperation(g.Terms.Scope.Operation) ||
-			g.Terms.Live && (g.Terms.MaxReleases < 1 || g.Releases > g.Terms.MaxReleases) ||
+			g.Terms.UserRequested && (!g.Terms.Live || g.Terms.MaxReleases != 0 || g.Terms.MaxTotalReleases != 0 ||
+				g.Terms.Scope.TTL != 0 || g.Terms.ConsentID != "" || !g.Terms.IssuedAt.IsZero() || !g.Terms.ExpiresAt.IsZero()) ||
+			g.Terms.Live && (!g.Terms.UserRequested && g.Terms.MaxReleases < 1 ||
+				g.Terms.MaxReleases > 0 && g.Releases > g.Terms.MaxReleases) ||
 			g.Terms.MaxTotalReleases < 0 || g.Terms.MaxTotalReleases > maxTrialSubmissions ||
 			!g.Terms.Live && g.Releases != 0 || latest[id] != digest("processor-state", g) {
 			return errors.New("broker: inconsistent processor ledger")
@@ -196,12 +207,13 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 	if b.sim || cfg == nil || b.org.Version <= 0 || cfg.Installation == "" || cfg.ControlClient == "" ||
 		cfg.Provider != CopilotProvider || cfg.ModelPolicy != ModelPolicyAuto ||
 		cfg.Consent.Provider != cfg.Provider || cfg.Consent.ModelPolicy != cfg.ModelPolicy ||
-		cfg.Consent.ID == "" || cfg.Consent.ApprovedBy != b.operator.Principal ||
-		cfg.Consent.ApprovedAt.IsZero() || cfg.Consent.ApprovedAt.After(b.now().UTC()) ||
+		!cfg.UserRequested && (cfg.Consent.ID == "" || cfg.Consent.ApprovedBy != b.operator.Principal ||
+			cfg.Consent.ApprovedAt.IsZero() || cfg.Consent.ApprovedAt.After(b.now().UTC())) ||
+		cfg.UserRequested && (cfg.LiveTrial || cfg.MaxReleases != 0 || cfg.MaxTotalReleases != 0 || cfg.Scope.TTL != 0) ||
 		!cfg.Consent.AllowUnknownDownstream || !cfg.Consent.AcceptOpaqueNativeTraffic ||
 		schema.Text("purpose", cfg.Consent.Purpose, 1, 200) != nil || hooks.ContainsSecret(cfg.Consent.Purpose) ||
 		cfg.MaxOutputBytes < 1 || cfg.MaxOutputBytes > 32<<10 ||
-		cfg.MaxReleases < 1 || cfg.MaxReleases > maxTrialSubmissions ||
+		cfg.MaxReleases < 0 || !cfg.UserRequested && cfg.MaxReleases < 1 || cfg.MaxReleases > maxTrialSubmissions ||
 		cfg.LiveTrial && (cfg.MaxTotalReleases < 1 || cfg.MaxTotalReleases > maxTrialSubmissions) {
 		return ErrReadOnly
 	}
@@ -209,20 +221,24 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 	if profile.InstallationID(cfg.Installation).Validate() != nil {
 		return ErrReadOnly
 	}
-	for _, value := range []string{cfg.ControlClient, p.Registration, p.Provider, p.Host, p.Client,
-		p.Principal, p.Account, p.Workspace, p.TrustProfile, p.HandlingPolicy, cfg.Consent.ID} {
+	identities := []string{cfg.ControlClient, p.Registration, p.Provider, p.Host, p.Client,
+		p.Principal, p.Account, p.Workspace, p.TrustProfile, p.HandlingPolicy}
+	if !cfg.UserRequested {
+		identities = append(identities, cfg.Consent.ID)
+	}
+	for _, value := range identities {
 		if value == "unknown" || schema.Ident("identity", value) != nil {
 			return ErrReadOnly
 		}
 	}
 	if p.Provider != cfg.Provider || p.Evidence != "verified" && p.Evidence != "operator-asserted" ||
 		cfg.Scope.Operation != ModelRequestOp || schema.Ident("grant", cfg.Scope.ID) != nil ||
-		cfg.Scope.SelectedViewOnly && (!cfg.LiveTrial || len(cfg.Scope.Sources) != 0) ||
-		cfg.Scope.SelectedViewData && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly) ||
-		cfg.Scope.SelectedViewSyntheticData && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly || !cfg.Scope.SelectedViewData) ||
-		cfg.Scope.IncludeSelectedViewQuery && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly) ||
-		cfg.Scope.SelectedPublicSourceMetadata && (!cfg.LiveTrial || !cfg.Scope.SelectedViewOnly) ||
-		cfg.Scope.TTL <= 0 || cfg.Scope.TTL > 24*time.Hour ||
+		cfg.Scope.SelectedViewOnly && (!cfg.LiveTrial && !cfg.UserRequested || len(cfg.Scope.Sources) != 0) ||
+		cfg.Scope.SelectedViewData && (!cfg.LiveTrial && !cfg.UserRequested || !cfg.Scope.SelectedViewOnly) ||
+		cfg.Scope.SelectedViewSyntheticData && (!cfg.LiveTrial && !cfg.UserRequested || !cfg.Scope.SelectedViewOnly || !cfg.Scope.SelectedViewData) ||
+		cfg.Scope.IncludeSelectedViewQuery && (!cfg.LiveTrial && !cfg.UserRequested || !cfg.Scope.SelectedViewOnly) ||
+		cfg.Scope.SelectedPublicSourceMetadata && (!cfg.LiveTrial && !cfg.UserRequested || !cfg.Scope.SelectedViewOnly) ||
+		!cfg.UserRequested && cfg.Scope.TTL <= 0 || cfg.Scope.TTL > 24*time.Hour ||
 		source.ClassificationRank(cfg.Scope.Ceiling) > source.ClassificationRank(source.Restricted) ||
 		cfg.Scope.MaxItems < 1 || cfg.Scope.MaxItems > 200 || cfg.Scope.MaxFields < 1 || cfg.Scope.MaxFields > 8192 ||
 		len(cfg.Scope.Workspaces) != 1 || cfg.Scope.Workspaces[0] != p.Workspace ||
@@ -288,9 +304,13 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 	cloned := cfg.clone()
 	b.liveTransfer = &cloned
 	b.workspaces = slices.Clone(cfg.Scope.Workspaces)
+	principal := cfg.Consent.ApprovedBy
+	if cfg.UserRequested {
+		principal = b.operator.Principal
+	}
 	b.agent = Binding{
 		Origin:          "live-copilot-adapter",
-		Principal:       cfg.Consent.ApprovedBy,
+		Principal:       principal,
 		ControlClient:   cfg.ControlClient,
 		ProfileDigest:   digest("live-profile", cfg.Installation),
 		Registration:    p.Registration,
@@ -302,7 +322,7 @@ func (b *Broker) bindLiveTransfer(cfg *LiveTransferConfig) error {
 
 func (b *Broker) liveTerms() processorTerms {
 	cfg := b.liveTransfer
-	return processorTerms{
+	terms := processorTerms{
 		Scope: cfg.Scope.clone(), Binding: b.agent, PolicyVersion: b.org.Version,
 		PolicyDigest: b.transferPolicyDigest(), ConsentID: cfg.Consent.ID, Purpose: cfg.Consent.Purpose,
 		Provider: cfg.Provider, ModelPolicy: cfg.ModelPolicy,
@@ -310,9 +330,14 @@ func (b *Broker) liveTerms() processorTerms {
 		OpaqueNativeTraffic:    cfg.Consent.AcceptOpaqueNativeTraffic,
 		AllowCredentialHandoff: cfg.Consent.AllowCredentialHandoff,
 		MaxOutputBytes:         cfg.MaxOutputBytes, MaxReleases: cfg.MaxReleases, MaxTotalReleases: cfg.MaxTotalReleases,
-		Live: true, IssuedAt: cfg.Consent.ApprovedAt.UTC(),
+		Live: true, UserRequested: cfg.UserRequested, IssuedAt: cfg.Consent.ApprovedAt.UTC(),
 		ExpiresAt: cfg.Consent.ApprovedAt.UTC().Add(cfg.Scope.TTL),
 	}
+	if cfg.UserRequested {
+		terms.ConsentID = ""
+		terms.IssuedAt, terms.ExpiresAt = time.Time{}, time.Time{}
+	}
+	return terms
 }
 
 func (b *Broker) bindLiveTransferConsent() error {
@@ -349,7 +374,7 @@ func (b *Broker) bindLiveTransferConsent() error {
 	if b.transfers[terms.Scope.ID] != nil {
 		return nil
 	}
-	if !b.permitsLive(terms.Scope) || !b.now().Before(terms.ExpiresAt) {
+	if !b.permitsLive(terms.Scope) || !terms.activeAt(b.now()) {
 		return nil
 	}
 	return b.grantLiveTransfer(terms)
@@ -449,7 +474,7 @@ func (b *Broker) GrantFixtureTransfer(s TransferScope) error {
 
 func (b *Broker) grantLiveTransfer(t processorTerms) error {
 	now := b.now().UTC()
-	if !b.permitsLive(t.Scope) || !now.Before(t.ExpiresAt) || !t.Live ||
+	if !b.permitsLive(t.Scope) || !t.activeAt(now) || !t.Live ||
 		t.Binding != b.agent || t.PolicyDigest != b.transferPolicyDigest() {
 		return ErrTransferDenied
 	}
@@ -551,7 +576,7 @@ func (s TransferSink) currentLocked(ws, op string) *processorGrant {
 	}
 	if t.Binding != b.agent || t.PolicyVersion != b.org.Version || t.PolicyDigest != b.transferPolicyDigest() ||
 		t.Scope.Operation != op || !allowed || !contains(t.Scope.Workspaces, ws) || !contains(b.workspaces, ws) ||
-		now.Before(t.IssuedAt) || !now.Before(t.ExpiresAt) {
+		!t.activeAt(now) {
 		return nil
 	}
 	if t.Live && digest("processor-terms", t) != digest("processor-terms", b.liveTerms()) {
@@ -724,8 +749,13 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 		checks = append(checks, write{slot{"connection-mode", c.ID}, nil})
 	}
 	next := *g
-	next.Items = union(g.Items, d.items)
-	next.Fields = union(g.Fields, d.fields)
+	if g.Terms.UserRequested {
+		next.Items = union(nil, d.items)
+		next.Fields = union(nil, d.fields)
+	} else {
+		next.Items = union(g.Items, d.items)
+		next.Fields = union(g.Fields, d.fields)
+	}
 	if g.Terms.Live {
 		next.Releases++
 	}
@@ -734,7 +764,7 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 	}
 	sum := sha256.Sum256(raw)
 	r := audit.Record{Kind: "model.transfer", Actor: "broker", Destination: g.Terms.Binding.Registration, Outcome: "released", Classification: string(d.class),
-		PayloadDigest: hex.EncodeToString(sum[:]), PayloadLength: len(raw)}
+		PayloadDigest: hex.EncodeToString(sum[:]), PayloadLength: len(raw), UserRequestedInference: g.Terms.UserRequested}
 	if g.Terms.Live {
 		r.Destination = g.Terms.Provider
 		r.Decision = g.Terms.ModelPolicy
@@ -752,7 +782,7 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 	r.EffectiveDigest = digest("transfer", []any{g.Terms, d.workspace, d.query, d.sources, d.contributors, d.class, required, r.PayloadDigest})
 	var trialNext *trialBudget
 	if g.Terms.Live {
-		if b.trial != nil {
+		if b.trial != nil && !g.Terms.UserRequested {
 			if b.trial.Submissions >= g.Terms.MaxTotalReleases {
 				return nil, ErrTransferDenied
 			}
@@ -762,7 +792,7 @@ func (d *disclosure) commitReleaseLocked(ctx context.Context, raw []byte, requir
 			r.TrialState = digest("trial-budget", t)
 			r.TrialSubmission = t.Submissions
 			checks = append(checks, write{trialSlot, t})
-		} else {
+		} else if b.trial == nil {
 			checks = append(checks, write{trialSlot, nil})
 		}
 	}

@@ -40,69 +40,122 @@ func (s *responseTrialStore) CommitPolicy(r audit.Record, changes []audit.Change
 }
 
 func TestCopilotAutoBoundTrialFailureClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name, failure, want string
-		release             bool
-		prior               bool
-	}{
-		{"preflight-refusal", "", "not_released", false, false},
-		{"completed-debit-then-failure", "", "outcome_unknown", true, false},
-		{"audit-refusal", "before", "outcome_unknown", true, false},
-		{"uncertain-audit-debit", "after", "outcome_unknown", true, false},
-		{"prior-debit-then-uncertain-audit", "after", "outcome_unknown", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h, cfg := newViewDecisionSetup(t)
-			id := h.app.Profile
-			id.Persistent = true
-			storage := &responseTrialStore{Store: h.app.Store, identity: id}
-			cfg.Persist = storage
-			var err error
-			cfg.Audit, err = audit.Open(storage)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.LiveTransfer.LiveTrial = true
-			cfg.LiveTransfer.MaxTotalReleases = 2
-			cfg.LiveTransfer.MaxReleases = 2
-			h.app.Broker, err = broker.NewLiveTrial(cfg, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.prior {
-				transfer, ok := h.app.Broker.CopilotAutoTransfer()
-				if !ok {
-					t.Fatal("missing synthetic trial authority")
-				}
-				if err := transfer.Release(t.Context(), "Prior synthetic debit.", func(broker.CopilotAutoRequest) {}); err != nil {
+	for _, mode := range []string{"trial", "production"} {
+		for _, tc := range []struct {
+			name, failure, want string
+			release             bool
+			prior               bool
+		}{
+			{"preflight-refusal", "", "not_released", false, false},
+			{"completed-debit-then-failure", "", "outcome_unknown", true, false},
+			{"audit-refusal", "before", "outcome_unknown", true, false},
+			{"uncertain-audit-debit", "after", "outcome_unknown", true, false},
+			{"prior-debit-then-uncertain-audit", "after", "outcome_unknown", true, true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				h, cfg := newViewDecisionSetup(t)
+				id := h.app.Profile
+				id.Persistent = true
+				storage := &responseTrialStore{Store: h.app.Store, identity: id}
+				cfg.Persist = storage
+				var err error
+				cfg.Audit, err = audit.Open(storage)
+				if err != nil {
 					t.Fatal(err)
 				}
-			}
-			storage.failure = tc.failure
-			req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal"}`))
-			w := httptest.NewRecorder()
-			released := false
-			err = h.srv.handleCopilotAuto(w, req, func(ctx context.Context, _ copilotAutoRequest) (copilotAutoResult, error) {
-				if tc.release {
+				cfg.LiveTransfer.LiveTrial = true
+				cfg.LiveTransfer.MaxTotalReleases = 2
+				cfg.LiveTransfer.MaxReleases = 2
+				if mode == "production" {
+					cfg.LiveTransfer.UserRequested, cfg.LiveTransfer.LiveTrial = true, false
+					cfg.LiveTransfer.MaxTotalReleases, cfg.LiveTransfer.MaxReleases = 0, 0
+					cfg.LiveTransfer.Scope.TTL = 0
+					h.app.Broker, err = broker.NewLiveInference(cfg, id)
+				} else {
+					h.app.Broker, err = broker.NewLiveTrial(cfg, id)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.prior {
 					transfer, ok := h.app.Broker.CopilotAutoTransfer()
 					if !ok {
 						t.Fatal("missing synthetic trial authority")
 					}
-					if err := transfer.Release(ctx, "Synthetic route contract.", func(broker.CopilotAutoRequest) { released = true }); err != nil {
-						return copilotAutoResult{}, err
+					if err := transfer.Release(t.Context(), "Prior synthetic debit.", func(broker.CopilotAutoRequest) {}); err != nil {
+						t.Fatal(err)
 					}
 				}
-				return copilotAutoResult{}, errors.New("sensitive synthetic runtime detail")
+				storage.failure = tc.failure
+				req := httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal"}`))
+				w := httptest.NewRecorder()
+				released := false
+				err = h.srv.handleCopilotAuto(w, req, func(ctx context.Context, _ copilotAutoRequest) (copilotAutoResult, error) {
+					if tc.release {
+						transfer, ok := h.app.Broker.CopilotAutoTransfer()
+						if !ok {
+							t.Fatal("missing synthetic trial authority")
+						}
+						if err := transfer.Release(ctx, "Synthetic route contract.", func(broker.CopilotAutoRequest) { released = true }); err != nil {
+							return copilotAutoResult{}, err
+						}
+					}
+					return copilotAutoResult{}, errors.New("sensitive synthetic runtime detail")
+				})
+				if err != nil || w.Code != http.StatusServiceUnavailable ||
+					!strings.Contains(w.Body.String(), `"code":"`+tc.want+`"`) ||
+					strings.Contains(w.Body.String(), "sensitive") || released != (tc.release && tc.failure == "") {
+					t.Fatalf("status=%d released=%v error=%v body=%s", w.Code, released, err, w.Body.String())
+				}
+				if tc.prior && h.srv.counters()["modelSubmissions"] != 1 {
+					t.Fatal("uncertain commit hid the last confirmed submission count")
+				}
 			})
-			if err != nil || w.Code != http.StatusServiceUnavailable ||
-				!strings.Contains(w.Body.String(), `"code":"`+tc.want+`"`) ||
-				strings.Contains(w.Body.String(), "sensitive") || released != (tc.release && tc.failure == "") {
-				t.Fatalf("status=%d released=%v error=%v body=%s", w.Code, released, err, w.Body.String())
-			}
-			if tc.prior && h.srv.counters()["modelSubmissions"] != 1 {
-				t.Fatal("uncertain commit hid the last confirmed submission count")
-			}
+		}
+	}
+}
+
+func TestCopilotAutoSerializesRequestsThroughCancellationCleanup(t *testing.T) {
+	h, _ := newViewDecisionSetup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cleanup, finish := context.WithCancel(t.Context())
+	defer finish()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	request := func() *http.Request {
+		return httptest.NewRequest("POST", copilotAutoPath, strings.NewReader(`{"prompt":"hello","workspace":"personal"}`))
+	}
+	go func() {
+		done <- h.srv.handleCopilotAuto(httptest.NewRecorder(), request().WithContext(ctx),
+			func(ctx context.Context, _ copilotAutoRequest) (copilotAutoResult, error) {
+				close(started)
+				<-ctx.Done()
+				<-cleanup.Done()
+				return copilotAutoResult{}, ctx.Err()
+			})
+	}()
+	<-started
+	for range 2 {
+		w := httptest.NewRecorder()
+		err := h.srv.handleCopilotAuto(w, request(), func(context.Context, copilotAutoRequest) (copilotAutoResult, error) {
+			t.Fatal("duplicate request reached the runner before cleanup")
+			return copilotAutoResult{}, nil
 		})
+		if err != nil || w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "request_in_progress") {
+			t.Fatalf("concurrent request was not refused: %v %d %s", err, w.Code, w.Body.String())
+		}
+		cancel()
+	}
+	finish()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if err := h.srv.handleCopilotAuto(w, request(), func(context.Context, copilotAutoRequest) (copilotAutoResult, error) {
+		return copilotAutoResult{Message: "synthetic"}, nil
+	}); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("cleanup did not release the request slot: %v %d", err, w.Code)
 	}
 }
 

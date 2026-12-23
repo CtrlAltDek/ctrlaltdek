@@ -28,6 +28,7 @@ import (
 
 type apexTrialFile struct {
 	Version                             int       `json:"version"`
+	Production                          bool      `json:"production,omitempty"`
 	Root                                string    `json:"root"`
 	Manifest                            string    `json:"manifest"`
 	ManifestSHA256                      string    `json:"manifestSha256"`
@@ -59,10 +60,22 @@ type apexTrialStartup struct {
 	bound     bool
 }
 
+func (s *apexTrialStartup) production() bool { return s != nil && s.config.Production }
+
 func decodeApexTrialFile(raw []byte, now time.Time) (apexTrialFile, error) {
 	var config apexTrialFile
 	if err := schema.UnmarshalStrict(raw, schema.Limits{MaxBytes: 64 << 10, MaxDepth: 6, MaxTokens: 512}, &config); err != nil {
 		return config, err
+	}
+	if config.Production {
+		if config.Version != 1 || config.ConsentID != "" || !config.ApprovedAt.IsZero() ||
+			config.TTLSeconds != 0 || config.MaxTotalSubmissions != 0 || config.MaxConsentSubmissions != 0 ||
+			!config.SelectedViewOnly || !config.AcceptOpaqueNativeTraffic ||
+			!config.AllowUnknownDownstream || !config.AllowCredentialHandoff ||
+			config.IncludeSyntheticViewData && !config.IncludeSelectedViewData {
+			return config, errors.New("invalid production inference configuration; trial approval and budgets must be omitted")
+		}
+		return config, nil
 	}
 	if config.Version != 1 || schema.Ident("consentId", config.ConsentID) != nil ||
 		config.ApprovedAt.IsZero() || config.ApprovedAt.After(now) ||
@@ -235,7 +248,7 @@ func (s *apexTrialStartup) trial(id profile.Identity, generation, subject string
 			"items.sourceId", "items.itemId", "items.kind", "items.title",
 			"items.status", "items.severity", "items.repo", "items.number", "items.ref")
 	}
-	return &app.ApexTrialConfig{
+	trial := &app.ApexTrialConfig{
 		Policy: broker.OrgPolicy{Version: 1, Processors: map[string]source.Classification{registration: source.Internal}},
 		Transfer: broker.LiveTransferConfig{
 			Installation: string(id.Installation), ProfileID: string(id.Profile), ControlClient: "operator-browser",
@@ -260,6 +273,18 @@ func (s *apexTrialStartup) trial(id profile.Identity, generation, subject string
 			MaxOutputBytes: 4096, MaxReleases: consentLimit, MaxTotalReleases: totalLimit, LiveTrial: true,
 		},
 	}
+	if config.Production {
+		trial.Transfer.UserRequested = true
+		trial.Transfer.LiveTrial = false
+		trial.Transfer.MaxReleases, trial.Transfer.MaxTotalReleases = 0, 0
+		trial.Transfer.Scope.TTL = 0
+		trial.Transfer.Scope.ID = "inference-" + hex.EncodeToString(s.digest[:16])
+		trial.Transfer.Processor.Host = "linux"
+		trial.Transfer.Processor.TrustProfile = "provider-" + hex.EncodeToString(s.digest[:16])
+		trial.Transfer.Processor.HandlingPolicy = "provider-" + hex.EncodeToString(s.digest[16:])
+		trial.Transfer.Consent.Purpose = "user-requested Copilot inference"
+	}
+	return trial
 }
 
 func (s *apexTrialStartup) server(a *app.App, static fs.FS, opts server.Options) (*server.Server, error) {

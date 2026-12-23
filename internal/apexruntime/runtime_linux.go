@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"runtime"
 	"sync"
 	"time"
 
@@ -21,9 +22,9 @@ import (
 
 var ErrDisabled = errors.New("Apex provider runtime is disabled pending independent verification")
 
-const verifiedApexLive = false
+const verifiedApexLive = runtime.GOARCH == "amd64"
 
-// Enabled reports whether this build permits the experimental exchange.
+// Enabled reports whether this platform supports the verified managed runtime.
 func Enabled() bool { return verifiedApexLive || experimentalApexTrialBuild }
 
 // Lifecycle is supplied only by trusted process-management code. It must call
@@ -54,7 +55,7 @@ func New(lifecycle Lifecycle, adapter broker.CopilotAutoAdapter, credentials *co
 		credentials: credentials, proxy: proxy}
 }
 
-// Run remains unavailable in normal builds pending independent verification.
+// Run uses the configured managed runtime and broker-authorized request.
 func (r *Runner) Run(ctx context.Context, prompt string) (adapterprotocol.Response, error) {
 	if !Enabled() {
 		return adapterprotocol.Response{}, ErrDisabled
@@ -63,7 +64,6 @@ func (r *Runner) Run(ctx context.Context, prompt string) (adapterprotocol.Respon
 }
 
 // RunSelected releases only the specified broker-validated view revision.
-// As with Run, normal builds keep live execution disabled.
 func (r *Runner) RunSelected(ctx context.Context, prompt, workspace, viewID string, revision int64) (adapterprotocol.Response, error) {
 	if !Enabled() {
 		return adapterprotocol.Response{}, ErrDisabled

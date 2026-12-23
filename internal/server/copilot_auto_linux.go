@@ -28,7 +28,7 @@ func (b copilotAutoBinding) availability(a *app.App) copilotAutoAvailability {
 	}
 	available, reason := a.ApexAvailability(launch)
 	result := copilotAutoAvailability{Available: available, Reason: reason}
-	if a != nil && a.Cfg.ApexTrial != nil {
+	if a != nil && a.Cfg.ApexTrial != nil && !a.Cfg.ApexTrial.Transfer.UserRequested {
 		result.Experimental = true
 	}
 	if available && a != nil && a.Broker != nil {

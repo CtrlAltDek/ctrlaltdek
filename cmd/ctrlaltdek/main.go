@@ -127,7 +127,8 @@ func serve(args []string) error {
 	fs.Var(&gitRepos, "git-repo", "live profile: local Git repository to read commit metadata from (repeatable; read-only, no network)")
 	httpSources := fs.String("http-sources", "", "live profile: operator config file registering read-only HTTP JSON/RSS/Atom sources (default: none, no egress)")
 	copilotCredentials := fs.Bool("enable-copilot-credential-setup", false, "enable experimental HTTPS Copilot token setup (does not enable inference)")
-	apexTrialConfig := fs.String("apex-trial-config", "", "root-owned, explicitly approved Apex synthetic trial configuration (runtime remains gated)")
+	apexTrialConfig := fs.String("apex-trial-config", "", "root-owned configuration for a time-bound experimental inference trial")
+	inferenceConfig := fs.String("inference-config", "", "root-owned production provider/runtime configuration for user-requested inference")
 	extra := fs.Int("fixture-sources", 0, "fixture profile: additional synthetic sources (benchmarks)")
 	speed := fs.Duration("fixture-speed", time.Second, "fixture profile: collector interval unit")
 	tokenFile := fs.String("pairing-token-file", "", "also write the pairing token to this file (mode 0600)")
@@ -208,12 +209,22 @@ func serve(args []string) error {
 	if pmode == profile.Fixture {
 		cfg.ExtraSources, cfg.Speed, cfg.Seed = *extra, *speed, 2026
 	}
-	if *apexTrialConfig != "" && (pmode != profile.Live || mode != store.Disk || tlsConfig == nil || vk != "" && vk != "os") {
-		return errors.New("Apex trial requires HTTPS and a persistent live profile with OS key custody")
+	if *apexTrialConfig != "" && *inferenceConfig != "" {
+		return errors.New("--inference-config and --apex-trial-config are mutually exclusive")
 	}
-	trial, err := newApexTrialStartup(*apexTrialConfig)
+	runtimeConfig := *apexTrialConfig
+	if *inferenceConfig != "" {
+		runtimeConfig = *inferenceConfig
+	}
+	if runtimeConfig != "" && (pmode != profile.Live || mode != store.Disk || tlsConfig == nil || vk != "" && vk != "os") {
+		return errors.New("configured inference requires HTTPS and a persistent live profile with OS key custody")
+	}
+	trial, err := newApexTrialStartup(runtimeConfig)
 	if err != nil {
 		return err
+	}
+	if *inferenceConfig != "" && !trial.production() {
+		return errors.New("--inference-config requires production provider settings, not a trial approval")
 	}
 	if trial != nil {
 		cfg.ApexTrialSetup = trial.bind

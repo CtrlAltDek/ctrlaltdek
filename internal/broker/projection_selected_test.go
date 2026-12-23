@@ -64,6 +64,12 @@ func (s selectedSourceTestItems) Snapshot() ([]source.Descriptor, []source.State
 }
 
 func TestSelectedPublicSourceMetadataProducesOnlyBoundAddColumn(t *testing.T) {
+	t.Run("trial", func(t *testing.T) { testSelectedPublicSourceMetadata(t, false) })
+	t.Run("production", func(t *testing.T) { testSelectedPublicSourceMetadata(t, true) })
+}
+
+func testSelectedPublicSourceMetadata(t *testing.T, production bool) {
+	t.Helper()
 	cfg, storage, identity := trialEnvironment(t)
 	existing := liveItems()
 	public := source.Descriptor{ID: "public-blog", Title: "CirriusTech blog", Kind: source.KindFeed,
@@ -97,7 +103,13 @@ func TestSelectedPublicSourceMetadataProducesOnlyBoundAddColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.LiveViews = views
-	b := openTrial(t, cfg, identity)
+	var b *broker.Broker
+	if production {
+		cfg = userRequestedConfig(cfg)
+		b = openInference(t, cfg, identity)
+	} else {
+		b = openTrial(t, cfg, identity)
+	}
 	live = b
 	if got := b.CopilotAutoPublicSources(); len(got) != 1 || got[0].ID != public.ID ||
 		got[0].Title != public.Title || got[0].Kind != string(public.Kind) {

@@ -6,6 +6,13 @@ personalised Dek, not a particular provider, subscription, write or hosting
 model. This plan replaces the Copilot-first exit criterion. It authorises no
 live connections, credentials, spending or account changes.
 
+**Inference update, 22 December:** the managed Linux x64 profile is qualified.
+Normal builds support configured user-requested Copilot inference without
+expiring trial approvals or mandatory submission budgets, with separate view
+decisions. See [current evidence](docs/THREAT-MODEL.md#22-december-2026-release-qualification);
+the starting-point assessments below are historical. Other provider/runtime
+profiles and the broader GitHub/write workflow retain their own scope.
+
 ## Starting point
 
 - **Implemented at `75abfbc`, merged as `ad6562c` with an identical tree:** [offline fixtures](docs/RUNNING.md), browser columns, declarative revisions and restore, simulated agent, hooks and action inbox, encrypted disk option with private-root checks. Keep the labelled, zero-external-effect fixture experience permanently. [Opt-in HTTP/feed and local Git reads](docs/adr/0005-live-read-connectors.md) do not establish authenticated GitHub access.

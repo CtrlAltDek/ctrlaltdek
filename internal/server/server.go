@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
@@ -65,6 +66,7 @@ type Server struct {
 	apex        copilotAutoBinding
 	tlsOnly     bool
 	credentials CopilotCredentials
+	copilotBusy atomic.Bool
 }
 
 // New builds a server.
@@ -794,7 +796,7 @@ func (s *Server) fixtureControl(w http.ResponseWriter, r *http.Request) error {
 // Preserve the last confirmed lower bound if a commit faults the broker.
 func (s *Server) counters() map[string]int64 {
 	c := map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()}
-	if used, ok := s.app.Broker.TrialSubmissions(); ok || used > 0 {
+	if used, ok := s.app.Broker.ModelSubmissions(); ok || used > 0 {
 		c["modelSubmissions"] = int64(used)
 	}
 	return c

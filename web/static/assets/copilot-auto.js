@@ -41,7 +41,8 @@ export async function availability(api) {
 export function readiness(state, view, busy) {
   if (busy) return { enabled: false, message: "Request in progress." };
   if (!state?.available) return { enabled: false, message: "Copilot Auto unavailable: " + (state?.reason || "Checking availability.") };
-  const prefix = state.experimental ? "Experimental live inference. " : "";
+  const prefix = (state.experimental ? "Experimental live inference. " : "") +
+    "Auto selects the model. Provider traffic is opaque. ";
   if (!view) return { enabled: true, message: prefix + "No view selected. This request cannot propose view changes." };
   if (!view.id || !Number.isSafeInteger(view.revision) || view.revision < 1) {
     return { enabled: false, message: "The selected view is unavailable." };

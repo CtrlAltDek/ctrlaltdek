@@ -204,7 +204,7 @@ func (cfg *Config) resolve() error {
 		return errors.New("Apex trial configuration and setup are mutually exclusive")
 	}
 	if (cfg.ApexTrial != nil || cfg.ApexTrialSetup != nil) && (cfg.Mode != profile.Live || cfg.Store != store.Disk ||
-		cfg.StorageVault != "os" || cfg.ApexTrial != nil && !cfg.ApexTrial.Transfer.LiveTrial) {
+		cfg.StorageVault != "os" || cfg.ApexTrial != nil && !cfg.ApexTrial.Transfer.LiveTrial && !cfg.ApexTrial.Transfer.UserRequested) {
 		return errors.New("Apex trial requires a persistent live profile with OS key custody")
 	}
 	return nil
@@ -281,7 +281,7 @@ func (a *App) wire(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("Apex trial setup: %w", err)
 		}
-		if trial == nil || !trial.Transfer.LiveTrial {
+		if trial == nil || !trial.Transfer.LiveTrial && !trial.Transfer.UserRequested {
 			return errors.New("Apex trial setup returned invalid trial configuration")
 		}
 		a.Cfg.ApexTrial, a.Cfg.ApexTrialSetup = trial, nil
@@ -350,7 +350,11 @@ func (a *App) wire(ctx context.Context) error {
 		bc.LiveViews = a.Views
 		bc.LiveTransfer = &a.Cfg.ApexTrial.Transfer
 		bc.Org = a.Cfg.ApexTrial.Policy
-		b, err = broker.NewLiveTrial(bc, a.Profile)
+		if bc.LiveTransfer.UserRequested {
+			b, err = broker.NewLiveInference(bc, a.Profile)
+		} else {
+			b, err = broker.NewLiveTrial(bc, a.Profile)
+		}
 	} else {
 		b, err = broker.New(bc)
 	}
@@ -377,7 +381,7 @@ func (a *App) wire(ctx context.Context) error {
 		if err := a.seedLiveViews(); err != nil {
 			return err
 		}
-		if a.Cfg.ApexTrial != nil {
+		if a.Cfg.ApexTrial != nil && !a.Cfg.ApexTrial.Transfer.UserRequested {
 			if err := a.seedApexSyntheticView(); err != nil {
 				return err
 			}
@@ -388,7 +392,7 @@ func (a *App) wire(ctx context.Context) error {
 }
 
 func (a *App) needsApexSyntheticSource() (bool, error) {
-	if a.Cfg.ApexTrial != nil {
+	if a.Cfg.ApexTrial != nil && !a.Cfg.ApexTrial.Transfer.UserRequested {
 		return true, nil
 	}
 	revisions, err := a.Store.LoadViewRevisions()
