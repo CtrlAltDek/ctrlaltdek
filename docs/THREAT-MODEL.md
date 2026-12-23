@@ -320,6 +320,21 @@ also passed on the Linux x64 host using local fixtures, with no provider call.
 This changes inference policy, not the qualified runtime root or sandbox policy;
 unaffected successful runtime and paid-inference evidence is reused.
 
+On 23 December at 06:05:39 UTC, with operator restart approval, normal-build
+commit `8de0ae0` replaced the experimental binary. SHA-256:
+`9e0bc6fe34aa89dc251c7767055a5c5ad133e423173655f8efec7e5bf777535b`.
+The persistent service now uses `--inference-config` with no trial expiry or
+submission-budget fields. Runtime pins, destinations and selected-data settings
+are unchanged. A private, stopped-service encrypted-profile snapshot and the
+matching previous binary/config are retained under
+`/opt/ctrlaltdek-apex-sourcebound-20261221/rollback-normal-inference-20261223`.
+The service is active with exit status 0; normally verified HTTPS health reports
+live/non-fixture version `8de0ae0`, and the UI returns 200. Authenticated
+availability reports `available:true`, not experimental, after the old trial
+expired. No provider request was sent. The initial local smoke helper used an
+incorrect logout CSRF header; availability succeeded. The corrected helper
+passed both availability and logout using the existing `X-CAD-CSRF` contract.
+
 Backlog, not additional inference gates: cosmetic pre-existing staticcheck
 capitalization diagnostics and its deliberate private-struct JSON test warning;
 broader platform/performance work, universal TLS inspection, signed source-build
