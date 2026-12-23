@@ -304,8 +304,9 @@ func TestDestinationModes(t *testing.T) {
 	if _, err := e.b.ProposePublish(context.Background(), &broker.PublishIntent{Common: broker.Common{ConnectionID: "mastodon-fixture"}, ChannelID: "fx-releases", Text: "x"}); err == nil {
 		t.Fatal("read-only mastodon connection accepted a discord publish")
 	}
-	e.b.SetConnectionMode("discord-fixture", broker.ModeReadOnly)
-	check(t, e.publish(t, "fx-releases", "x"), broker.StateDenied)
+	if _, err := e.b.SetConnectionMode("discord-fixture", broker.ModeReadOnly); err == nil {
+		t.Fatal("write-only connector accepted unsupported read-only mode")
+	}
 	e.b.SetConnectionMode("discord-fixture", broker.ModeDisabled)
 	check(t, e.publish(t, "fx-releases", "x"), broker.StateDenied)
 }

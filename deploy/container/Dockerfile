@@ -18,6 +18,7 @@ ARG UBUNTU_IMAGE=ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a
 FROM ${GO_IMAGE} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY research/copilot-adapter/go.mod research/copilot-adapter/go.sum ./research/copilot-adapter/
 RUN go mod download && go mod verify
 COPY . .
 ARG VERSION=0.0.0-dev
@@ -27,7 +28,10 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false \
       -o /out/ctrlaltdek ./cmd/ctrlaltdek
 
 FROM ${RUNTIME_IMAGE} AS app
-RUN useradd --system --uid 10001 --create-home --home-dir /home/cad cad \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --create-home --home-dir /home/cad cad \
  && mkdir -p /shared /var/lib/ctrlaltdek \
  && chown cad:cad /shared /var/lib/ctrlaltdek \
  && chmod 0700 /shared /var/lib/ctrlaltdek
@@ -49,6 +53,7 @@ USER cad
 ENV GOPATH=/home/cad/go GOCACHE=/home/cad/.cache/go-build GOFLAGS=-mod=readonly
 WORKDIR /src
 COPY --chown=cad:cad go.mod go.sum ./
+COPY --chown=cad:cad research/copilot-adapter/go.mod research/copilot-adapter/go.sum ./research/copilot-adapter/
 RUN go mod download && go mod verify
 COPY --chown=cad:cad . .
 EXPOSE 7317
@@ -67,6 +72,7 @@ USER cad
 ENV GOPATH=/home/cad/go GOCACHE=/home/cad/.cache/go-build GOFLAGS=-mod=readonly GOTOOLCHAIN=local
 WORKDIR /src
 COPY --chown=cad:cad go.mod go.sum ./
+COPY --chown=cad:cad research/copilot-adapter/go.mod research/copilot-adapter/go.sum ./research/copilot-adapter/
 RUN go mod download && go mod verify
 COPY --chown=cad:cad . .
 EXPOSE 7317

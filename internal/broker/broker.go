@@ -175,6 +175,9 @@ func newBroker(cfg Config, selected *profile.Identity) (*Broker, error) {
 		if b.conns[c.ID] != nil {
 			return nil, errors.New("duplicate connection registration")
 		}
+		if !b.validMode(c.Mode) || !c.SupportsMode(c.Mode) {
+			return nil, errors.New("connection mode exceeds registered operations")
+		}
 		b.conns[c.ID] = &c
 		b.connIDs = append(b.connIDs, c.ID)
 	}
@@ -225,6 +228,9 @@ func (b *Broker) load() error {
 		seen[m.ID] = true
 		b.versions[slot{"connection-mode", m.ID}] = sha256.Sum256(raw)
 		if c, ok := b.conns[m.ID]; ok {
+			if !c.SupportsMode(m.Mode) {
+				return errors.New("persisted connection mode exceeds registered operations")
+			}
 			c.Mode = m.Mode
 		}
 	}
@@ -1075,6 +1081,11 @@ func (b *Broker) SetConnectionMode(connID, mode string) (*Connection, error) {
 		b.mu.Unlock()
 		b.dispatch.Unlock()
 		return nil, ErrNotFound
+	}
+	if !c.SupportsMode(mode) {
+		b.mu.Unlock()
+		b.dispatch.Unlock()
+		return nil, schema.Errf("mode", "connection does not support the requested operations")
 	}
 	old := c.Mode
 	r := audit.Record{Kind: "admin.connection-mode", Actor: b.operator.Principal, ConnectionID: connID, ConnectionMode: mode, Reasons: []string{old + " → " + mode}, Simulated: c.Simulated}

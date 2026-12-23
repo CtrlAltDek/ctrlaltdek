@@ -222,6 +222,8 @@ DOCKER="sudo docker" ./scripts/container-live.sh build
 DOCKER="sudo docker" ./scripts/container-live.sh init
 DOCKER="sudo docker" ./scripts/container-live.sh doctor
 CAD_LIVE_NETWORK=<existing-operator-managed-network> \
+  CAD_LIVE_TLS_CERT=/absolute/path/server.crt \
+  CAD_LIVE_TLS_KEY=/absolute/path/server.key \
   DOCKER="sudo docker" ./scripts/container-live.sh serve
 ```
 
@@ -230,20 +232,46 @@ the encrypted live vault. `serve` is foreground and interactive: enter the
 passphrase at startup, and use Ctrl+C to shut down and lock. There is no
 restart policy or unattended unlock. The wrapper requires an existing network
 selected explicitly through `CAD_LIVE_NETWORK`; it does not create networks or
-set firewall/egress policy. The port is published only on host loopback (`127.0.0.1:7317`). An optional
+set firewall/egress policy. The port defaults to host loopback (`127.0.0.1:7317`).
+The app listens on the container interface, so `serve` requires HTTPS even
+when Docker publishes only on loopback; the current live listener refuses
+plain HTTP on that interface. Provide `CAD_LIVE_TLS_CERT` and
+`CAD_LIVE_TLS_KEY` as absolute existing file paths (without commas).
+Both are mounted read-only. For the container uid 10001, the wrapper requires
+owner uid 10001 and mode 0444 for the certificate, 0400 for the key.
+The app's existing TLS implementation checks and reloads certificate files;
+no separate `--require-tls` flag or alternate TLS implementation is added.
+
+For explicitly authorised LAN evaluation on Linux, set `CAD_LIVE_BIND` to one
+RFC1918 IPv4 address assigned to the host. Wildcard, public and unassigned
+addresses are refused. Only that `host:7317` is added to the app's Host/Origin
+allowlist; pairing and secure session protections remain unchanged. The server
+certificate must cover the selected address, and the client must trust its
+issuer through a separately verified channel. Never bypass a certificate
+warning. Binding a private address does not verify firewall rules or prevent
+router forwarding; the operator must restrict ingress to the trusted LAN and
+must not forward it to the WAN.
+
+An optional
 credential-free HTTP source file can be mounted read-only with
 `CAD_HTTP_SOURCES=/absolute/path/to/sources.json`; it must be readable by the
 container's uid 10001.
 
 The application container runs as uid 10001, with a read-only root filesystem,
 all capabilities dropped, `no-new-privileges`, a PID limit and only the
-explicit runtime volume (plus the optional read-only source file). It has no
+explicit runtime volume, read-only TLS files and optional read-only source file. It has no
 Docker socket, host keychain, D-Bus or other host socket mount. The selected
 Docker network remains an operator-managed boundary: verify its ingress,
 egress, DNS, proxy and trust-root policy before running the container. Never
 attach it to an unrestricted network to work around an egress denial. The
 wrapper has not yet passed container-isolation CI and is not approved for
-production credentials or network exposure.
+production credentials. Configurable LAN access is an operator-authorised
+experimental option, not qualification of this container/local-vault profile
+for production inference or network exposure.
+
+Run the daemon-free wrapper contract tests with
+`python3 scripts/test-container-live.py`. These test argument construction and
+failure behavior, not Docker isolation or actual certificate trust.
 
 ## Live profile (opt-in read-only sources)
 

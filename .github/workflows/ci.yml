@@ -134,6 +134,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: live container wrapper contracts
+        run: |
+          bash -n scripts/container-live.sh
+          python3 scripts/test-container-live.py
       - name: OS vault and disk store (Debian 12, GNOME Keyring)
         run: ./scripts/container.sh keyring debian
       - name: OS vault and disk store (Ubuntu 24.04, GNOME Keyring)

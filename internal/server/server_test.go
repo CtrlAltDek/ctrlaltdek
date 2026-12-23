@@ -290,6 +290,42 @@ func TestSessionEndpointUsesAuthenticatedSnapshot(t *testing.T) {
 	}
 }
 
+func TestPairingOverTLSSetsSecureSessionCookie(t *testing.T) {
+	a, err := app.New(context.Background(), app.Config{Store: store.Memory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := New(a, testStatic, Options{AllowedHosts: []string{host}, TLSOnly: true})
+	ts.Config.Handler = srv
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	body := strings.NewReader(`{"token":"` + srv.IssuePairingToken() + `"}`)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/session/pair", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://"+host)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing status %d", resp.StatusCode)
+	}
+	cookies := resp.Cookies()
+	if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly ||
+		cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("TLS session cookie attributes: %+v", cookies)
+	}
+}
+
 func TestConsentOverHTTP(t *testing.T) {
 	h := newHarness(t)
 	h.pair()

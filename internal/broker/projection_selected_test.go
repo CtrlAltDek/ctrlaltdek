@@ -83,7 +83,8 @@ func testSelectedPublicSourceMetadata(t *testing.T, production bool) {
 		readPolicy:  &live,
 	}
 	cfg.Items = items
-	cfg.Connections = append(cfg.Connections, broker.Connection{ID: public.ConnectionID, Provider: public.Provider, Mode: broker.ModeReadOnly})
+	cfg.Connections = append(cfg.Connections, broker.Connection{ID: public.ConnectionID, Provider: public.Provider,
+		Mode: broker.ModeReadOnly, ReadOps: []string{"feed.read"}})
 	cfg.LiveTransfer.Scope.SelectedViewOnly = true
 	cfg.LiveTransfer.Scope.Sources = nil
 	cfg.LiveTransfer.Scope.SelectedPublicSourceMetadata = true

@@ -88,6 +88,22 @@ func (c *Connection) CanRead() bool { return c.Mode == ModeReadOnly || c.Mode ==
 // CanWrite reports whether writes are permitted.
 func (c *Connection) CanWrite() bool { return c.Mode == ModeWriteOnly || c.Mode == ModeReadWrite }
 
+// SupportsMode reports whether the connection advertises operations for a mode.
+func (c *Connection) SupportsMode(mode string) bool {
+	switch mode {
+	case ModeDisabled:
+		return true
+	case ModeReadOnly:
+		return len(c.ReadOps) > 0
+	case ModeWriteOnly:
+		return len(c.WriteOps) > 0
+	case ModeReadWrite:
+		return len(c.ReadOps) > 0 && len(c.WriteOps) > 0
+	default:
+		return false
+	}
+}
+
 func (c Connection) clone() Connection {
 	c.ReadOps = slices.Clone(c.ReadOps)
 	c.WriteOps = slices.Clone(c.WriteOps)
