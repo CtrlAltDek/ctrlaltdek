@@ -1,6 +1,8 @@
 // CtrlAltDek browser client. Trusted static code: view documents and items are data
 // rendered exclusively through textContent and fixed element types. No innerHTML.
 import * as R from "./render.js";
+import * as V from "./view-decisions.js";
+import * as C from "./copilot-auto.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -62,7 +64,11 @@ const S = {
   audit: [],
   auditVerified: null,
   mode: null,
+  viewDecisions: null,
+  viewDecisionAttempts: new Map(),
   agent: null,
+  copilotAuto: null,
+  copilotCredentialSetup: false,
   examples: [],
   harnesses: [],
   counters: {},
@@ -133,6 +139,8 @@ function showPairing(msg) {
     S.es.close();
     S.es = null;
   }
+  $("copilot-token").value = "";
+  S.copilotCredentialSetup = false;
   $("app").hidden = true;
   $("pairing").hidden = false;
   $("pair-error").textContent = msg || "";
@@ -170,7 +178,15 @@ async function loadSnapshot() {
   }
   S.cursor = snap.cursor;
   S.stream = snap.stream || "";
+  if (S.mode?.profileId !== snap.mode?.profileId || S.mode?.fixture !== snap.mode?.fixture) {
+    S.viewDecisionAttempts.clear();
+    setKids($("agent-result"));
+    $("copilot-token").value = "";
+  }
   S.mode = snap.mode;
+  S.copilotAuto = null;
+  S.copilotCredentialSetup = false;
+  S.viewDecisions = S.mode?.fixture ? null : await api("GET", "/v1/admin/view-proposals");
   S.workspaces = snap.workspaces || [];
   S.views = snap.views || [];
   S.summaries = snap.viewSummaries || [];
@@ -192,6 +208,7 @@ async function loadSnapshot() {
   if (!S.views.some((v) => v.id === S.viewId)) S.viewId = S.views.length ? S.views[0].id : null;
   S.colEls.clear();
   renderAll();
+  if (S.mode && !S.mode.fixture) refreshCopilotAuto();
   connectEvents();
 }
 
@@ -316,7 +333,10 @@ function schedule() {
   if (raf) return;
   raf = requestAnimationFrame(() => {
     raf = 0;
-    if (dirty.views) renderViews();
+    if (dirty.views) {
+      renderViews();
+      renderAgent();
+    }
     if (dirty.board) renderBoard();
     if (dirty.sources) renderSources();
     if (dirty.trusted) renderTrusted();
@@ -353,18 +373,11 @@ function renderTop() {
   badge.title = fixture
     ? "All data, agents, hooks, vaults and provider outcomes are simulated"
     : "Live profile: separate storage, keys and history; operator-registered read-only sources only";
-  $("fixture-banner").hidden = !S.mode;
-  const live = (S.mode && S.mode.liveSources) || [];
+  $("fixture-banner").hidden = !fixture;
   if (fixture) {
     setKids($("fixture-banner"),
       h("strong", null, "Fixture mode."),
       " Sources, agent, hooks, credential vault and provider outcomes are simulated and entirely local. Nothing here demonstrates a production integration.",
-    );
-  } else if (S.mode) {
-    setKids($("fixture-banner"),
-      h("strong", null, "Live profile."),
-      live.length ? ` Reading ${live.length} operator-registered read-only source${live.length > 1 ? "s" : ""} (${live.join(", ")}).` : " No sources are registered.",
-      " No agent, no provider writes, no fixture lab. Its storage, keys, history and grants are separate from the fixture profile.",
     );
   }
   const sel = $("workspace");
@@ -413,6 +426,7 @@ function selectView(id) {
   S.openTools.clear();
   renderViews();
   renderBoard();
+  renderAgent();
 }
 
 // --- Rendering: columns ------------------------------------------------------------
@@ -683,7 +697,9 @@ function renderBoard() {
   const v = currentView();
   const host = $("columns");
   if (!v) {
-    setKids(host, h("p", { class: "empty" }, "No views in this workspace. Ask the agent to create one."));
+    setKids(host, h("p", { class: "empty" }, S.mode?.fixture
+      ? "No views in this workspace. Ask the agent to create one."
+      : "No views in this workspace. Select or create a view before asking Copilot Auto."));
     S.colEls.clear();
     return;
   }
@@ -745,11 +761,40 @@ function renderSources() {
 }
 
 function renderAgent() {
+  const live = !!S.mode && !S.mode.fixture;
+  const view = currentView();
+  const sourceSelect = $("agent-source");
+  const sourceLabel = $("agent-source-label");
+  const sources = live && view ? S.copilotAuto?.publicSources || [] : [];
+  const selectedSource = sourceSelect.value;
+  setKids(sourceSelect,
+    h("option", { value: "" }, "No new source"),
+    ...sources.map((source) => h("option", { value: source.id }, `${source.title} · ${source.kind}`)),
+  );
+  sourceSelect.value = sources.some((source) => source.id === selectedSource) ? selectedSource : "";
+  sourceSelect.hidden = sources.length === 0;
+  sourceLabel.hidden = sources.length === 0;
+  sourceSelect.disabled = S.busy;
   const a = S.agent;
-  $("agent-name").textContent = a ? `${a.name}${a.simulated ? " (simulated)" : ""}` : "";
+  $("agent-name").textContent = live ? "Copilot Auto" : a ? `${a.name}${a.simulated ? " (simulated)" : ""}` : "";
+  const ready = C.readiness(S.copilotAuto, currentView(), S.busy);
+  $("agent-availability").hidden = !live;
+  $("agent-availability").textContent = live ? ready.message : "";
+  $("agent-refresh").hidden = !live;
+  $("agent-refresh").disabled = S.busy;
+  $("copilot-credential-setup").hidden = !live || !S.copilotCredentialSetup;
+  $("prompt-send").disabled = S.busy || (live && !ready.enabled);
+  $("prompt-send").textContent = S.busy ? "Thinking…" : "Send";
+  $("agent-hint").textContent = live && S.copilotAuto?.experimental
+    ? "Experimental live inference: the current consent permits a limited number of additional requests; the broker enforces the budget. Only explicitly authorized selected-view data is sent. If you select a public source, only its registered ID, title and kind are sent for a one-column proposal; its posts are not. Source and field limits remain broker-enforced; provider traffic is opaque, downstream processing and costs may be unknown, and provider writes are disabled. View changes require your separate decision."
+    : live
+    ? "Requests may transfer data to the model. View changes require your separate decision."
+    : "The agent edits views and proposes actions. It cannot approve them.";
+  $("prompt").placeholder = live ? "Ask the agent" : "e.g. Create a temporary view of failing checks";
+  $("prompt").maxLength = live ? C.MAX_PROMPT_CHARACTERS : 1000;
   const ex = $("examples");
   setKids(ex, 
-    ...S.examples.map((p) => {
+    ...(live ? [] : S.examples).map((p) => {
       const adversarial = /leak|inject/i.test(p);
       return h(
         "button",
@@ -768,13 +813,70 @@ function renderAgent() {
   );
 }
 
+let copilotAvailabilityGeneration = 0;
+async function refreshCopilotAuto() {
+  if (!S.mode || S.mode.fixture) return;
+  const profileId = S.mode.profileId;
+  const generation = ++copilotAvailabilityGeneration;
+  S.copilotAuto = null;
+  renderAgent();
+  const [state, credentialSetup] = await Promise.all([C.availability(api), C.credentialSetupAvailable(api)]);
+  if (generation !== copilotAvailabilityGeneration || S.mode?.fixture || S.mode?.profileId !== profileId) return;
+  S.copilotAuto = state;
+  S.copilotCredentialSetup = credentialSetup;
+  renderAgent();
+}
+$("agent-refresh").addEventListener("click", refreshCopilotAuto);
+
+$("copilot-credential-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = $("copilot-token").value;
+  $("copilot-token").value = "";
+  const status = $("copilot-credential-status");
+  status.textContent = "Saving credential…";
+  try {
+    await C.provisionCredential(api, token, $("copilot-accept").checked);
+    status.textContent = "Credential saved in the OS keychain.";
+    $("copilot-accept").checked = false;
+    await refreshCopilotAuto();
+  } catch (e) {
+    status.textContent = e instanceof ApiError ? e.message : "Credential setup failed or is unconfirmed. Revoke the token at GitHub before retrying.";
+  }
+});
+
+$("copilot-revoked-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const status = $("copilot-credential-status");
+  try {
+    await C.acknowledgeRevocation(api, $("copilot-revoked-confirm").checked);
+    $("copilot-revoked-confirm").checked = false;
+    status.textContent = "External revocation acknowledged.";
+    await refreshCopilotAuto();
+  } catch (err) {
+    status.textContent = err.message || "Revocation acknowledgment failed.";
+  }
+});
+
 async function sendPrompt() {
   const prompt = $("prompt").value.trim();
   if (!prompt || S.busy) return;
+  const live = !!S.mode && !S.mode.fixture;
+  const view = currentView();
+  if (live && !C.readiness(S.copilotAuto, view, false).enabled) return;
+  const profileId = S.mode?.profileId;
+  const workspace = S.ws;
   S.busy = true;
-  $("prompt-send").disabled = true;
-  $("prompt-send").textContent = "Thinking…";
+  renderAgent();
   try {
+    if (live) {
+      const selected = view ? { id: view.id, title: view.title, revision: view.revision } : null;
+      const sourceID = selected ? $("agent-source").value : "";
+      const result = await C.send(api, prompt, workspace, selected, sourceID);
+      if (S.mode?.profileId !== profileId || S.mode?.fixture || S.ws !== workspace) return;
+      setKids($("agent-result"), C.resultCard(h, result, selected, () => openTab("inbox", true)));
+      if (result.hasProposal || result.outcome === "unconfirmed") refreshViewDecisions();
+      return;
+    }
     const res = await guarded(() => api("POST", "/v1/inference/agent", { workspaceId: S.ws, viewId: S.viewId || "", prompt }));
     if (res) {
       showAgentResult(res);
@@ -784,8 +886,7 @@ async function sendPrompt() {
     }
   } finally {
     S.busy = false;
-    $("prompt-send").disabled = false;
-    $("prompt-send").textContent = "Send";
+    renderAgent();
   }
 }
 
@@ -862,6 +963,7 @@ function openTab(name, focus) {
     setMobilePane("trusted");
     $("tab-" + name).focus();
   }
+  if (name === "inbox" && S.mode && !S.mode.fixture && !$("app").hidden) refreshViewDecisions();
 }
 
 for (const t of TABS) $("tab-" + t).addEventListener("click", () => openTab(t));
@@ -885,12 +987,19 @@ function renderTrusted() {
 function renderVault() {
   const m = S.mode;
   if (!m) return;
-  const cv = S.fixture ? S.fixture.vault : m.credentialVault.state;
+  const credentialVault = m.credentialVault || {};
+  const cv = S.fixture ? S.fixture.vault : credentialVault.state;
   const sv = m.storageVault;
   const liveOps = m.liveOperationsPermitted ? "permitted" : "disabled";
+  const custody = credentialVault.backend === "none"
+    ? "Provider credential custody: none configured (credentialed connectors disabled)."
+    : `Provider credential custody: ${credentialVault.backend || "unknown"} · ${cv || "unknown"}${credentialVault.simulated ? " (simulated)" : ""}`;
+  const storage = sv
+    ? `Storage encryption: ${sv.backend} ${sv.state}${sv.persistent ? " · persistent" : ""} · ${m.store}`
+    : `Storage encryption: status unavailable · ${m.store}`;
   setKids($("vault-line"), 
-    h("span", { class: cv === "available" ? "" : "warn" }, `Credentials: ${m.credentialVault.backend} vault ${cv}${m.credentialVault.simulated ? " (simulated)" : ""}`),
-    h("span", null, `Storage: ${m.store}${sv ? ` · ${sv.backend} ${sv.state}${sv.persistent ? " · persistent" : ""}` : ""}`),
+    h("span", { class: credentialVault.backend !== "none" && cv !== "available" ? "warn" : "muted" }, custody),
+    h("span", null, storage),
     sv?.unlockRequired ? h("span", { class: "warn" }, "Operator terminal unlock required after restart.") : null,
     h("span", { class: m.liveOperationsPermitted ? "" : "muted" }, `Live operations: ${liveOps} — ${m.liveOperationsReason || ""}`),
     sv?.recovery ? h("p", { class: "small muted" }, `Recovery: ${sv.recovery}`) : null,
@@ -1031,14 +1140,20 @@ function renderInbox() {
   const actions = [...S.actions.values()];
   const open = R.inboxOrder(actions);
   const recent = R.recentClosed(actions);
+  const proposals = S.viewDecisions?.available ? [...(S.viewDecisions.proposals || [])] : [];
+  for (const attempt of S.viewDecisionAttempts.values()) {
+    if (attempt.profileId === S.mode?.profileId && !proposals.some((p) => p.ID === attempt.proposal.ID)) proposals.push(attempt.proposal);
+  }
+  const pendingViews = proposals.filter((p) => V.canDecide(p) && !viewDecisionAttempted(p)).length;
   for (const id of ["inbox-count", "inbox-count-m"]) {
-    $(id).textContent = String(open.length);
-    $(id).classList.toggle("has", open.length > 0);
+    $(id).textContent = String(open.length + pendingViews);
+    $(id).classList.toggle("has", open.length + pendingViews > 0);
   }
   const panel = $("panel-inbox");
   const focusAction = document.activeElement && panel.contains(document.activeElement) ? document.activeElement.closest("[data-action]")?.dataset.action : null;
+  const focusView = document.activeElement && panel.contains(document.activeElement) ? document.activeElement.closest("[data-view-proposal]")?.dataset.viewProposal : null;
   const kids = [];
-  if (!open.length) {
+  if (!open.length && !proposals.length) {
     kids.push(
       h(
         "div",
@@ -1050,6 +1165,16 @@ function renderInbox() {
     );
   }
   kids.push(...open.map(consentCard));
+  if (S.viewDecisions && !S.viewDecisions.available) {
+    kids.push(h("p", { class: "small", role: "status" }, "Live selected-view decisions unavailable: " + S.viewDecisions.reason));
+  } else if (S.viewDecisions) {
+    kids.push(h("p", { class: "small" }, "Live view decisions are one-shot. Lost responses remain unconfirmed; never retry or infer success from later view updates."));
+  }
+  kids.push(...proposals.map((p) => V.consentCard(h, p, {
+    disabled: !V.canDecide(p) || viewDecisionAttempted(p),
+    status: S.viewDecisionAttempts.get(p.ID)?.message,
+    decide: (approve) => decideViewProposal(p, approve),
+  })));
   if (recent.length) {
     kids.push(h("h3", { class: "panel-h" }, "Recent outcomes"));
     kids.push(
@@ -1071,6 +1196,54 @@ function renderInbox() {
   }
   setKids(panel, ...kids);
   if (focusAction) panel.querySelector(`[data-action="${CSS.escape(focusAction)}"] button:not(:disabled)`)?.focus();
+  if (focusView) {
+    const card = panel.querySelector(`[data-view-proposal="${CSS.escape(focusView)}"]`);
+    (card?.querySelector("button:not(:disabled)") || card)?.focus();
+  }
+}
+
+function viewDecisionAttempted(proposal) {
+  if (S.viewDecisionAttempts.has(proposal.ID)) return true;
+  try {
+    return V.wasAttempted(window.sessionStorage, S.mode.profileId, proposal);
+  } catch {
+    return true;
+  }
+}
+
+async function decideViewProposal(proposal, approve) {
+  if (viewDecisionAttempted(proposal) || !V.canDecide(proposal)) return;
+  const profileId = S.mode.profileId;
+  S.viewDecisionAttempts.set(proposal.ID, { profileId, proposal, message: "Sending once. Do not retry." });
+  renderInbox();
+  let result;
+  try {
+    result = await V.sendDecision(window.sessionStorage, profileId, proposal, approve, api);
+  } catch {
+    result = { outcome: "unconfirmed", message: "Decision not confirmed. Do not retry." };
+  }
+  if (S.mode?.profileId !== profileId) return;
+  S.viewDecisionAttempts.set(proposal.ID, { ...result, profileId, proposal });
+  renderInbox();
+  toast(result.message, result.outcome === "unconfirmed");
+}
+
+let refreshingViewDecisions = false;
+async function refreshViewDecisions() {
+  if (refreshingViewDecisions || !S.mode || S.mode.fixture) return;
+  const profileId = S.mode.profileId;
+  refreshingViewDecisions = true;
+  try {
+    const state = await api("GET", "/v1/admin/view-proposals");
+    if (S.mode?.profileId === profileId) S.viewDecisions = state;
+  } catch {
+    if (S.mode?.profileId === profileId) S.viewDecisions = {
+      available: false, reason: "Current authorization could not be verified.", proposals: [],
+    };
+  } finally {
+    refreshingViewDecisions = false;
+    renderInbox();
+  }
 }
 
 function renderGrants() {
@@ -1118,16 +1291,123 @@ function renderGrants() {
   );
 }
 
+function removeSourceButton(d) {
+  return h("button", {
+    type: "button",
+    class: "btn btn-danger btn-sm",
+    onclick: async (ev) => {
+      if (!confirm(`Remove source “${d.title}”? Its audit history is kept and the ID cannot be reused. Views that read it must be changed first.`)) return;
+      ev.target.disabled = true;
+      const r = await guarded(() => api("POST", `/v1/admin/http-sources/${encodeURIComponent(d.id)}/remove`, { approved: true }));
+      if (r) {
+        toast("Source removed.");
+        await loadSnapshot();
+      } else ev.target.disabled = false;
+    },
+  }, `Remove source ${d.id}`);
+}
+
+function renderSourceHealth(descriptor) {
+  const health = R.sourceHealth(S.states[descriptor.id]);
+  return h(
+    "div",
+    { class: "small", "aria-label": `${descriptor.title} source health` },
+    h("div", null, `${descriptor.title} · ${health.freshness}`),
+    h("div", { class: "muted" }, `Last refresh attempt: ${health.lastAttempt}`),
+    h("div", { class: "muted" }, `Last successful retrieval: ${health.lastSuccess}`),
+    health.error ? h("div", { class: "warn" }, `Latest refresh error: ${health.error}`) : null,
+  );
+}
+
+let addSourceForm;
+function sourceRegistrationForm() {
+  if (addSourceForm) return addSourceForm;
+  const id = h("input", { type: "text", required: true, maxlength: "48", pattern: "[a-z][a-z0-9-]{0,47}", autocomplete: "off" });
+  const title = h("input", { type: "text", required: true, maxlength: "64", autocomplete: "off" });
+  const url = h("input", { type: "url", required: true, maxlength: "2048", autocomplete: "off", placeholder: "https://example.com/feed.xml" });
+  const format = h("select", null, ["atom", "rss", "json"].map((v) => h("option", { value: v, text: v.toUpperCase() })));
+  const itemsPath = h("input", { type: "text", maxlength: "128", placeholder: "items" });
+  const idField = h("input", { type: "text", maxlength: "128", placeholder: "id" });
+  const titleField = h("input", { type: "text", maxlength: "128", placeholder: "title" });
+  const interval = h("input", { type: "number", min: "60", max: "86400", value: "300", required: true });
+  const approve = h("input", { type: "checkbox", required: true });
+  const makeView = h("input", { type: "checkbox", checked: true });
+  const submit = h("button", { type: "submit", class: "btn" }, "Add source");
+  const jsonFields = h("div", { hidden: true },
+    h("label", null, "JSON items path (optional)", itemsPath),
+    h("label", null, "JSON ID field", idField),
+    h("label", null, "JSON title field", titleField),
+  );
+  format.addEventListener("change", () => {
+    jsonFields.hidden = format.value !== "json";
+    idField.required = titleField.required = format.value === "json";
+  });
+  const form = h("form", { class: "card source-form" },
+    h("p", { class: "small" }, "Only public, credential-free HTTPS GET sources are supported. Do not put secrets or query strings in URLs."),
+    h("label", null, "Source ID (lowercase letters, digits and hyphens)", id),
+    h("label", null, "Title", title),
+    h("label", null, "HTTPS URL", url),
+    h("label", null, "Format", format),
+    jsonFields,
+    h("label", null, "Refresh interval in seconds (60–86400)", interval),
+    h("label", null, approve, " I approve periodic requests to this exact destination."),
+    h("label", null, makeView, " Create a view for this source."),
+    submit,
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    const source = {
+      id: id.value.trim(), title: title.value.trim(), url: url.value.trim(), format: format.value,
+      kind: format.value === "json" ? "http" : "feed", classification: "public", itemKind: "post",
+      intervalSeconds: Number(interval.value),
+    };
+    if (source.format === "json") {
+      source.itemsPath = itemsPath.value.trim();
+      source.fields = { id: idField.value.trim(), title: titleField.value.trim() };
+    }
+    try {
+      await api("POST", "/v1/admin/http-sources", { approved: approve.checked, source });
+    } catch (e) {
+      submit.disabled = false;
+      toast(e instanceof ApiError ? e.message : "Source registration not confirmed. Check Connections before retrying.", true);
+      return;
+    }
+    let viewError = "";
+    if (makeView.checked) {
+      try {
+        await api("POST", "/v1/view/create", { workspaceId: S.ws, view: {
+          id: source.id, title: source.title, lifetime: "persistent",
+          columns: [{ id: "source", title: Array.from(source.title).slice(0, 48).join(""), renderer: "feed",
+            sourceIds: [source.id], query: { limit: 50, sort: "newest" }, width: "normal" }],
+        } });
+        S.viewId = source.id;
+      } catch (e) {
+        viewError = e.message || "view creation not confirmed";
+      }
+    }
+    form.reset();
+    jsonFields.hidden = true;
+    idField.required = titleField.required = false;
+    submit.disabled = false;
+    await guarded(loadSnapshot);
+    toast(viewError ? `Source added, but its view was not created: ${viewError}` : "Source added.", !!viewError);
+  });
+  addSourceForm = h("details", null, h("summary", null, "Add a read-only HTTPS source"), form);
+  return addSourceForm;
+}
+
 function renderConnections() {
   const panel = $("panel-connections");
-  const modes = S.mode?.fixture ? ["disabled", "read-only", "write-only", "read-write"] : ["disabled", "read-only"];
   setKids(panel, 
-    h("p", { class: "small muted" }, "Read and write capability is separate per connection. Credentials stay in the broker's vault and are never sent to the browser or agents."),
+    h("p", { class: "small muted" }, "Credential setup sends your token from the browser to broker-controlled custody. An explicitly authorized trial may hand it to the guarded provider runtime; storage encryption is reported separately above."),
+    h("p", { class: "small muted" }, "Configured destinations are connector allowlists only. Network-layer restrictions (such as firewall or Docker egress rules) are separate and are not verified here."),
+    S.mode?.fixture ? null : sourceRegistrationForm(),
     ...S.connections.map((c) =>
       h(
         "div",
         { class: "card" },
-        h("div", { class: "card-row" }, h("span", { class: "card-title" }, c.title), c.simulated ? h("span", { class: "badge badge-sim" }, "SIM") : null, h("span", { class: "push small mono " + (c.hasCredential ? "" : "muted") }, c.hasCredential ? "credential ✓" : "no credential")),
+        h("div", { class: "card-row" }, h("span", { class: "card-title" }, c.title), c.simulated ? h("span", { class: "badge badge-sim" }, "SIM") : null, h("span", { class: "push small mono " + (c.hasCredential ? "" : "muted") }, c.hasCredential ? "provider credential present" : "no provider credential")),
         h("div", { class: "small muted mono" }, [c.account, c.tenant].filter(Boolean).join(" · ") || c.provider),
         h(
           "label",
@@ -1142,11 +1422,14 @@ function renderConnections() {
                 else ev.target.value = c.mode;
               },
             },
-            modes.map((m) => h("option", { value: m, selected: m === c.mode, text: m })),
+            R.connectionModes(c).map((m) => h("option", { value: m, selected: m === c.mode, text: m })),
           ),
         ),
-        c.writeOps && c.writeOps.length ? h("div", { class: "small muted mono" }, "write: " + c.writeOps.join(", ")) : null,
-        c.egress && c.egress.length ? h("div", { class: "small muted mono" }, "egress: " + c.egress.join(", ")) : null,
+        h("div", { class: "small muted mono" }, "Read operations: " + ((c.readOps || []).join(", ") || "none supported")),
+        h("div", { class: "small muted mono" }, "Write operations: " + ((c.writeOps || []).join(", ") || "none supported")),
+        h("div", { class: "small muted mono" }, "Configured destinations: " + ((c.egress || []).join(", ") || "none declared")),
+        ...[...S.sources.values()].filter((d) => d.connectionId === c.id).map(renderSourceHealth),
+        ...(S.mode?.fixture || c.provider !== "http" ? [] : [...S.sources.values()].filter((d) => d.connectionId === c.id).map(removeSourceButton)),
       ),
     ),
   );
@@ -1190,7 +1473,7 @@ function renderHistory() {
     h(
       "ul",
       { class: "audit-list" },
-      S.audit.slice(0, 100).map((r) => h("li", null, `#${r.seq} ${new Date(r.at).toLocaleTimeString("en-GB")} ${r.kind} by ${r.actor}${r.operation ? " · " + r.operation : ""}${r.destination ? " → " + r.destination : ""}${r.decision ? " · " + r.decision : ""}${r.outcome ? " · " + r.outcome : ""}${r.payloadLength ? ` · ${r.payloadLength}B ${R.shortDigest(r.payloadDigest, 10)}` : ""}`)),
+      S.audit.slice(0, 100).map((r) => h("li", null, `#${r.seq} ${new Date(r.at).toLocaleTimeString("en-GB")} ${r.kind} by ${r.actor}${r.operation ? " · " + r.operation : ""}${r.destination ? " → " + r.destination : ""}${r.decision ? " · " + r.decision : ""}${r.outcome ? " · " + r.outcome : ""}${r.adapterErrorCode ? " · " + r.adapterErrorCode : ""}${r.egressErrorCode ? " · egress: " + r.egressErrorCode : ""}${r.payloadLength ? ` · ${r.payloadLength}B ${R.shortDigest(r.payloadDigest, 10)}` : ""}`)),
     ),
   );
 }
@@ -1272,7 +1555,9 @@ function renderStatus() {
   const live = states.filter((x) => x.freshness === "live").length;
   $("stat-sources").textContent = `${live}/${states.length} sources live`;
   $("stat-refreshes").textContent = `${S.counters.refreshes ?? 0} refreshes`;
-  $("stat-agent").textContent = `${S.counters.agentCalls ?? 0} agent calls`;
+  $("stat-agent").textContent = S.counters.modelSubmissions === undefined
+    ? `${S.counters.agentCalls ?? 0} agent calls`
+    : `${S.counters.modelSubmissions} model submissions (broker-recorded)`;
   $("stat-version").textContent = S.mode ? `v${S.mode.version.version}` : "";
 }
 
@@ -1333,6 +1618,8 @@ $("view-delete").addEventListener("click", async () => {
 $("workspace").addEventListener("change", async (e) => {
   S.ws = e.target.value;
   S.viewId = null;
+  setKids($("agent-result"));
+  renderAgent();
   await guarded(loadSnapshot);
 });
 
@@ -1494,6 +1781,7 @@ window.addEventListener("hashchange", async () => {
 
 setInterval(() => {
   if (!$("app").hidden) {
+    if (S.mode && !S.mode.fixture) refreshViewDecisions();
     dirty.board = true;
     dirty.sources = true;
     schedule();

@@ -81,7 +81,7 @@ token() {
     echo "Could not issue a code. For a pre-upgrade container, run 'up' once with your original network settings." >&2
     return 1
   fi
-  echo "Fresh pairing code (single use, 15 min). Open ONE of these links:"
+  echo "Fresh pairing code (single use, 24 hours or until restart). Open ONE of these links:"
   while IFS= read -r arg; do
     if [ "$arg" = --allow-host ]; then
       IFS= read -r arg

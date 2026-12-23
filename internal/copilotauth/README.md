@@ -5,6 +5,36 @@ device-flow transport but provides no agent adapter, policy, consent, UI, app
 registration or entitlement verification. Tests use synthetic in-memory HTTP
 routes only and cannot establish upstream compatibility.
 
+## Fine-grained token trial path
+
+The credential manager also accepts an explicitly provisioned fine-grained
+personal access token, without creating an OAuth app. The broker verifies the
+numeric GitHub subject through its fixed identity route and stores the token
+in the selected vault. Browser setup obtains the expiry from GitHub's response;
+the separate terminal provisioner still accepts an operator-supplied expiry.
+The identity response does not verify the token's complete permissions.
+The operator must explicitly accept this limitation and use a dedicated
+expiring token without operational GitHub write permissions. Copilot Requests
+is permitted for inference. A compromised trusted
+adapter can use the token at approved destinations until expiry or revocation.
+
+This credential cannot refresh. The manager refuses it when an hour or less
+remains; replacement requires independent revocation and a fresh acquisition.
+Revocation must be performed in GitHub and then acknowledged locally. An
+experimental Linux `copilot-token` terminal command now connects native custody
+to the fixed identity route using explicit direct egress; it refuses configured
+proxy environments. It has not been tested with a real token or keyring, and
+there is no terminal revocation-recovery command yet. Do not provision a real
+token through it until recovery and the live integration are verified. The
+live application and runtime remain disabled.
+
+The trusted browser shell and Linux operator credential lifecycle now have
+an HTTPS-only setup interface, but the application does not enable it until
+the production runtime is ready. Trial account selection and consent are
+bound to encrypted policy storage and audit. A synthetic token lifecycle has
+been exercised against a disposable Secret Service keyring; this is not a
+live-provider test.
+
 ## Documented upstream behavior
 
 - The [Copilot SDK authentication guide](https://github.com/microsoft/copilot-sdk/blob/main/docs/auth/authenticate.md)
@@ -87,65 +117,136 @@ this implementation. No GitHub Enterprise Server endpoint is supported.
 
 ## Current contract and gates
 
-The manager binds a record to profile, application and verified stable subject,
-uses `vault.Local`'s connector-purpose scoped entry or the simulated fixture
-vault, and refuses ambient credentials and other backends. `vault.Local` is
-itself experimental and not approved for production. The native OS vault is
-deliberately rejected: its timed-out calls can complete asynchronously, so a
-write cannot safely serve as the lifecycle's durable transition. Fix and verify
-that behavior before supporting native custody. Fixture vaults accept only
-in-package synthetic providers. Trusted wiring must ensure the binding's
-profile corresponds to the selected local vault; this package cannot inspect
-that vault's private profile binding.
+The manager binds a record to installation, profile, application and verified
+stable subject. An installation ID is mandatory for Linux native custody.
+It supports the experimental encrypted local vault, the synthetic fixture
+vault, and an explicitly configured Linux Secret Service lifecycle store. The
+Linux path requires an operator-initialized journal and retains the manager's
+cross-process lock across provider calls. `vault.NewOS()` alone is still not
+accepted. None of these paths is production-approved. Fixture vaults accept
+only in-package synthetic providers. The local and Linux managers reject a
+profile ID that does not match the vault's immutable profile.
 
-### Linux native custody: blocked
+Active credential records carry an opaque random generation persisted alongside
+the token pair. `Prepare` refreshes if necessary and returns the generation
+without exposing a token; `WithBoundAccess` releases only the exact current,
+unexpired generation and never refreshes. Thus refresh requires a new
+authorization. Version 1 records without a generation are rejected, not
+silently upgraded. The manager's process lock serializes its own access and
+revocation, but the broker must independently serialize current policy and
+consent checks with delivery. These APIs are not wired to live inference.
 
-The pinned `go-keyring` API has no context parameter. Its Linux `Set` uses
-Secret Service `CreateItem` with replacement enabled; `Delete` also makes
-uncancellable D-Bus calls. `vault.OS` returns `ErrLocked` on timeout without
-waiting for those calls. A timed-out write or delete can therefore finish
-after a later transition or after a process restart; an error is not proof
-that a mutation did not happen. The pre-cancel check only avoids starting an
-already-cancelled call; cancellation racing with dispatch remains ambiguous.
-The synthetic `vault.TestOSCallTimeoutMayMutateAfterRecovery` demonstrates
-late overwrite and deletion; it does not test a real Secret Service daemon or
-prove crash durability. `copilotauth.New` continues to reject `vault.OS`.
+`ServeBoundHandoff` is an experimental request-bound credential channel. Its
+preflight callback runs external hooks outside manager locks and returns a narrow
+send guard. The guard runs under cancellation-aware, same-binding manager
+serialization, rechecks current authority and hook registration, and holds those
+checks through a synchronous send bounded to five seconds or the earlier request
+deadline. It must not invoke external
+hooks, manager methods or reentrant authority callbacks. Broker hook snapshots
+reject registration/mode changes between preflight and send and serialize
+registry mutation with delivery. A consumed final-use transfer can authorize its
+already-audited request; it cannot authorize a new request or bypass revocation.
 
-A candidate design requires all of the following before reconsidering that
-gate:
+The synthetic broker integration owns separate inference and credential
+channels and commits correlated, unconfirmed handoff evidence before releasing
+bytes. Linux broker wiring verifies connected Unix-stream socket identities
+using `SO_COOKIE`; duplicate descriptors/wrappers of one socket and channels
+without verifiable descriptor identity are rejected before consuming consent.
+Other platforms reject this experimental handoff. Credential handoff consent
+is persisted in the processor terms: changing it invalidates old authority,
+requires a fresh consent/scope decision, and cannot be undone by restoring the
+prior configuration.
+The adapter must close the credential channel before completing
+inference; failure to finish it within one second of the response is unknown,
+not successful cleanup. Failed durable processor revocation faults the broker
+and cancels active requests even when the revocation cannot be persisted.
+That cancellation is not evidence of durable revocation after reinitialization.
+Cleanup waits at most one additional second for the canceled credential service.
+Trusted hook callbacks must honor their context: Go cannot preempt a callback
+that ignores cancellation, although a late callback cannot authorize delivery
+for a canceled or no-longer-active request.
+No production runner or real credential handoff is enabled.
 
-1. Hold an OS-enforced, lifecycle-wide exclusive lock across all participating
-   processes and prevent other writers from using the same account namespace, and
-   maintain a private, durable, crash-consistent, non-secret journal bound to
-   the installation and full credential binding. Reject missing, corrupt or
-   otherwise unverifiable journal state rather than treating it as a new
-   authorization. Detect rollback or restoration with an independently
-   verified monotonic anchor, or keep use blocked when freshness cannot be
-   established. Define and test initial enrollment and recovery limits.
-2. Before every keychain mutation, durably record a pending operation and a
-   fresh, never-reused generation/account identifier. Store each credential
-   generation separately; never overwrite or delete an account that can still
-   be targeted by an older outstanding call. Only durably publish the new
-   authoritative generation after a confirmed write. Read only the published
-   generation, under the same lock, and validate its binding and state.
-3. Before any acquire, refresh or revoke provider call, durably block use of
-   the prior generation. A crash or error at any step leaves the binding
-   blocked, including when a write eventually succeeded. Do not retry an
-   uncertain upstream operation or infer success from a keychain read. Recovery
-   requires independent grant revocation and an explicit durable transition to
-   a new generation; old late writes must remain unreachable. Garbage collection
-   must not race outstanding calls or reuse their identifiers.
-4. Verify the selected Secret Service provider's item identity, replacement,
-   acknowledged-write durability, locking, restart and error behavior, and
-   test crash injection at every journal/keychain/provider boundary, delayed
-   writes and deletes, competing processes, daemon restart and rollback. A
-   process-local mutex, waiting for a timed-out goroutine, a successful probe,
-   or read-after-write alone cannot establish these properties.
+The local vault locks after an ambiguous commit error, but its test suite shows
+that reopening can recover the newly written snapshot after that error. The
+credential manager currently has no durable external uncertainty marker to
+distinguish that case after restart. An old valid snapshot can also be restored
+without an independent rollback anchor. Generation persistence alone therefore
+does not establish the required crash, ambiguous-commit or rollback guarantees;
+do not enable real credentials on this basis.
 
-This is a design sketch, not an implemented journal or a claim that the
-existing Secret Service API supplies the required guarantees. The current
-experimental lifecycle remains unwired, and no real keychain or credential
-was used for this assessment.
+### Linux native custody: experimental implementation, not production-approved
+
+The pinned `go-keyring` API has no context parameter. Its Linux `Set` and
+`Delete` use uncancellable Secret Service calls, so timeout remains ambiguous.
+The Copilot-specific path therefore does not update or delete a credential
+account in place. Each write gets a fresh random account name, a durable
+`pending` journal state is committed first, and a separate keychain commit
+marker must return successfully before the new slot is published. A delayed
+write can leave only an unreachable orphan; it cannot overwrite or delete a
+newer slot. Copilot credential deletion is deliberately disabled. Orphaned
+items are retained rather than garbage-collected because a timed-out write may
+still recreate one. A private, durable authenticated commit-in-progress marker
+binds each journal publication to the affected reference and sequence; a
+leftover marker blocks reads and writes. Only explicit external-revocation
+recovery for that exact reference can clear it. An invalid, unauthenticated or
+legacy-format marker fails closed.
+
+`vault.NewLinuxCopilotOS(runtimeDir, installationID, profileID)` explicitly
+opts into this path.
+Trusted setup must call `InitializeCredentialLifecycle` once before creating a
+manager. Initialization writes a durable marker before any keychain mutation;
+if interrupted, it cannot be retried automatically, even if delayed keychain
+writes are not yet visible. Operator reconciliation is required; do not
+remove the marker or retry until all earlier mutations are known unable to
+complete. Anchor values for a sequence are deterministic under the immutable
+journal key, so a delayed write to an anchor reused during recovery writes
+the same value. The journal
+lives in a private runtime directory, is MAC-protected by
+a random key kept in Secret Service, binds the installation, profile and
+hashed full credential reference, and uses an exclusive
+`flock` across each complete lifecycle operation, including provider calls.
+The runtime directory must be on a local filesystem with working exclusive
+`flock`, atomic rename, file sync and directory sync semantics. Every
+participating broker must use the same installation/profile pair and runtime
+directory; non-participating direct Secret Service writers are outside this
+serialization contract.
+Before each mutation, an append-only, sequence-named Secret Service anchor is
+written; startup rejects missing, corrupt, pending, or stale journal state.
+The anchor detects a rollback of the journal file **only while the newer
+Secret Service anchor items remain present**. Recovery from an uncertain item
+requires explicit operator confirmation of upstream grant revocation and
+publishes an empty revoked tombstone; it never reuses or deletes the old slot.
+
+The synthetic `vault/copilot_linux_test.go` coverage exercises delayed entry,
+commit-marker and anchor writes; restart with pending state; uncertain journal
+commit recovery; file rollback against retained anchors; and same-process and
+cross-process lock contention. It also checks that a late old write cannot
+replace a newer slot. It does not exercise a real Secret Service daemon,
+power-loss durability, or a full system restore. In particular, if the Secret Service database and journal are both
+restored to an earlier consistent snapshot, the implementation has no
+independent hardware monotonic counter and cannot detect that rollback. A
+missing/lost anchor without a surviving commit marker also blocks use and
+requires operator recovery outside this code. These are explicit production
+blockers, not silently weakened checks.
+
+No live credential, keychain mutation, provider network request, or real
+Secret Service test was performed. Before production use, independently verify
+the selected daemon's item identity, acknowledged-write durability, session
+locking, restart behavior, account isolation and database restore semantics;
+test crash/power loss at each journal/keychain boundary; prove how journal and
+keychain backup/restore is handled; review the process-wide `flock` assumptions
+for every writer/profile layout; decide safe orphan cleanup; and complete
+independent security review. The feature remains unwired into the broker and
+does not enable live Copilot authentication, inference, or credential
+handoff.
+
+The Linux vault suite also includes an opt-in Secret Service integration test,
+enabled by `CAD_TEST_OS_VAULT=1` in the existing isolated keyring CI container.
+It uses only synthetic credentials, tests reopen and simulated local recovery,
+and removes its own keyring items when mutations complete without uncertainty.
+Never run it against a personal keyring. It does not test remote revocation,
+daemon restart, or power-loss durability.
 
 ### Synthetic SDK callback handoff
 
@@ -170,24 +271,27 @@ possession is a capability, not identity or isolation proof. A successful
 write cannot be recalled, and cancellation or revocation racing an already
 commenced write cannot guarantee that no bytes reach the peer.
 
-The lifecycle also does not currently bind an authoritative credential
-generation: `WithAccess` can refresh a pair without exposing its generation.
-Consequently, copying the request's generation into a callback would not
-establish that the delivered token matches it. The SDK callback supplies host,
-reason and optional session ID, but no cancellation context; the adapter must
-bind it to the enclosing session lifetime.
+The experimental `ServeBoundHandoff` connects `WithBoundAccess` to the same
+bounded channel, and `RunBoundAutoSession` connects it to the SDK token callback.
+Only synthetic tests exercise this path; it is not wired into the live broker.
+The trusted authorizer must hold current policy and consent authority through
+the synchronous release call, serialize revocation with that call, and never
+retain or invoke the release callback asynchronously. The channel rejects
+subsequent sends but cannot enforce the authorizer's lock discipline.
+The SDK callback supplies host, reason and optional session ID, but no
+cancellation context; the adapter must bind it to the enclosing session lifetime.
 
-No live source is connected: the lifecycle has no authoritative generation,
-and the fixture callback is not the broker's policy, consent or revocation
-enforcement. Live integration would need durable generation changes on refresh,
-unique request IDs across channels and restart, independently restricted
+No live source is connected: the fixture callback is not the broker's policy,
+consent or revocation enforcement. Live integration would need generation
+uncertainty/recovery protection, unique request IDs across channels and restart, independently restricted
 endpoint ownership, serialization of delivery against revocation, secure
 custody, and further concurrency, crash and cross-process tests. The SDK
 runtime receives the token and may retain it; Go cannot ensure erasure. The
 synthetic channel and launcher probe do not establish OS isolation or authorize
-live use. No adapter entrypoint currently converts fd 4 into a close-on-exec
-connection and closes the original descriptor before starting the SDK child;
-that ownership and descendant-inheritance boundary remains unverified.
+live use. The experimental adapter entrypoint converts fd 4 into a close-on-exec
+connection and closes the original descriptor before starting the SDK child.
+A synthetic child-process test checks descriptor inheritance, but the
+actual SDK/CLI process boundary remains unverified.
 
 The trusted provider must verify subject and actual scopes on each returned
 token pair. The current experimental contract accepts only an explicitly

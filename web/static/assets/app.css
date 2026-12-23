@@ -115,7 +115,7 @@ h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 .btn-danger { background: transparent; color: var(--attention-text); border-color: var(--attention-text); }
 .btn-attention { background: var(--cad-attention-bg); color: var(--cad-attention-fg); border-color: var(--cad-attention-bg); }
 .btn-sm { padding: 2px 7px; font-size: 12.5px; }
-.select, input[type="text"], input[type="number"], textarea, select {
+.select, input[type="text"], input[type="number"], input[type="password"], input[type="url"], textarea, select {
   font: inherit; font-size: 13.5px;
   color: var(--cad-fg); background: var(--cad-bg);
   border: 1px solid var(--control-border);
@@ -198,6 +198,9 @@ label { font-size: 12.5px; color: var(--muted); }
 .section-h { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); display: flex; gap: var(--s2); align-items: center; }
 .prompt-form { display: flex; flex-direction: column; gap: var(--s2); }
 .prompt-actions { display: flex; gap: var(--s2); align-items: center; }
+#copilot-credential-setup form { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s2); margin: var(--s3) 0; }
+#copilot-token { width: 100%; }
+.agent-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
   font: inherit; font-size: 12px; cursor: pointer;
@@ -370,6 +373,9 @@ label { font-size: 12.5px; color: var(--muted); }
 .closed-list li.succeeded { border-left-color: var(--ok); }
 .closed-list li.failed, .closed-list li.unknown, .closed-list li.denied, .closed-list li.stale { border-left-color: var(--attention-text); }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--cad-radius-md); padding: var(--s3); display: flex; flex-direction: column; gap: var(--s2); font-size: 13px; }
+.source-form label { display: block; }
+.source-form label > input:not([type="checkbox"]), .source-form label > select { display: block; width: 100%; margin-top: 2px; }
+.source-form > div:not([hidden]) { display: flex; flex-direction: column; gap: var(--s2); }
 .card-row { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
 .card-title { font-weight: 600; }
 .audit-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-family: var(--cad-mono); }

@@ -1,9 +1,44 @@
 # ADR 0003 — Agent transport and the Copilot adapter
 
-Status: **accepted for the simulated adapter only** (December 2026).
-**Proposed isolated provider-adapter research**, 19 December 2026. Live transport
-remains disabled. This does not approve real credentials, an OAuth application,
-billing, deployment changes or live tests.
+Status: **managed Copilot inference accepted on the qualified Linux x64
+deployment** (December 2026). Normal builds support configured user-requested
+inference without expiring trial consent or mandatory submission budgets.
+OS credential custody, pinned isolated execution, mediated egress, source/data
+authority, hooks, revocation and durable pre-send audit remain required.
+Projection/resource limits apply per request; view mutations still require
+a separate operator decision. Provider opacity and Auto routing are disclosed,
+configurable trust choices. Other runtime profiles and provider writes are
+not qualified by this decision. APEX is not a product dependency.
+
+The experimental assessments below are historical evidence, not standing
+requirements to renew production inference approval.
+
+## Historical trial scope
+
+On 21 December the operator authorized a time-limited Apex experiment for up to
+five additional broker-authorized submissions using ordinary prompts and
+explicitly authorized public or synthetic selected-view data. The previously
+deployed 200-submission, metadata-only approval expired; it does not authorize
+this scope. It was replaced with a fresh one-hour approval, retaining the
+global 200-submission cap and ledger. The first browser attempt under the new
+scope returned an unconfirmed outcome; treat it as potentially dispatched and
+do not retry automatically. Check the audit and pending-proposal surfaces
+before any further submission. This does not approve general release or
+redistribution. Synthetic live inference has succeeded, but isolation has not
+been independently verified throughout the native runtime's lifetime.
+
+Selected-view filters are applied locally. The query text is excluded from the
+model request unless separately consented. Selected-view items are limited to
+public-classified live sources and, only when separately consented,
+public-classified synthetic sources with fixture provenance; both use the
+approved field projection. Source access, provenance, secret checks, explicit
+consent, processor authorization and broker authority remain mandatory.
+Provider write operations and agent tools remain disabled. These controls do
+not establish production isolation or operation-level visibility into opaque
+provider traffic.
+An offline lifecycle regression verifies that a manager cleanup failure remains
+an unknown outcome even when an action also fails, and that later cleanup steps
+are still attempted. This does not verify actual host or runtime containment.
 
 ## Context
 
@@ -53,7 +88,29 @@ complete authentication or network path is mediable.
 |---|---|---|
 | Microsoft Copilot Go SDK | `github.com/microsoft/copilot-sdk/go/v2@v2.0.16`, tag commit `14faabdd6c979854d1302eb4468a48efbfb810c4`; Go module checksum `h1:T8RSbUSuagzEzJZJ36+WQ5w04itMaMjsgkmwis4b4lk=` and go.mod checksum `h1:ViVeY48/wXNIbs0Uukj9lSbZQ/9/nobLX0yA3SEA2+o=` | SDK declares Go 1.26+; repository toolchain 1.27.5 is compatible. This is a Go API dependency, not an isolation boundary. |
 | Copilot CLI runtime | Release/tag `v1.0.129`, commit `cc9d08e44b36bf16a0a9b157e817d488cd10262d`; Linux ARM64 asset `copilot-linux-arm64.tar.gz`, 182,604,262 bytes, SHA-256 `cf54443fc1a324fa72eb1a5a94f22f622252b54bf43af7c9d8e892f155ea6701`; extracted executable SHA-256 `c32e59c1b1b881c8110b4fd6a80d3cb0069374a5f21741fb6e0fe75fa8016d71`, ELF64/AArch64 | SDK tag `v2.0.16` pins `copilotCliVersion` to `1.0.129`; the matching Linux ARM64 release exists. The release API reports `immutable:false`; the asset digest is publisher metadata, not an independently signed provenance statement. The CLI has a separate license; do not embed it in the core. |
-| Copilot CLI x64 runtime | Linux x64 asset `copilot-linux-x64.tar.gz`, 188,981,323 bytes, SHA-256 `b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87`; extracted ELF64/x86-64 executable SHA-256 `d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3`. The release digest matched; an independently downloaded `@github/copilot-linux-x64@1.0.129` npm package passed `npm audit signatures` and contained the same executable hash. No executable or install script was run. | The npm signature establishes registry package integrity, not a source-to-binary build attestation. The pinned tag's commit is reported unsigned; a GitHub SLSA attestation lookup for the release archive returned HTTP 404. This does not prove no other attestation exists. The [CLI license](https://github.com/github/copilot-cli/blob/v1.0.129/LICENSE.md) separately governs installation and redistribution, including conditions on unmodified redistribution and notices. Artifact acceptance remains open. |
+| Copilot CLI x64 runtime | Linux x64 asset `copilot-linux-x64.tar.gz`, 188,981,323 bytes, SHA-256 `b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87`; extracted ELF64/x86-64 executable SHA-256 `d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3`. The release digest matched; an independently downloaded `@github/copilot-linux-x64@1.0.129` npm package passed `npm audit signatures` and contained the same executable hash. No executable or install script was run. | The npm signature establishes registry package integrity, not a source-to-binary build attestation. The pinned tag's commit is reported unsigned; a GitHub SLSA attestation lookup for the release archive returned HTTP 404. This does not prove no other attestation exists. The [CLI license](https://github.com/github/copilot-cli/blob/v1.0.129/LICENSE.md) separately governs installation and redistribution, including conditions on unmodified redistribution and notices. Production artifact acceptance remains open; see the laboratory exception below. |
+
+### Apex laboratory provenance exception
+
+On 20 December 2026 the operator accepted the documented provenance
+limitations and CLI license solely for disconnected synthetic testing on Apex.
+This exception applies only to the unmodified Linux x64 CLI v1.0.129 executable
+with SHA-256
+`d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3`.
+Verify the executable at staging and immediately before use. The exception
+does not establish signed source-to-binary provenance or approve production,
+redistribution, live inference, real credentials or network access. All
+independently enforced sandbox and resource requirements remain mandatory.
+
+On 20 December 2026 the operator subsequently accepted live use of this same
+hash-bound executable on Apex. This permits live use only after the applicable
+security and operational gates are satisfied; it does not establish signed
+source-to-binary provenance, approve redistribution, or waive containment,
+credential custody, transfer authorization or audit requirements. The
+initial live test was limited to five synthetic submissions; the subsequent
+instance-specific approval above supersedes that limit and scope. Native provider
+retries and other API calls are not counted as separate broker submissions;
+the ceiling does not bound provider calls or charges.
 
 The SDK offers `ModeEmpty`, session-scoped `GitHubTokenProvider`, experimental
 `NetworkConfig` callbacks with `NetworkScopeRuntime`, and a
@@ -120,7 +177,7 @@ owned buffers where possible, and treat memory erasure as unproven in Go and
 the runtime. A compromised adapter can use or disclose the token until
 revocation/expiry, subject to GitHub's actual token permissions.
 
-## Proposed provider-neutral boundary
+## Accepted provider-neutral target boundary
 
 Do not turn the existing zero-egress agent worker into the provider runtime.
 The broker authorizes and projects the complete transfer; a zero-egress worker
@@ -139,8 +196,10 @@ flowchart LR
     subgraph B["Trusted broker boundary"]
         P["Policy, consent, classification"]
         V["Vault and token lifecycle"]
-        W["Agent worker: zero egress, no credentials"]
         R["Result validation and audit"]
+    end
+    subgraph W["Untrusted zero-egress agent worker"]
+        J["Typed job proposal / bounded orchestration"]
     end
     subgraph A["Credential-bearing provider-adapter boundary"]
         S["Provider-neutral typed IPC"]
@@ -150,13 +209,13 @@ flowchart LR
     E["Broker-controlled egress enforcement"]
     G["GitHub Copilot services"]
     M["Auto-selected downstream processor (may be unknown)"]
-    P -->|"authorized projection"| W
-    W <-->|"bounded request / response"| S
+    J -->|"untrusted job proposal"| P
+    P -->|"broker-authorized projection"| S
     S <--> C
     V -->|"session token callback; raw token crosses boundary"| C
     C --> F
     C -->|"all sockets must be kernel-confined to this path"| E
-    E -->|"operation and destination policy"| G
+    E -->|"named destinations only; native operations may be opaque"| G
     G -. "possible downstream processing" .-> M
     C -->|"untrusted result + optional usage/attribution"| R
     R --> P
@@ -169,9 +228,27 @@ CONNECT can establish destination reachability but cannot identify encrypted
 HTTP operations or inspect transferred data. Inference callbacks can inspect
 their own request bodies; they do not prove that authentication, catalog,
 telemetry or other traffic follows the same data policy. If required operation
-or data-transfer controls cannot be enforced without TLS inspection, deny the
-route or obtain explicit policy approval for that limitation—do not claim
-complete mediation.
+or data-transfer controls are part of a deployment's requirement, lack of TLS
+inspection or callback coverage must block that operation. Separately, the
+accepted destination-only decision may rely on disclosed opaque native traffic
+plus explicit informed trust; it must not describe destination confinement as
+operation-level mediation.
+
+The accepted boundary is deliberately asymmetric. The broker is trusted
+authority for custody and policy. The zero-egress worker is not a provider
+credential holder and must never receive the session token or network. The
+credential-bearing adapter is a trusted runtime boundary: compromise can use
+the delivered token until expiration or revocation and can send or disclose
+opaque native authentication, refresh, discovery, inference or telemetry traffic
+to permitted destinations. Destination-only egress is weaker than operation
+mediation: it can prevent arbitrary destinations, but it cannot by itself prove
+that an allowed provider call was a permitted operation or that encrypted native
+traffic carried only approved data. Auto/downstream processor routing is
+provider-side and unknown unless a specific verified grant permits it.
+The target accepts destination-level controls and explicit informed trust for
+disclosed opaque native traffic. It does not make operation-semantic mediation
+a prerequisite for every opaque native path; the operator must see and accept
+the remaining limitation and downstream unknowns.
 
 Separate source diagrams are maintained in
 [architecture](../diagrams/copilot-adapter-architecture.mmd) and
@@ -189,6 +266,54 @@ an automatic fallback from Copilot Auto.
 
 ## Synthetic evidence and blockers
 
+### Inference release-gate review, 22 December 2026
+
+The [scoped inference release gates](../THREAT-MODEL.md#scoped-inference-release-gates-reviewed-22-december-2026)
+are the current checklist for the experimental provider-adapter route. They
+supersede the broad historical L0-L6 checklist below where it requires a
+spawned CLI, exhaustive operation-level capture, mandatory signed vendor
+attestations or Gaia-specific qualification. This review changes acceptance
+scope, not runtime permissions, consent or the disabled general-release status.
+
+Qualify the actual adapter/runtime mode and each declared supported deployment.
+The current Apex test configuration is in-process; the credential-bearing
+native runtime is inside `provider-adapter`, not a missing separate CLI child.
+Apex is the borrowed test VM, not an APEX product integration. CtrlAltDek need
+not implement a general-purpose autonomous-agent sandbox to qualify this
+bounded inference route.
+
+Keep reviewed pinned artifacts/licenses, native credential custody, broker
+authorization and durable pre-dispatch audit, OS isolation/egress enforcement,
+strict output/decision separation, bounded failure cleanup and explicit
+processor trust mandatory. Require scoped independent security review and
+representative independent observations plus meaningful denial tests; do not
+replace enforcement with logs or a model's apparent obedience.
+
+The accepted destination-only trust decision does not require universal TLS
+inspection or pre-transfer knowledge of Auto's downstream provider. Those
+unknowns must be explicitly permitted and disclosed; a policy that requires
+stronger facts or inspection must deny when they cannot be established.
+Official artifact provenance needs a documented review and trust decision;
+signed attestations are preferred but not the sole acceptable evidence.
+Permission, entitlement and billing evidence must support the approved account
+and budget with honest labels, not claim forensic certainty about provider
+behavior or use post-dispatch usage as authorization.
+
+Resource/failure qualification is required on supported deployments;
+cross-platform optimization and optional MCP, hosted, BYOK or broader agent
+capabilities are separate scopes. A locked-keychain browser page and persistent
+browser sessions are optional UX, provided startup fails closed and recovery
+and re-pairing behavior are documented. Known security defects remain defects.
+This review neither closes the remaining gates nor authorizes production use.
+
+The following research snapshot, operation matrix and proposed experiment
+sequence retain the earlier operation-mediation design as historical evidence.
+Where they require inspection or denial of opaque native operations, the
+[accepted target boundary](#accepted-provider-neutral-target-boundary)
+supersedes those requirements with explicit informed trust and independently
+enforced destination controls, unless a deployment requires stronger
+operation-level policy. The snapshot is not a current implementation status.
+
 The reproducible test-only module is
 [`research/copilot-adapter`](../../research/copilot-adapter/README.md). It
 constructs inert SDK configuration and exercises only local synthetic
@@ -198,13 +323,15 @@ execute the CLI, or connect this executor to the application.
 
 | Property | Evidence/status | Limitation or required next proof |
 |---|---|---|
-| SDK/runtime pin and compatibility | **Verified metadata.** Go module checksum and upstream VCS origin match SDK tag; CLI tag and SDK-pinned CLI version match. ARM64 release asset digest matched a separately downloaded artifact; extracted binary hash and ELF architecture recorded. | CLI release is mutable and no independent signed attestation was established. Never execute or redistribute it until the release provenance/license review is accepted. |
+| SDK/runtime pin and compatibility | **Verified metadata.** Go module checksum and upstream VCS origin match SDK tag; CLI tag and SDK-pinned CLI version match. ARM64 release asset digest matched a separately downloaded artifact; extracted binary hash and ELF architecture recorded. | CLI release is mutable and no independent signed attestation was established. Only the hash-bound Apex laboratory exception above is accepted; production execution and redistribution remain unapproved. |
 | ModeEmpty and no ambient login | **Source-reviewed; configuration harness/test only.** Explicit empty tool allowlist, `UseLoggedInUser=false`, empty child environment, private scratch and synthetic token callback are required. | Not equivalent to OS isolation; not yet exercised against CLI runtime. |
 | Worker/adapter typed interface | **Synthetic implementation** in the provider-neutral protocol package; strict version, correlation, profile/processor/credential-generation bindings, size, outcome, attribution and usage validation. | Not wired to `app.App`; the codec is not authorization or an authenticated IPC channel; live runner remains disabled. |
 | Broker/adapter channel | **Synthetic implementation.** A bounded, single-use framed channel and Linux private socket pair were exercised with a separate child process and a fake SDK session. Failures after a send attempt remain unknown. | Possession of a socket endpoint is authority, not proof of process identity or isolation. It is not connected to a live broker or runtime and does not authorize transfers. |
 | SDK turn | **Implemented, fake-session tested.** Creates one explicitly configured Auto session, uses the pinned SDK's `SendAndWait` and `Abort`, captures available single-event advisory usage, bounds output, rejects tools and discards late results. | No actual runtime/session startup, broker authorization, credential delivery, process cleanup or SDK inference has been verified. SDK force-stop and abort are not proof of process-tree termination. |
 | Linux launcher | **Research implementation, tested on Gaia ARM64 and Apex x64.** Prepares bounded cgroup controls and requests isolated bubblewrap namespaces, a manifest-checked read-only root, private ephemeral state and a socket-creation filter. A synthetic Gaia probe ran the actual generated bubblewrap command with cgroup attachment removed and verified selected descriptor, IPC and socket behavior. | Full `Start`, cgroup placement and the actual runtime have not been exercised together. Apex rejected unprivileged user namespace mapping in a separate probe. The filter cannot authorize information sent through IPC; the manifest is not independent provenance or a kernel execution policy. See [launcher limitations](../../research/copilot-adapter/launcher/README.md). |
-| Landlock executable rules | **Failed as a standalone execution boundary** in an unprivileged synthetic x64 probe on Apex kernel `7.0.0-1017-azure`, Landlock ABI 8. Direct execution of an unlisted file was denied, but execution through memfds created before or after restriction and via the allowed dynamic loader succeeded. | This does not test the actual runtime or combinations of isolation controls. Preventing arbitrary execution remains a gate; see the [reproducible probe](../../research/copilot-adapter/README.md). |
+| Landlock executable rules | **Failed as a standalone execution boundary** in an unprivileged synthetic x64 probe on Apex kernels `7.0.0-1017-azure` and `7.0.0-1020-azure`, Landlock ABI 8. Direct execution of an unlisted file was denied, but execution through memfds created before or after restriction and via the allowed dynamic loader succeeded. | This does not test the actual runtime or combinations of isolation controls. Preventing arbitrary execution remains a gate; see the [reproducible probe](../../research/copilot-adapter/README.md). |
+| Seccomp execution guard | **Synthetic guard test passed** with the private-loopback build on Apex kernel `7.0.0-1020-azure`, including denial of direct loader and memfd execution. | The guard is applied to the CLI after the supervisor-to-adapter handoff; it does not close the earlier supervisor inspection-to-handoff race or verify the complete live runtime boundary. |
+| In-process runtime experiment | **Offline tests passed** on Apex in unprivileged transient workers with private networking and the execution guard active. Tests checked the native library digest and mapping, observed a rejecting synthetic broker through the loopback relay, and exercised the privileged manager, bootstrap, guarded adapter and synthetic broker exchange with correlated audit records and cleanup. | These are not a successful inference or independent verification of the complete containment boundary. The in-process library remains a native runtime dependency and is not the executable covered by the live-use exception above. The live gates remain disabled. |
 | OAuth custody | **Unwired experimental lifecycle and GitHub device flow**, tested with synthetic routes and credentials on Gaia ARM64 and Apex x64. | Native OS-vault writes with uncertain completion are rejected; the local vault is not production approved. Scope, subscription entitlement, operator-session binding, cross-process exclusivity and live interoperability remain unverified. See [OAuth experiment](../../internal/copilotauth/README.md). |
 | Broker HTTP routes | **Unwired trusted-broker primitive**, tested with local TLS and proxy fixtures on Gaia ARM64 and Apex x64. Routes bind an operation to a fixed endpoint, configured IP addresses and trust roots, without ambient DNS or proxy fallback. | It is not an adapter-facing relay, source-data authorization, TLS inspection or complete operation-level mediation of CLI traffic. Proxy authentication and proxy-side DNS enforcement remain open. |
 | Network boundary | **One independent namespace smoke probe** with `bubblewrap --unshare-net` observed a separate namespace, no non-loopback routes and no effective capabilities. | No syscall capture, adapter runtime or broker proxy was exercised. Direct IPv4/IPv6, loopback, DNS and proxy-bypass attempts across runtime lifecycle remain untested; encrypted TLS operation/data inspection is unresolved. |
@@ -255,7 +382,72 @@ execute the CLI, or connect this executor to the application.
    user authentication, a real inference request, source transfer or spending.
    Before that gate, the live Copilot runner stays disabled.
 
-### Proposed live subscription integration plan and release gates
+### Current milestone: Apex live trial
+
+**Personal direct route, 20 December 2026:** The operator authorized
+broker-mediated direct provider egress for personal deployments without an
+external CONNECT proxy. The broker may use the explicitly selected direct
+route only for exact approved provider hostnames on port 443, with public-only
+dial-time address checks and no fallback when an environment proxy is
+configured. The worker remains zero-egress and the isolated provider adapter
+must use the broker relay. Enterprise deployments may select the existing
+managed HTTPS CONNECT proxy; a proxy failure must never fall back to direct.
+This destination-only route does not itself verify the tunneled TLS, HTTP
+operation, payload or final virtual host. The direct transport component is
+implemented but is not yet wired to live inference.
+
+**Personal credential choice:** The operator selected a dedicated expiring
+fine-grained GitHub token instead of registering an OAuth application, and
+accepted that the broker cannot independently verify its complete permissions.
+The browser setup derives the account and expiration from GitHub's authenticated
+identity response, and rejects a missing, invalid or imminent expiration.
+The operator states the token
+has only the Copilot Requests account permission; no operational GitHub writes
+are authorized. The trusted adapter receives the token and may
+use it for opaque traffic at approved destinations until expiry or revocation.
+Experimental operator provisioning can be explicitly enabled over HTTPS on a
+persistent Linux live profile using OS-keychain custody. This does not alone
+enable inference; subscription compatibility has only been demonstrated for
+the previously authorized Apex experiment.
+
+The following distinguishes the limited trial from general release. The
+time-limited authorization above permits the bounded Apex experiment, but the
+updated approval must be provisioned before that scope is usable.
+
+- **Broker invariants for each release:** explicit current consent, exact
+  processor and transfer scope, classification and field projection, secret
+  checks, durable pre-dispatch audit, bounded request size and item count, and
+  no provider writes or agent tools. A deny, revocation, target change or
+  failed required check cannot be overridden by saved consent. Outputs remain
+  untrusted and proposed view changes require operator approval.
+- **Apex experiment:** up to five additional submissions under a fresh,
+  time-bound approval; normal prompts are permitted, with optional selected-view
+  items only from public-classified sources and within the approved projection.
+  The existing durable global submission ledger must not be reset. This is an
+  experimental provider trust exception, not evidence of full containment:
+  provider-native traffic is opaque, credential permissions and charges are
+  not independently verified, and runtime isolation/cleanup lacks independent
+  end-to-end verification.
+- **General availability and enterprise use:** independently assess supported
+  containment from first instruction through cleanup, credential permissions
+  and recovery, proxy and endpoint behavior, billing, supported platforms,
+  crash/revocation behavior, independent security review and operational
+  support before claiming production readiness. An enterprise requirement for
+  operation-level inspection needs its own enforcement; destination
+  restrictions alone do not provide it.
+
+The existing explicitly unlocked local vault encrypts its contents, but cannot
+prove freshness after rollback or an ambiguous write across restart. More
+fundamentally, the repository currently requires OS-keychain custody for native
+brokers; local-file credential custody is not an approved substitute for this
+trial. The experimental native lifecycle is available for integration, subject
+to the actual host and broker authorization checks.
+
+### Historical proposed live subscription gates
+
+The following earlier proposal is retained as research evidence. Its ordering
+and operation-level mediation assumptions do not supersede the current
+milestone above or the accepted trusted-adapter boundary.
 
 | Gate | Required evidence before proceeding | Deny/stop condition |
 |---|---|---|
@@ -267,13 +459,17 @@ execute the CLI, or connect this executor to the application.
 | L5 — Gaia resource gate | ARM64 startup, idle/peak memory, CPU, first-response/retrieval latency and cancellation benchmarks under the enforced limits, plus concurrency/race and crash/rotation tests. | No finite memory control or resource use exceeds the operator-approved limit. |
 | L6 — separately authorized live trial | After L0–L5 pass, obtain separate approval for OAuth app creation, exact scopes, real user authentication, one synthetic inference request, billing and any source transfer. Review fresh CI and independent security evidence; enable only the approved profile. | No approval, any previous gate open, real source data in a synthetic trial, unknown billing, or any containment/policy regression. |
 
-This sequence is a proposal, not authorization or a claim that the live
-integration is available. The current research is at L0's offline contract and
-configuration-testing stage only. The missing cgroup memory controller blocks
-L1 and L5 on Gaia. The full runtime has not been started; all live gates remain
-open and the production runner remains disabled.
+This sequence is historical research evidence, not current stage reporting or
+authorization. At the time of that snapshot only L0's offline contract and
+configuration testing had been exercised; Gaia lacked the memory controller
+and the full runtime had not started. Later approved Apex trials are recorded
+in the threat model. Apply the scoped inference gates above to the actual
+route; general production release remains disabled.
 
 ## Proposed outbound boundary
+
+This earlier proposed boundary is historical and is superseded where it
+conflicts with the accepted trusted provider-adapter decision above.
 
 Evaluate [BYOK](https://github.com/microsoft/copilot-sdk/blob/v2.0.15/docs/auth/byok.md)
 as a separate opt-in candidate, not an automatic fallback. Prefer the smallest
@@ -287,7 +483,17 @@ documented bounded API that meets the contract. For an SDK-based candidate:
 
 ## Consequences
 
-An unsupported worker disables only that profile. Apply the
+A broker compromise subverts credentials, policy, transfer authority and audit.
+A worker compromise is contained by zero egress and absence of credentials, but
+it can still alter or withhold authorized messages. An adapter compromise is
+more severe: it holds the raw short-lived token and SDK/CLI state, can reuse
+that token or disclose it through allowed destinations, and can make native
+opaque traffic or runtime persistence outside broker policy. Destination
+confinement limits destinations, not adapter or provider behavior inside an
+approved destination. Downstream provider processing, retention and recall
+remain outside broker control.
+
+An unsupported or unapproved target disables only that profile. Apply the
 [capability gates](../THREAT-MODEL.md#capability-gates) before any live claim.
 The [personalised Dek](../../ROADMAP.md) needs one verified agent route, not
 Copilot, a model key or a specific operating system.

@@ -18,8 +18,10 @@ flowchart TD
     H["External agent host"] <--> M["MCP listener"]
     C --> B["Broker policy and consent"]
     M <-->|calls and gated replies| B
-    B <-->|bounded job| W["Isolated outbound worker"]
-    B -->|authorised request| P["Model endpoint"]
+    W["Untrusted zero-egress outbound worker"] -->|job proposal| B
+    B -->|broker-authorized projection| A["Trusted credential-bearing provider adapter"]
+    B -->|broker authority, policy and token callback| A
+    A -->|destination-only confined egress| P["Provider endpoint"]
     B <-->|scoped reads| R["Registered collectors"]
     B <--> V["View service"]
     B <--> L["Protected ledger"]
@@ -39,6 +41,43 @@ Keep an always-available, labelled `SIMULATED` profile with no external effects.
 Separate live and fixture identities, roots, keys, grants, queues, caches and events;
 reject mixed configurations and cross-profile restore. This is a target, not a
 claim about today's [opt-in sources](adr/0005-live-read-connectors.md).
+
+### Trusted provider-adapter decision
+
+The provider-adapter form is a target architecture, not an implemented control:
+
+- The **trusted broker** retains authority. It authorizes the complete transfer,
+  resolves credentials from broker custody, issues the single-use session
+  callback, applies policy and destination scope, validates results and records
+  durable decisions and outcomes. A worker cannot substitute for this authority.
+- The **untrusted, zero-egress agent worker** proposes bounded typed jobs to
+  the broker, but receives no credentials or provider route. It cannot contact
+  the provider or destination, and it does not forward or substitute an approved
+  projection. The broker independently authorizes and delivers that projection
+  to the trusted adapter.
+- A **trusted credential-bearing provider adapter** is a separate, isolated
+  process boundary for SDK/CLI authentication and inference. It may receive a
+  raw short-lived token through the broker callback and is therefore trusted
+  more than the worker, but it is not trusted to discover policy or custody.
+  Its source, vault, policy, consent and arbitrary host filesystem access remain
+  unavailable.
+- The adapter's **destination-only egress** means a kernel/network policy permits
+  only named provider destinations and broker-controlled routes. It is not
+  operation-level semantic enforcement. Native authentication, refresh, model
+  discovery, inference transport and telemetry can remain opaque to the broker;
+  an inference callback or proxy log does not prove what all SDK/CLI traffic
+  did. The accepted target uses destination-level controls plus explicit,
+  informed trust disclosure for that opaque native traffic; it does not claim
+  operation-level semantic mediation that destination controls do not provide.
+
+This separation does not make adapter compromise harmless. A compromised adapter
+can misuse a delivered token and an approved destination, disclose memory or
+session state, route an opaque native operation, or send discovered/telemetry
+traffic within its permitted reachability until expiry or revocation. It can
+also observe the approved request and whole runtime state. The broker cannot
+recall disclosed data or guarantee endpoint-visible processing; provider and
+downstream Auto routing remain outside broker control after release. These
+consequences must be disclosed in consent and never hidden behind “isolated”.
 
 ## Core and runtime separation
 
@@ -128,18 +167,53 @@ network policy, organisation policy, source and destination permissions,
 processor grant, specific operation grant and required checks. A missing
 required input or any deny wins. A successful connection grants no data access.
 
-An outbound **provider adapter** is a distinct, proposed component, not the
-agent worker. The worker remains zero-egress and credential-free. If a provider
-adapter is introduced, it receives only the broker-authorized inference
-projection through a bounded provider-neutral interface; it is a
-credential-bearing trusted component because some SDK token callbacks release
-raw access tokens to the runtime. Its source, policy, vault and tool access
-remain absent, and all network reachability must be independently confined to
-broker-controlled egress from process creation. SDK modes and callbacks are
-defense in depth, not containment. This is not implemented or enabled; see
-[ADR 0003](adr/0003-agent-transport.md#proposed-provider-neutral-boundary) and
+An outbound **provider adapter** is a distinct trusted component, not the
+agent worker. The worker remains zero-egress and credential-free. A provider
+adapter, if implemented, receives only the broker-authorized inference
+projection through a bounded provider-neutral interface. It is credential
+bearing because some SDK token callbacks release raw access tokens to the
+runtime. Its source, broker-policy, vault and tool access remain absent, and all
+network reachability must be independently confined from process creation.
+Destination-only confinement is not evidence that native auth, discovery,
+inference or telemetry is operation-controlled or transparent.
+
+The managed Copilot path is qualified for the supported Linux x64 deployment
+and enabled in normal builds when explicitly configured. Trusted startup binds
+the persistent profile, OS-held credential, pinned runtime and mediated egress
+before constructing the broker. A paired user's explicit request does not need
+an expiring trial approval or mandatory usage budget. Source/read authority,
+processor configuration, selected revision, field projection, hooks, revocation
+and durable pre-send audit remain enforced. Legacy trial configuration retains
+its own expiry and budget. Missing credentials or invalid setup stop startup;
+the broker is not replaced while requests are active. Validated model output
+returns a bounded message and optional broker-owned proposal, never an applied
+view mutation.
+The authenticated operator API accepts a selected-view prompt, but cannot configure
+the runner: its launch binding is injected explicitly by trusted in-process code.
+Fixture and unconfigured requests fail closed. Synthetic tests use a
+fake supervisor, in-memory fixture credentials and a local rejecting proxy; they
+do not establish runtime containment or actual inference. The concrete Apex
+manager remains in the separate module. Actual runtime denial/failure evidence
+and the supported-profile limitations are recorded in the
+[threat model](THREAT-MODEL.md#22-december-2026-release-qualification); see
+[ADR 0003](adr/0003-agent-transport.md#accepted-provider-neutral-target-boundary) and
 its [architecture](diagrams/copilot-adapter-architecture.mmd) and
 [trust-boundary](diagrams/copilot-adapter-trust-boundaries.mmd) diagrams.
+
+The paired control API's `GET /v1/agent/copilot-auto` reports configured
+availability, not authorization. `POST /v1/agent/copilot-auto` requires a
+session, CSRF token and approved origin. Its strict JSON body is
+`{"prompt":"...","workspace":"personal","viewId":"...","revision":1}`.
+The prompt is 1–4000 characters and nonblank, identifiers use the standard
+view identifier format, and revision is a positive integer. On confirmed
+success it returns `{"message":"...","proposal":null}` or a broker-owned
+proposal in place of `null`; it never applies a proposal. Invalid bodies
+return 422. Unavailable or unconfirmed execution returns 503 without internal
+error details and must not be automatically retried. One request runs at a time
+through cleanup; overlaps return 409 without starting another operation.
+A trusted launch, matching live app/view binding and current broker data
+authority remain required. Provider opacity and Auto routing are disclosed
+operator choices, not additional technical release gates.
 
 ### Registration, not provider name
 

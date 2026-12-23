@@ -1,0 +1,9 @@
+[Unit]
+Description=CtrlAltDek Apex trial manager request
+
+[Service]
+ExecStart=/opt/ctrlaltdek-apex-trial-20261221/apex-manager --config /opt/ctrlaltdek-apex-trial-20261221/manager.json
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=30

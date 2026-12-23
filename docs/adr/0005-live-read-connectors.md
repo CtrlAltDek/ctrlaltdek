@@ -10,7 +10,15 @@ M1 requires collectors for local Git metadata and registered HTTP JSON/RSS/statu
 
 ## Decision
 
-- **Opt-in only.** Without flags the broker makes no outbound requests, and the egress manifest reports `none`. Live sources are registered by the operator:
+- **Operator control-plane registration (December 2026):** A paired operator
+  may additionally approve a public credential-free HTTP source through the
+  authenticated, CSRF-protected admin control plane. Browser registrations
+  forbid URL query strings, use the same schema and guarded client, and commit
+  the endpoint and its audit evidence together before collection. They persist
+  in the profile's policy store; a connection's current disabled state remains
+  authoritative. Fixture profiles cannot register live sources. Editing and
+  removing these registrations are not yet supported.
+- **Opt-in only.** Without configured or previously approved sources the broker makes no outbound requests, and the egress manifest reports `none`. Live sources may also be registered by the operator at startup:
   - `--http-sources <file>`
   - `--git-repo <path>` (repeatable)
 

@@ -10,7 +10,7 @@ CtrlAltDek is an independent, agent-powered operational console for the projects
 
 The agent can shape the workspace in seconds. The application retains control of credentials, capabilities, policy and execution.
 
-> **Project status:** pre-release (M0/M1 in progress). The broker, view service, consent and policy engine, encrypted storage and browser UI run end to end in **fixture mode**: simulated sources, a simulated provider world and simulated hooks, all labelled `SIMULATED`, with no external effects. Opt-in live **read-only** sources (registered HTTP JSON/RSS/Atom feeds and local Git metadata) are available. Live GitHub reads, real provider writes and the Copilot adapter are not enabled yet; see the [roadmap](ROADMAP.md). The historical HTML prototypes use synthetic data and are neither deployed services nor verified security controls.
+> **Project status:** initial pre-release. The broker, view service, consent and policy engine, encrypted storage and browser UI run end to end in **fixture mode**, labelled `SIMULATED`, with no external effects. Opt-in live **read-only** sources and configured Copilot Auto inference on the qualified Linux x64 deployment are available. Normal builds support user-requested inference without expiring trial approvals or mandatory submission budgets; credentials, isolated execution, mediated egress and broker data authority remain required. View changes require a separate operator decision. Live GitHub reads and real provider writes remain disabled. See [running](docs/RUNNING.md#production-inference-linux-x64) and the [roadmap](ROADMAP.md). Historical HTML prototypes are not deployed services or security controls.
 
 ## Quick start
 

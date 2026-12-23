@@ -5,12 +5,23 @@ import (
 	"time"
 )
 
+func TestPairingCodeValidFor24Hours(t *testing.T) {
+	a := newAuth()
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	token := a.IssuePairingToken()
+	now = now.Add(24*time.Hour - time.Second)
+	if _, _, ok := a.Pair(token); !ok {
+		t.Fatal("rejected unused code before 24 hours")
+	}
+}
+
 func TestPairingRenewalAfterExpiry(t *testing.T) {
 	a := newAuth()
 	now := time.Now()
 	a.now = func() time.Time { return now }
 	expired := a.IssuePairingToken()
-	now = now.Add(pairingTTL)
+	now = now.Add(24 * time.Hour)
 	if _, _, ok := a.Pair(expired); ok {
 		t.Fatal("accepted expired code")
 	}

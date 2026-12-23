@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 )
 
@@ -36,8 +38,12 @@ var testStatic = fstest.MapFS{
 }
 
 func newHarness(t *testing.T) *harness {
+	return newHarnessWithConfig(t, app.Config{Store: store.Memory, Seed: 3, Speed: 20 * time.Millisecond})
+}
+
+func newHarnessWithConfig(t *testing.T, cfg app.Config) *harness {
 	t.Helper()
-	a, err := app.New(context.Background(), app.Config{Store: store.Memory, Seed: 3, Speed: 20 * time.Millisecond})
+	a, err := app.New(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,6 +56,64 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
 	return &harness{t: t, srv: s, ts: ts, app: a, client: &http.Client{Jar: jar}, origin: "http://" + host}
+}
+
+func TestHTTPSourceRegistrationRequiresOperatorApproval(t *testing.T) {
+	h := newHarnessWithConfig(t, app.Config{Mode: profile.Live})
+	body := struct {
+		Approved bool             `json:"approved"`
+		Source   httpsrc.Endpoint `json:"source"`
+	}{true, httpsrc.Endpoint{ID: "feed", Title: "Feed", Kind: "feed", Format: "atom", URL: "https://example.com/feed",
+		IntervalSeconds: 300, Classification: "public", ItemKind: "post"}}
+	if r := h.do("POST", "/v1/admin/http-sources", body, nil); r.StatusCode != 401 {
+		t.Fatalf("unpaired request: %d", r.StatusCode)
+	}
+	h.pair()
+	if r := h.do("POST", "/v1/admin/http-sources", body, func(r *http.Request) { r.Header.Del("X-CAD-CSRF") }); r.StatusCode != 403 {
+		t.Fatalf("missing CSRF: %d", r.StatusCode)
+	}
+	body.Approved = false
+	if r := h.do("POST", "/v1/admin/http-sources", body, nil); r.StatusCode != 422 {
+		t.Fatalf("missing approval: %d", r.StatusCode)
+	}
+	body.Approved = true
+	if r := h.do("POST", "/v1/admin/http-sources", body, nil); r.StatusCode != 201 {
+		t.Fatalf("approved request: %d", r.StatusCode)
+	}
+	if _, ok := h.app.Sched.Descriptor("feed"); !ok {
+		t.Fatal("approved source was not registered")
+	}
+}
+
+func TestHTTPSourceRemovalRequiresApprovalAndRefusesFileSources(t *testing.T) {
+	h := newHarnessWithConfig(t, app.Config{Mode: profile.Live})
+	body := struct {
+		Approved bool             `json:"approved"`
+		Source   httpsrc.Endpoint `json:"source"`
+	}{true, httpsrc.Endpoint{ID: "feed", Title: "Feed", Kind: "feed", Format: "atom", URL: "https://example.com/feed",
+		IntervalSeconds: 300, Classification: "public", ItemKind: "post"}}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": true}, nil); r.StatusCode != 401 {
+		t.Fatalf("unpaired removal: %d", r.StatusCode)
+	}
+	h.pair()
+	if r := h.do("POST", "/v1/admin/http-sources", body, nil); r.StatusCode != 201 {
+		t.Fatalf("register: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": true}, func(r *http.Request) { r.Header.Del("X-CAD-CSRF") }); r.StatusCode != 403 {
+		t.Fatalf("missing CSRF: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": false}, nil); r.StatusCode != 422 {
+		t.Fatalf("missing approval: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/unknown/remove", map[string]bool{"approved": true}, nil); r.StatusCode != 422 {
+		t.Fatalf("unknown source: %d", r.StatusCode)
+	}
+	if r := h.do("POST", "/v1/admin/http-sources/feed/remove", map[string]bool{"approved": true}, nil); r.StatusCode != 200 {
+		t.Fatalf("approved removal: %d", r.StatusCode)
+	}
+	if _, ok := h.app.Sched.Descriptor("feed"); ok {
+		t.Fatal("removed source is still registered")
+	}
 }
 
 func (h *harness) do(method, path string, body any, mod func(*http.Request)) *http.Response {
@@ -157,6 +221,47 @@ func TestTransportProtections(t *testing.T) {
 		if r := h.do("GET", p, nil, nil); r.StatusCode == 200 {
 			t.Errorf("served %s", p)
 		}
+	}
+}
+
+func TestTLSOnlyRequiresTLSAndHTTPSOrigin(t *testing.T) {
+	h := newHarness(t)
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	s := New(h.app, testStatic, Options{AllowedHosts: []string{host}, TLSOnly: true})
+	ts.Config.Handler = s
+	ts.StartTLS()
+	defer ts.Close()
+
+	plain := httptest.NewRequest(http.MethodGet, "http://"+host+"/healthz", nil)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, plain)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("plain HTTP accepted: %d", rec.Code)
+	}
+
+	token := s.IssuePairingToken()
+	body, _ := json.Marshal(map[string]string{"token": token})
+	post := func(origin string) *http.Response {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/session/pair", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	if resp := post("http://" + host); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("HTTP origin accepted: %d", resp.StatusCode)
+	}
+	resp := post("https://" + host)
+	if resp.StatusCode != http.StatusOK || len(resp.Cookies()) != 1 || !resp.Cookies()[0].Secure {
+		t.Fatalf("TLS pairing did not issue a secure session: %d", resp.StatusCode)
 	}
 }
 

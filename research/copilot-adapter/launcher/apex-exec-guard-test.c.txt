@@ -1,0 +1,51 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/memfd.h>
+#include <stdio.h>
+#include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int denied(long result) {
+    return result == -1 && errno == EPERM;
+}
+
+int main(void) {
+    char *args[] = {"/bin/true", NULL};
+    char *env[] = {NULL};
+    if (!denied(syscall(SYS_execve, args[0], args, env))) return 1;
+    args[0] = "/lib64/ld-linux-x86-64.so.2";
+    if (!denied(syscall(SYS_execve, args[0], args, env))) return 11;
+    errno = 0;
+    if (fcntl(1024, F_GETFD) != -1 || errno != EBADF) return 12;
+    int fd = syscall(SYS_memfd_create, "test", MFD_CLOEXEC);
+    if (fd < 0 || !denied(syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH))) return 2;
+    if (fcntl(fd, F_DUPFD, 1024) != -1) return 3;
+    struct rlimit limits = {1025, 1025};
+    if (setrlimit(RLIMIT_NOFILE, &limits) != -1) return 4;
+#ifdef CAD_PRIVATE_LOOPBACK_PROXY
+    int inet_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (inet_fd < 0) return 5;
+    close(inet_fd);
+#else
+    if (!denied(socket(AF_INET, SOCK_STREAM, 0))) return 5;
+#endif
+    if (!denied(socket(AF_INET6, SOCK_STREAM, 0))) return 6;
+    if (!denied(syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0))) return 7;
+    if (!denied(syscall(SYS_io_uring_setup, 1, NULL))) return 8;
+    int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (unix_fd < 0) return 9;
+    close(unix_fd);
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(denied(syscall(SYS_execve, args[0], args, env)) ? 0 : 1);
+    }
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 10;
+    puts("execution and socket restrictions passed");
+    return 0;
+}

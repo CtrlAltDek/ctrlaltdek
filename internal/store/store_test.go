@@ -135,7 +135,26 @@ func TestDiskRoundTripNoPlaintext(t *testing.T) {
 	if err != nil || len(log.List(3)) != 2 || log.List(1)[0].GrantID != "g-"+sentinel {
 		t.Fatalf("mixed audit reload: %v", err)
 	}
+	if err := s2.AppendViewRevision(rev(2, "After reopen")); err != nil {
+		t.Fatalf("reopened head CAS: %v", err)
+	}
 	s2.Close()
+	s3, err := Open(ctx, Config{Mode: Disk, Dir: dir, Vault: v, Profile: testDiskProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s3.Close()
+	var conflict *view.ConflictError
+	if err := s3.AppendViewRevision(rev(2, "Stale reopened writer")); !errors.As(err, &conflict) || conflict.Current != 2 {
+		t.Fatalf("cold reopened cache accepted stale revision: %v", err)
+	}
+	if err := s3.AppendViewRevision(rev(3, "After second reopen")); err != nil {
+		t.Fatalf("cold reopened cache rejected next revision: %v", err)
+	}
+	reopened, err := s3.LoadViewRevisions()
+	if err != nil || len(reopened) != 3 || reopened[2].Doc.Title != "After second reopen" {
+		t.Fatalf("reopened head/history mismatch: %v", err)
+	}
 }
 
 func TestFailClosed(t *testing.T) {

@@ -44,6 +44,7 @@ func TestFixedOperationRouteAndRequestDenial(t *testing.T) {
 			t.Error("unexpected body")
 		}
 		w.Header().Set("X-Oauth-Scopes", "scope-a")
+		w.Header().Set("GitHub-Authentication-Token-Expiration", "2099-01-02 03:04:05 UTC")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer server.Close()
@@ -58,7 +59,8 @@ func TestFixedOperationRouteAndRequestDenial(t *testing.T) {
 	route.Addresses[authorityMust(t, server.URL)][0] = netip.MustParseAddr("127.0.0.2")
 	headers := http.Header{"Authorization": {"Bearer synthetic"}, "Content-Type": {"application/json"}}
 	got, err := client.Do(t.Context(), "inference", []byte(`{"synthetic":true}`), headers)
-	if err != nil || got.Status != http.StatusOK || string(got.Body) != `{"ok":true}` || got.Headers.Get("X-Oauth-Scopes") != "scope-a" {
+	if err != nil || got.Status != http.StatusOK || string(got.Body) != `{"ok":true}` || got.Headers.Get("X-Oauth-Scopes") != "scope-a" ||
+		got.Headers.Get("GitHub-Authentication-Token-Expiration") != "2099-01-02 03:04:05 UTC" {
 		t.Fatalf("fixed endpoint request failed: status=%d err=%v", got.Status, err)
 	}
 	for name, attempt := range map[string]func() error{

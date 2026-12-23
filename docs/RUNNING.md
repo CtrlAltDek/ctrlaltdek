@@ -26,15 +26,27 @@ Useful flags:
 | `--mode fixture\|live` | `fixture` | Profile to run. The value must match exactly. |
 | `--listen` | `127.0.0.1:7317` | Listen address. Non-loopback addresses also need `--allow-nonloopback`. |
 | `--allow-host host:port` | none | Extra exact `Host` header value to accept (repeatable). |
+| `--tls-cert`, `--tls-key` | none | Certificate and private-key PEM paths; both are required together. Non-loopback live access requires TLS. |
 | `--store memory\|disk` | `memory` | `memory` keeps nothing after exit. `disk` keeps encrypted state under the runtime directory and requires `--vault os` or the experimental `--vault local`. |
 | `--runtime-dir dir` | per-user data directory | Base directory for `--store disk`. Each profile uses its own subdirectory (see below). |
 | `--vault fixture\|memory\|os\|local` | `fixture` (fixture, memory store), `memory` (live, memory store), `os` (disk), `local` (live, disk; experimental) | Storage key custody. `fixture` is simulated and fixture-only. `memory` holds a random key in process memory and is live-only. `os` uses the OS credential store and fails closed if it is unavailable. `local` is an operator-unlocked encrypted file vault, restricted to live disk storage. |
 | `--fixture-speed` | `1s` | Fixture profile only: collector interval unit. |
 | `--fixture-sources n` | `0` | Fixture profile only: extra synthetic sources for benchmarks. |
 | `--http-sources file` | none | Live profile only: registered read-only HTTP JSON/RSS/Atom sources. |
+| `--enable-copilot-credential-setup` | false | Enable experimental HTTPS token setup for a persistent Linux live profile using OS key custody; does not enable inference. |
+| `--inference-config file` | none | Configured user-requested inference on qualified Linux x64; no trial expiry or mandatory submission budget. |
+| `--apex-trial-config file` | none | Legacy experimental Linux trial composition, retaining explicit expiry and budgets. Mutually exclusive with `--inference-config`. |
 | `--git-repo path` | none | Live profile only: local Git commit metadata (repeatable; no network). |
 
 A flag that belongs to the other profile is refused at startup (`mixed fixture and live inputs`), as is a simulated vault with disk storage. Use `./bin/ctrlaltdek routes --mode fixture|live` to print a profile's default route and egress manifest.
+
+Direct TLS is experimental, not approval for public exposure. The certificate
+must be trusted by the browser and match the actual IP address or hostname;
+protect its private key. When TLS is enabled, `serve` prints a pairing code
+rather than a localhost link. Enter that code in the browser's pairing form.
+Certificate files are reloaded on each TLS handshake; an unreadable or invalid
+renewal fails the handshake rather than serving a stale certificate.
+TLS does not enable live Copilot, credential entry, or provider writes.
 
 ### Experimental headless local vault
 
@@ -161,7 +173,7 @@ go install github.com/zricethezav/gitleaks/v8@v8.30.1
 
 ## Container workflows
 
-`scripts/container.sh` wraps Docker with images pinned by digest. Set `DOCKER="sudo docker"` if your user is not in the `docker` group. All containers and networks are named `ctrlaltdek-*`.
+Run these commands from the CtrlAltDek repository root (the directory containing `README.md` and `scripts/`). `scripts/container.sh` wraps Docker with images pinned by digest. Set `DOCKER="sudo docker"` if your user is not in the `docker` group. All containers and networks are named `ctrlaltdek-*`.
 
 ```sh
 ./scripts/container.sh build            # build the app image
@@ -177,7 +189,7 @@ The app container runs as uid 10001 with a read-only root filesystem, all capabi
 
 ### Pairing a browser
 
-`up` and each `token` command request a new code from the running development broker. The links printed together are **alternatives for the same code**. Open just one, using a host reachable from your browser, or paste only the part after `#pair=` into the pairing form. The code expires after 15 minutes or its first use. Bookmark the base URL, not the pairing link.
+`up` and each `token` command request a new code from the running development broker. The links printed together are **alternatives for the same code**. Open just one, using a host reachable from your browser, or paste only the part after `#pair=` into the pairing form. The code expires after 24 hours, its first use, or a broker restart. Keep it private and bookmark the base URL, not the pairing link.
 
 If you see **invalid or expired pairing token**, run `./scripts/container.sh token` again. It reads the host names and port from the running container; you don't need to repeat `CAD_ALLOW_HOSTS`. Existing browser sessions and views stay intact. Restarting the container instead clears its in-memory sessions and data.
 
@@ -241,10 +253,229 @@ Without `--mode live` CtrlAltDek makes no outbound requests. `ctrlaltdek routes 
 ./bin/ctrlaltdek serve --mode live --http-sources examples/http-sources.example.json --git-repo ~/src/myproject
 ```
 
-- HTTP sources are fixed, credential-free HTTPS GETs to the exact hosts in the file. They are refused if a proxy environment variable is set. See `examples/http-sources.example.json` and [ADR 0005](adr/0005-live-read-connectors.md) for the schema and guard rails.
+- HTTP sources are credential-free HTTPS GETs to explicitly registered hosts. They are refused if a proxy environment variable is set. See `examples/http-sources.example.json` and [ADR 0005](adr/0005-live-read-connectors.md) for the schema and guard rails.
+- In the trusted **Connections** panel, a paired operator can add a public Atom, RSS or JSON source and approve its destination. Browser-registered URLs cannot contain credentials or query strings; JSON needs ID and title field mappings. Registration is audited, persists with disk storage, and starts collection without a restart. A source may be disabled using its connection; deletion and editing are not yet supported.
 - Git sources run a hardened `git log` that cannot execute repository-configured programs.
 - Live sources are labelled **LIVE**; each HTTP source has its own connection in the trusted panel that can be disabled.
-- The live profile has no agent, no provider writes, no credential vault for providers and no simulated data. A live profile with no registered sources is empty.
+- Normal Linux x64 builds support configured user-requested inference; provider writes remain disabled. HTTPS credential setup uses OS custody and does not itself configure inference. A live profile without registered sources has no synthetic observations.
+
+### Production inference (Linux x64)
+
+Use the normal `make build` binary with `--inference-config /absolute/trusted/inference.json`.
+The qualified deployment uses Linux x64, systemd and the existing pinned managed
+runtime; other runtime deployments are not qualified. APEX is not a product
+dependency: the borrowed Apex VM and historical file names are deployment details.
+The runtime root, manifest, manager and exact destination allowlist must already
+be installed and verified as described below. Disk storage, OS key custody,
+HTTPS and a ready provider credential are required.
+
+```json
+{
+  "version": 1,
+  "production": true,
+  "root": "/absolute/trusted/runtime-root",
+  "manifest": "/absolute/trusted/runtime-manifest.json",
+  "manifestSha256": "<sha256-of-exact-manifest-bytes>",
+  "socketDir": "/absolute/trusted/socket-directory",
+  "managerSocket": "/absolute/trusted/manager.sock",
+  "destinations": ["<configured-provider-host>:443"],
+  "selectedViewOnly": true,
+  "includeSelectedViewData": false,
+  "includeSelectedViewQuery": false,
+  "includeSelectedPublicSourceMetadata": true,
+  "acceptOpaqueNativeTraffic": true,
+  "allowUnknownDownstream": true,
+  "allowCredentialHandoff": true
+}
+```
+
+Omit `consentId`, `approvedAt`, `ttlSeconds` and submission-budget fields.
+A paired operator's explicit request initiates inference; there is no additional
+time-bound approval or mandatory usage budget. Source/read policy, selected
+revision, permitted fields, required hooks, revocation and durable audit still
+control disclosure. Projection limits apply per request, not over the profile's
+lifetime. One HTTP inference runs at a time, including cancellation cleanup;
+overlapping requests are refused without submission. Model output cannot apply
+a view change: review its proposal separately in **Needs you**.
+
+Auto chooses the model and its downstream processor may be unknown; native
+provider traffic is opaque. These are disclosed operator/provider trust choices,
+not claims of operation-level TLS inspection or exact billing control. The
+configuration records acceptance; refusing those choices leaves this provider
+unavailable without blocking the independent core or other qualified providers.
+Provider credential expiry and request/resource limits still apply.
+
+Trusted configuration and manifest changes are checked before launch and
+handoff. Apply changes with a controlled restart; editing a file does not cancel
+an already-running request. Preserve encrypted data and historical trial audit
+when switching modes. Restart requires browser re-pairing, not renewed inference
+consent.
+
+Production audit/grant records extend the persistent format. Before the first
+upgrade, stop the service and take a private consistent snapshot of the encrypted
+profile. Rolling back to an older binary requires that matching snapshot; do not
+expect it to decode the new records. Provider credentials remain in OS custody.
+
+### Apex Copilot trial (experimental)
+
+This legacy mode deliberately retains root-owned, time-limited trial approval
+and submission budgets. The qualified managed Linux x64 path works in normal
+builds; `make build-apex-trial` remains for explicitly experimental builds, not
+as a production requirement. Saving a credential does not configure inference.
+
+The optional `--apex-trial-config` requires a Linux live profile, persistent
+disk storage, OS key custody and HTTPS. First, start the normal HTTPS service
+with `--enable-copilot-credential-setup` and provision the credential privately
+through the paired browser. Never put tokens or passphrases in configuration,
+command arguments, environment variables, logs or chat. Trial startup checks
+that a credential is ready; it requires a controlled service restart.
+
+After explicit operator approval, a root-owned
+JSON configuration supplies the following fields. This is a schema sketch,
+not an authorization or a ready-to-run configuration:
+
+```json
+{
+  "version": 1,
+  "root": "/absolute/trusted/runtime-root",
+  "manifest": "/absolute/trusted/runtime-manifest.json",
+  "manifestSha256": "<sha256-of-exact-manifest-bytes>",
+  "socketDir": "/absolute/trusted/socket-directory",
+  "managerSocket": "/absolute/trusted/manager.sock",
+  "destinations": ["<explicit-approved-host>:443"],
+  "consentId": "<unique-approval-id>",
+  "approvedAt": "<approval-time-in-RFC3339-UTC>",
+  "ttlSeconds": 3600,
+  "maxTotalSubmissions": 5,
+  "selectedViewOnly": false,
+  "includeSelectedPublicSourceMetadata": false,
+  "includeSelectedViewQuery": false,
+  "acceptOpaqueNativeTraffic": true,
+  "allowUnknownDownstream": true,
+  "allowCredentialHandoff": true
+}
+```
+
+The config and manifest must be root-owned regular files in trusted absolute
+paths, without symlinks or group/other write permissions; they must be readable
+by the service user. The manifest is a JSON array of `Path`, `SHA256` and
+`Executable` entries describing the verified runtime root. Destinations must
+be exact, explicitly approved hosts and ports, not guessed or wildcarded.
+Approval expires at `approvedAt + ttlSeconds` (maximum 24 hours). Changes to
+the configuration produce a different broker processor identity. The config
+and manifest are rechecked before starting a trial unit and again before
+capability handoff; changed, removed or expired files deny the request. They
+are not continuously watched during a request: to revoke or change an active
+trial, stop the service and apply the new configuration before restarting.
+Do not assume editing or deleting a file cancels an in-flight request.
+
+The root-owned approval sets a total limit of up to 10,000 broker-authorized
+inference submissions (default five); earlier submissions remain counted when
+approval changes. This is not a limit on underlying provider requests or cost.
+By default, only synthetic, non-sensitive prompts and the dedicated **Synthetic
+trial** view are authorized. An explicitly approved `selectedViewOnly: true`
+instead permits prompts and selected-view metadata, but not source items or
+unrelated source metadata. The separate
+`includeSelectedPublicSourceMetadata: true` approval (also requiring
+`selectedViewOnly: true` and a fresh consent ID) exposes only the operator-
+selected registered Public/read-only source's ID, title and kind, solely for a
+single `addColumn` proposal bound to that exact source. It never includes the
+source's posts, URL or credentials; source registration and reads remain
+independent. Normal read policy and the internal classification ceiling still
+apply. The application cannot determine whether arbitrary text is sensitive. A
+separate `includeSelectedViewQuery: true` approval is needed to transfer selected
+column query filters, including free-text filters; it requires
+`selectedViewOnly: true` and a fresh consent ID. Without it, selected views with
+nonempty query filters are denied. Model proposals still need a separate trusted
+decision and can be undone through view history.
+Native provider traffic is opaque, downstream processors and costs may be
+unknown, and a denied or unexpected destination must not be bypassed.
+
+The socket directory is under `/run` and disappears on reboot. It must be
+owned by the service user and searchable (mode `0711`), or the launcher refuses
+it and reports the path, owner and mode. Recreate it at boot with a root-owned
+`/etc/tmpfiles.d/ctrlaltdek-apex-trial.conf` (substitute the service user and
+the configured `socketDir`):
+
+```
+d /run/ctrlaltdek-apex-trial-workers 0711 <service-user> <service-group> -
+```
+
+Apply it with `systemd-tmpfiles --create`. The manager socket and template
+units must likewise be installed persistently (under `/etc/systemd/system`)
+rather than `/run/systemd/system`, or they are lost on reboot. A rebuilt
+keyring or store also loses registered sources and the submission ledger.
+
+`deploy/apex/install-trial-units.sh` (root, `--dry-run` first) installs the
+reviewed manager socket, template unit, live-service drop-in and tmpfiles entry
+persistently. The units point at dated `/opt` paths and an expiring trial
+config; they are experimental, and a restored service with an expired trial
+must deny rather than transfer. After a reboot the OS keychain needs the
+operator to unlock it before the broker can use credentials; the broker fails
+closed until then.
+While locked the service exits at startup and serves nothing, so there is no
+browser state to show; it now prints a hint on stderr (visible in the journal)
+saying the credential store is locked or unreachable and how to proceed. A
+degraded browser-visible "locked" page is not implemented.
+
+Unlocking the keyring on Apex: run exactly one `gnome-keyring-daemon` for the
+service user. A second daemon (for example one activated over D-Bus while an
+earlier one owns the control socket) holds the locked `login` collection while
+`--unlock` reaches the other, so the unlock silently has no effect. Stop all of
+them, then start one that unlocks as it starts, reading the password without
+echo from a prompt:
+
+```
+read -rs -p "Keyring password: " KP; echo
+printf %s "$KP" | gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null 2>&1; unset KP
+busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked   # b false = unlocked
+```
+
+A wrong password gives exit 0 and a still-locked collection, with no error.
+The store's root key lives in this keyring: if the password is lost, the only
+recovery is a new keyring, which makes the existing encrypted store, sources,
+audit history and ledger unreadable. Move them aside rather than deleting them,
+then provision the credential again. Until it exists, start the service
+without `--apex-trial-config` (a temporary `/run` drop-in), because trial
+startup requires a ready credential.
+
+Root-key recovery (OS key custody). While the keychain is unlocked, export the
+store root key under a separate recovery passphrase (12 characters or more),
+and keep the file and passphrase apart and offline:
+
+```
+ctrlaltdek vault export-root-key --runtime-dir <runtime-dir> --file /path/new-recovery-file
+```
+
+If the keychain is later lost but the store files survive, restore into a new
+keychain and start the service; it refuses to overwrite an existing root key:
+
+```
+ctrlaltdek vault import-root-key --runtime-dir <runtime-dir> --file /path/recovery-file
+```
+
+Both commands need an interactive terminal (no argv, stdin or environment
+passphrase) and run offline from the service, so they are not recorded in the
+audit chain. They require the existing persistent live profile, verify its
+identity without creating profile state, and hold the same profile lock as the
+broker; stop the broker before running either command. Backup input is bounded
+and must be a private regular file. Export requires an already-private parent
+directory and never overwrites its destination or changes the parent permissions.
+Export and import check, read-only, that the key unwraps every existing runtime
+and policy partition key; both encrypted store databases must be present.
+If a restore's keychain write has an ambiguous outcome, a private pending marker
+blocks profile startup and further restores. Repeating the same restore
+reconciles only if the keychain already contains the exact recovered key; if
+the outcome remains unknown, do not remove the marker or retry with another
+backup until the credential-store state has been independently resolved.
+The file holds only the store root key, not the Copilot token or
+other credentials, which must be provisioned again. Anyone with the file, the
+passphrase and the store files can read the data. An isolated restore into a
+real Linux Secret Service keychain was exercised on Apex on 22 December 2026:
+wrong-passphrase refusal, successful store opening and preservation of all
+19 original audit records were verified. See `docs/THREAT-MODEL.md` for the
+scope and limitations. Export is only useful if done before the keychain is
+lost.
 
 ### Moving opt-in feeds from earlier builds
 

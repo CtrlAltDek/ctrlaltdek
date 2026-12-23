@@ -90,7 +90,7 @@ func autoSessionOptions(tokenProvider copilot.GitHubTokenProvider) *copilot.Crea
 }
 
 func SyntheticTokenProvider(args copilot.GitHubTokenProviderArgs) (*copilot.GitHubTokenProviderResult, error) {
-	if args.Host != "github.com" ||
+	if _, err := githubTokenHost(args.Host); err != nil ||
 		(args.Reason != copilot.GitHubTokenRequestReasonInitial && args.Reason != copilot.GitHubTokenRequestReasonRefresh) {
 		return nil, errors.New("synthetic token request denied")
 	}
@@ -98,6 +98,15 @@ func SyntheticTokenProvider(args copilot.GitHubTokenProviderArgs) (*copilot.GitH
 		AccessToken: syntheticAccessToken,
 		ExpiresIn:   7200,
 	}), nil
+}
+
+func githubTokenHost(host string) (string, error) {
+	switch host {
+	case "github.com", "https://github.com":
+		return "github.com", nil
+	default:
+		return "", errors.New("credential host denied")
+	}
 }
 
 func stringPointer(value string) *string { return &value }

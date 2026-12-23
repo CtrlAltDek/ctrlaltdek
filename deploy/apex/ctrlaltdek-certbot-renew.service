@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew CtrlAltDek Apex IP certificate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/snap/bin/certbot renew --cert-name ctrlaltdek-apex --config-dir /var/lib/ctrlaltdek-certbot/config --work-dir /var/lib/ctrlaltdek-certbot/work --logs-dir /var/log/ctrlaltdek-certbot --non-interactive --quiet

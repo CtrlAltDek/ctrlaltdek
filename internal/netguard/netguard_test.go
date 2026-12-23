@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ctrlaltdek/ctrlaltdek/internal/egress"
 )
 
 func TestPublicAddr(t *testing.T) {
@@ -161,5 +163,22 @@ func TestProxyEnvironmentFailsClosed(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://proxy.example:3128")
 	if _, err := New(Policy{AllowedHosts: []string{"example.com"}}); !errors.Is(err, ErrProxyConfigured) {
 		t.Fatalf("want ErrProxyConfigured, got %v", err)
+	}
+}
+
+func TestSourceReadRecordsEgressAttribution(t *testing.T) {
+	s := newSrv(t, func(w http.ResponseWriter, r *http.Request) {})
+	var got []egress.Event
+	defer egress.SetObserver(func(e egress.Event) { got = append(got, e) })()
+	c, _ := New(Policy{AllowedHosts: []string{host(s.Server)}, AllowHTTP: true, AllowAddr: loopbackOK})
+	if _, _, err := c.Get(context.Background(), s.URL+"/secret/path?token=x", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Purpose != egress.SourceRead || got[0].Destination != host(s.Server) ||
+		got[0].Remote != host(s.Server) {
+		t.Fatalf("events = %+v", got)
+	}
+	if strings.Contains(got[0].Destination+got[0].Remote, "secret") || strings.Contains(got[0].Destination, "token") {
+		t.Fatal("path or query recorded")
 	}
 }

@@ -13,6 +13,23 @@ import (
 
 func allow(source.Descriptor) (bool, string) { return true, "" }
 
+func TestRegisterAfterRunStartsCollector(t *testing.T) {
+	s := NewScheduler(events.NewHub(16, 16), allow, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Run(ctx)
+	called := make(chan struct{}, 1)
+	s.Register(source.Descriptor{ID: "later", Interval: time.Minute}, func(context.Context) ([]source.Item, error) {
+		called <- struct{}{}
+		return nil, nil
+	})
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("collector registered after Run did not start")
+	}
+}
+
 func TestIncrementalDeltasAndSanitisation(t *testing.T) {
 	hub := events.NewHub(64, 64)
 	s := NewScheduler(hub, allow, nil)

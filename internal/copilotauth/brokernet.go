@@ -23,6 +23,15 @@ type brokerHTTP interface {
 	Do(ctx context.Context, op brokernet.Operation, body []byte, headers http.Header) (brokernet.Response, error)
 }
 
+// BrokerIdentityRoute binds the fixed GitHub identity check to an existing
+// broker client. It does not configure or authorize an outbound route.
+func BrokerIdentityRoute(client *brokernet.Client) (http.RoundTripper, error) {
+	if client == nil || !client.Matches(IdentityOperation, http.MethodGet, identityURL) {
+		return nil, ErrInvalid
+	}
+	return brokerRoute{client: client, op: IdentityOperation, method: http.MethodGet, endpoint: identityURL}, nil
+}
+
 // BrokerRoutes binds each OAuth operation to its documented fixed endpoint.
 // The supplied client and its explicit egress route must be created by
 // trusted broker wiring; the adapter cannot select or invoke these routes.

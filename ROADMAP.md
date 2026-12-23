@@ -6,6 +6,13 @@ personalised Dek, not a particular provider, subscription, write or hosting
 model. This plan replaces the Copilot-first exit criterion. It authorises no
 live connections, credentials, spending or account changes.
 
+**Inference update, 22 December:** the managed Linux x64 profile is qualified.
+Normal builds support configured user-requested Copilot inference without
+expiring trial approvals or mandatory submission budgets, with separate view
+decisions. See [current evidence](docs/THREAT-MODEL.md#22-december-2026-release-qualification);
+the starting-point assessments below are historical. Other provider/runtime
+profiles and the broader GitHub/write workflow retain their own scope.
+
 ## Starting point
 
 - **Implemented at `75abfbc`, merged as `ad6562c` with an identical tree:** [offline fixtures](docs/RUNNING.md), browser columns, declarative revisions and restore, simulated agent, hooks and action inbox, encrypted disk option with private-root checks. Keep the labelled, zero-external-effect fixture experience permanently. [Opt-in HTTP/feed and local Git reads](docs/adr/0005-live-read-connectors.md) do not establish authenticated GitHub access.
@@ -73,7 +80,7 @@ and an attributed announcement draft, never automatic publication.
 |---|---|
 | T · remote integration | Neutral M controls plus independently reviewed reachability, actual host eligibility and OAuth interoperability. Custom MCP connectors are documented for Business and Enterprise/Edu only. Preserve free customer-managed remote access. The assessed Enterprise tunnel is blocked and is not a Plus route. |
 | S · personal hosted, optional phase 2 | Neutral M controls plus the S [capability gate](docs/THREAT-MODEL.md#capability-gates) for one of two [candidate routes](docs/adr/0007-inbound-mcp-interface.md#optional-phase-2-personal-hosted-connectivity): Sites egress or direct plugin MCP. Separate from T; neither route is proven for personal Plus, and either fails without sound identity and custody. One request to an isolated fixture-only broker; the phase 1 plugin stays untouched. Nothing depends on S. |
-| A · outbound adapter | F plus the [outbound gates](docs/adr/0003-agent-transport.md#proposed-outbound-boundary). Broker-mediated BYOK is a feasibility candidate, not a required purchase or fallback. Other documented agents can qualify separately. |
+| A · outbound adapter | F plus the [scoped inference release gates](docs/THREAT-MODEL.md#scoped-inference-release-gates-reviewed-22-december-2026) and the [accepted adapter boundary](docs/adr/0003-agent-transport.md#accepted-provider-neutral-target-boundary). [Linux x64 sandbox, failure and broker-negative qualification](docs/THREAT-MODEL.md#22-december-2026-release-qualification) now has deterministic evidence; provider trust/terms remain explicit operator choices. Qualify the actual route and supported deployment, not the historical general-sandbox checklist. Broker-mediated BYOK is a separate feasibility candidate, not a required purchase or fallback. Other documented agents can qualify separately. |
 | W · action connectors | F plus destination-specific authority, target verification and independent review. Gate comments, reviews, approvals and Discord publishing separately. No worker requirement for paths that never launch one. |
 | E · deployment owners | F plus the applicable managed network, federation, vault, hook or packaging evidence. A required control blocks that deployment until proven; optional extensions do not block others. |
 

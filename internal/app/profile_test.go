@@ -13,6 +13,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/audit"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/collect"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/gitlocal"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -113,6 +114,246 @@ func TestLiveProfileHasNoFixtureWorldOrAuthority(t *testing.T) {
 	}
 	if _, err := a.Agent.Run(ctx, "personal", "", "summarise"); err == nil {
 		t.Fatal("live agent ran")
+	}
+}
+
+func TestLiveStarterViewPersistsAndIsNotReseededAfterDeletion(t *testing.T) {
+	ctx := context.Background()
+	base := filepath.Join(t.TempDir(), "runtime")
+	keys := vault.NewFixture()
+	sources := httpCfg("github-status")
+	sources.Sources[0].Title = "GitHub status"
+	sources.Sources[0].URL = "https://www.githubstatus.com/api/v2/components.json"
+	sources.Sources = append(sources.Sources, httpsrc.Endpoint{
+		ID: "go-blog", Title: "Go blog", Kind: "feed", Format: "atom",
+		URL: "https://go.dev/blog/feed.atom", IntervalSeconds: 3600,
+		Classification: "public", ItemKind: "post", LinkOrigins: []string{"https://go.dev"},
+	})
+	open := func() *App {
+		t.Helper()
+		a, err := New(ctx, Config{
+			Mode: profile.Live, Store: store.Disk, Dir: base, storageVault: keys, HTTPSources: sources,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	first := open()
+	views, summaries, err := first.Views.List("personal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 3 || len(summaries) != 3 {
+		t.Fatalf("starter views=%+v summaries=%+v", views, summaries)
+	}
+	byID := make(map[string]*view.View, len(views))
+	for _, candidate := range views {
+		byID[candidate.ID] = candidate
+	}
+	v := byID["live-overview"]
+	if v == nil {
+		t.Fatalf("missing live overview: %+v", views)
+	}
+	if v.ID != "live-overview" || v.Title != "Live overview" || v.Lifetime != "persistent" || len(v.Columns) != 2 {
+		t.Fatalf("starter view: %+v", v)
+	}
+	want := []struct {
+		sourceID string
+		renderer string
+	}{
+		{sourceID: "github-status", renderer: "status"},
+		{sourceID: "go-blog", renderer: "feed"},
+	}
+	for i, col := range v.Columns {
+		if len(col.SourceIDs) != 1 || col.SourceIDs[0] != want[i].sourceID || col.Renderer != want[i].renderer {
+			t.Fatalf("starter column %d: %+v", i, col)
+		}
+	}
+	for id, sourceID := range map[string]string{"live-status": "github-status", "live-reading": "go-blog"} {
+		starter := byID[id]
+		if starter == nil || len(starter.Columns) != 1 || len(starter.Columns[0].SourceIDs) != 1 || starter.Columns[0].SourceIDs[0] != sourceID {
+			t.Fatalf("starter view %s: %+v", id, starter)
+		}
+	}
+	history, err := first.Views.History("personal", v.ID)
+	if err != nil || len(history) != 1 || history[0].Actor != "system:live" {
+		t.Fatalf("starter view history=%+v err=%v", history, err)
+	}
+	width := "wide"
+	edited, err := first.Views.Patch("operator", &view.PatchRequest{
+		WorkspaceID: "personal", ViewID: v.ID, BaseRevision: v.Revision,
+		Ops: []view.Op{{Op: "updateColumn", ColumnID: v.Columns[0].ID, Changes: &view.ColumnChanges{Width: &width}}},
+	})
+	if err != nil || edited.Revision != 2 || edited.Columns[0].Width != width {
+		t.Fatalf("starter view edit=%+v err=%v", edited, err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := open()
+	views, summaries, err = restarted.Views.List("personal")
+	byID = make(map[string]*view.View, len(views))
+	for _, candidate := range views {
+		byID[candidate.ID] = candidate
+	}
+	v = byID["live-overview"]
+	if err != nil || len(views) != 3 || len(summaries) != 3 || v == nil ||
+		v.Revision != 2 || v.Columns[0].Width != width {
+		t.Fatalf("restarted views=%+v summaries=%+v err=%v", views, summaries, err)
+	}
+	for _, existing := range views {
+		if err := restarted.Views.Delete("personal", "operator", existing.ID, existing.Revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	afterDeletion := open()
+	defer afterDeletion.Close()
+	views, summaries, err = afterDeletion.Views.List("personal")
+	allDeleted := len(summaries) == 3
+	for _, summary := range summaries {
+		allDeleted = allDeleted && summary.Deleted
+	}
+	if err != nil || len(views) != 0 || !allDeleted {
+		t.Fatalf("deleted starter view was recreated: views=%+v summaries=%+v err=%v", views, summaries, err)
+	}
+}
+
+func TestBrowserHTTPSourcePersistsWithDisabledConnection(t *testing.T) {
+	ctx := context.Background()
+	base := filepath.Join(t.TempDir(), "runtime")
+	keys := vault.NewFixture()
+	open := func() *App {
+		t.Helper()
+		a, err := New(ctx, Config{Mode: profile.Live, Store: store.Disk, Dir: base, storageVault: keys})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	a := open()
+	e := httpCfg("new-source").Sources[0]
+	if err := a.AddHTTPSource(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddHTTPSource(e); err == nil {
+		t.Fatal("duplicate source accepted")
+	}
+	if _, err := a.Broker.SetConnectionMode(httpsrc.ConnectionID(e.ID), "disabled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = open()
+	defer a.Close()
+	d, ok := a.Sched.Descriptor(e.ID)
+	if !ok {
+		t.Fatal("source missing after restart")
+	}
+	if allowed, _ := a.Broker.ReadAllowed(d); allowed {
+		t.Fatal("disabled connection was re-enabled")
+	}
+	if len(a.Audit.List(20)) < 2 {
+		t.Fatal("source registration or mode change was not audited")
+	}
+}
+
+func TestBrowserHTTPSourceRemovalIsAuditedPersistentAndNotReusable(t *testing.T) {
+	ctx := context.Background()
+	base := filepath.Join(t.TempDir(), "runtime")
+	keys := vault.NewFixture()
+	open := func() *App {
+		t.Helper()
+		a, err := New(ctx, Config{Mode: profile.Live, Store: store.Disk, Dir: base, storageVault: keys})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	a := open()
+	e := httpCfg("gone-source").Sources[0]
+	if err := a.AddHTTPSource(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveHTTPSource("go-blog"); !errors.Is(err, ErrSourceNotRemovable) {
+		t.Fatalf("operator-configured or unknown source removal: %v", err)
+	}
+	if err := a.RemoveHTTPSource(e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.Sched.Descriptor(e.ID); ok {
+		t.Fatal("removed source is still registered")
+	}
+	for _, c := range a.Broker.Connections() {
+		if c.ID == httpsrc.ConnectionID(e.ID) {
+			t.Fatal("removed source still has a connection")
+		}
+	}
+	if err := a.AddHTTPSource(e); err == nil || !strings.Contains(err.Error(), "was removed") {
+		t.Fatalf("removed source ID was reused or refused with the wrong reason: %v", err)
+	}
+	if err := a.RemoveHTTPSource(e.ID); err == nil {
+		t.Fatal("source removed twice")
+	}
+	var removals int
+	for _, r := range a.Audit.List(50) {
+		if r.Kind == "admin.http-source-removed" && r.Registration == e.ID {
+			removals++
+		}
+	}
+	if removals != 1 {
+		t.Fatalf("removal audit records: %d", removals)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = open()
+	defer a.Close()
+	if _, ok := a.Sched.Descriptor(e.ID); ok {
+		t.Fatal("removed source returned after restart")
+	}
+	if err := a.AddHTTPSource(e); err == nil {
+		t.Fatal("removed source ID was reusable after restart")
+	}
+}
+
+func TestBrowserHTTPSourceRemovalRefusedWhileAViewReadsIt(t *testing.T) {
+	ctx := context.Background()
+	a, err := New(ctx, Config{Mode: profile.Live, Store: store.Memory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	e := httpCfg("used-source").Sources[0]
+	if err := a.AddHTTPSource(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Views.Create("personal", "operator", &view.Input{ID: "uses-it", Title: "Uses it", Lifetime: "persistent",
+		Columns: []view.Column{{ID: "c", Title: "C", Renderer: "feed", SourceIDs: []string{e.ID}, Width: "normal"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveHTTPSource(e.ID); !errors.Is(err, ErrSourceReferenced) {
+		t.Fatalf("referenced source removal: %v", err)
+	}
+	if _, ok := a.Sched.Descriptor(e.ID); !ok {
+		t.Fatal("refused removal still unregistered the source")
+	}
+}
+
+func TestBrowserHTTPSourceRejectsUnsafeURLs(t *testing.T) {
+	for _, raw := range []string{"http://example.com/feed", "https://127.0.0.1/feed", "https://example.com/feed?token=secret", "https://user@example.com/feed"} {
+		e := httpCfg("unsafe").Sources[0]
+		e.URL = raw
+		if err := validateBrowserHTTPSource(e); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
 	}
 }
 

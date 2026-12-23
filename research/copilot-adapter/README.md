@@ -1,5 +1,10 @@
 # Isolated provider-adapter synthetic harness
 
+Apex in this module means the borrowed Linux development/test VM, not the
+APEX product. The `apex-*` programs are CtrlAltDek's experimental,
+host-specific test harness. They do not establish an APEX product integration
+or make APEX a dependency of standalone CtrlAltDek.
+
 This is an offline research module, not a live provider integration. It pins
 the Copilot Go SDK at v2.0.16 and constructs `ModeEmpty`, token-provider,
 HTTP request-handler and WebSocket-handler configuration using synthetic
@@ -14,6 +19,19 @@ Run the bounded unit tests from this directory:
 go test ./...
 go test -race ./...
 ```
+
+An optional root-run kernel lifecycle tracer lives in
+`../../scripts/apex-runtime-trace.bt`. Its local synthetic contract test is
+`sudo python3 ../../scripts/test-apex-runtime-trace.py` on a disposable Linux
+host with bpftrace already available. It reports scoped exec, fork, successful
+file-backed mapping and exit events without argv or environment values. It
+does not identify the mapped file, inspect environment changes, authorize a
+model transfer or enforce containment.
+
+The current Apex manager configuration uses `InProcess: true`: the native
+Copilot runtime loads inside `provider-adapter`. A separate Copilot CLI child
+is therefore not expected for this mode. Assess the adapter and native library
+boundary rather than treating the absence of a CLI child as a capture failure.
 
 On a disposable Linux systemd host with a static C toolchain and interactive
 sudo authorization, an additional synthetic probe can be run separately:
@@ -131,13 +149,15 @@ SHA-256 `b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87`;
 its extracted ELF64/x86-64 executable had SHA-256
 `d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3`.
 The pinned tag commit is unsigned and the GitHub SLSA attestation lookup
-returned HTTP 404. Neither absence of other attestations nor artifact
+returned HTTP 404. Neither absence of other attestations nor production artifact
 acceptance is established, and the executable was not run. Separately,
 `npm audit signatures` verified the registry signature on
 `@github/copilot-linux-x64@1.0.129`; its executable had the same SHA-256.
 The package was installed only in a disposable verification directory with
 scripts disabled and a cross-architecture override. The registry signature is
 not a source-to-binary provenance attestation.
+The operator accepted a hash-bound exception solely for disconnected synthetic
+testing on Apex; see [ADR 0003](../../docs/adr/0003-agent-transport.md#apex-laboratory-provenance-exception).
 
 ## Evidence matrix
 

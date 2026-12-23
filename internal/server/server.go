@@ -14,11 +14,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ctrlaltdek/ctrlaltdek/internal/agent"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/app"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/broker"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/connector/httpsrc"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/events"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
@@ -33,7 +35,11 @@ const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 's
 type Options struct {
 	// AllowedHosts lists exact Host header values (host:port) accepted.
 	AllowedHosts []string
-	Logger       *slog.Logger
+	// TLSOnly accepts only direct TLS requests and HTTPS origins.
+	TLSOnly bool
+	Logger  *slog.Logger
+	// CopilotCredentials is trusted process-local provisioning authority.
+	CopilotCredentials CopilotCredentials
 }
 
 // Route describes one registered endpoint for the activity/egress manifest.
@@ -49,26 +55,32 @@ type Route struct {
 
 // Server is the HTTP front end.
 type Server struct {
-	app     *app.App
-	auth    *auth
-	hosts   map[string]bool
-	origins map[string]bool
-	mux     *http.ServeMux
-	static  fs.FS
-	log     *slog.Logger
-	routes  []Route
+	app         *app.App
+	auth        *auth
+	hosts       map[string]bool
+	origins     map[string]bool
+	mux         *http.ServeMux
+	static      fs.FS
+	log         *slog.Logger
+	routes      []Route
+	apex        copilotAutoBinding
+	tlsOnly     bool
+	credentials CopilotCredentials
+	copilotBusy atomic.Bool
 }
 
 // New builds a server.
 func New(a *app.App, static fs.FS, opts Options) *Server {
-	s := &Server{app: a, auth: newAuth(), hosts: map[string]bool{}, origins: map[string]bool{}, mux: http.NewServeMux(), static: static, log: opts.Logger}
+	s := &Server{app: a, auth: newAuth(), hosts: map[string]bool{}, origins: map[string]bool{}, mux: http.NewServeMux(), static: static, log: opts.Logger, tlsOnly: opts.TLSOnly, credentials: opts.CopilotCredentials}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
 	for _, h := range opts.AllowedHosts {
 		h = strings.ToLower(h)
 		s.hosts[h] = true
-		s.origins["http://"+h] = true
+		if !opts.TLSOnly {
+			s.origins["http://"+h] = true
+		}
 		s.origins["https://"+h] = true
 	}
 	s.register()
@@ -152,6 +164,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(start).Milliseconds())
 	}()
 
+	if s.tlsOnly && r.TLS == nil {
+		writeErr(rec, http.StatusBadRequest, "TLS required")
+		return
+	}
 	// DNS-rebinding defence: only exact configured Host values.
 	if !s.hosts[strings.ToLower(r.Host)] {
 		writeErr(rec, http.StatusMisdirectedRequest, "unrecognised host")
@@ -399,6 +415,11 @@ func (s *Server) register() {
 	})
 
 	// Inference family (model transfer).
+	s.handle("GET", "/v1/agent/copilot-auto", "inference", "Copilot Auto selected-view availability", sess, s.copilotAutoAvailability)
+	s.handle("POST", "/v1/agent/copilot-auto", "inference", "Submit an operator prompt for a selected view to Copilot Auto", sess, s.copilotAuto)
+	s.handle("GET", "/v1/agent/copilot-credential", "credential", "Copilot credential setup availability", sess, s.copilotCredentialAvailability)
+	s.handle("POST", "/v1/agent/copilot-credential", "credential", "Provision a Copilot credential", sess, s.copilotCredentialProvision)
+	s.handle("POST", "/v1/agent/copilot-credential/revoked", "credential", "Acknowledge externally revoked Copilot credential", sess, s.copilotCredentialRevoked)
 	s.handle("POST", "/v1/inference/agent", "inference", "Submit an operator prompt to the configured agent", sess, func(w http.ResponseWriter, r *http.Request) error {
 		var body struct {
 			WorkspaceID string `json:"workspaceId"`
@@ -502,6 +523,42 @@ func (s *Server) register() {
 		writeJSON(w, 200, c)
 		return nil
 	})
+	s.handle("POST", "/v1/admin/http-sources", "admin", "Register an approved read-only HTTPS source", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			Approved bool             `json:"approved"`
+			Source   httpsrc.Endpoint `json:"source"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		if !body.Approved {
+			return schema.Errf("approved", "explicit destination approval is required")
+		}
+		if err := s.app.AddHTTPSource(body.Source); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusCreated, body.Source.Descriptor())
+		return nil
+	})
+	s.handle("POST", "/v1/admin/http-sources/{id}/remove", "admin", "Retire a browser-registered HTTPS source", sess, func(w http.ResponseWriter, r *http.Request) error {
+		var body struct {
+			Approved bool `json:"approved"`
+		}
+		if err := decode(r, &body); err != nil {
+			return err
+		}
+		if !body.Approved {
+			return schema.Errf("approved", "explicit removal approval is required")
+		}
+		if err := s.app.RemoveHTTPSource(r.PathValue("id")); err != nil {
+			if errors.Is(err, app.ErrSourceNotRemovable) || errors.Is(err, app.ErrSourceReferenced) || errors.Is(err, broker.ErrHTTPSourceInUse) {
+				return schema.Errf("id", "%s", err.Error())
+			}
+			return err
+		}
+		writeJSON(w, 200, map[string]string{"id": r.PathValue("id"), "status": "removed"})
+		return nil
+	})
 	s.handle("POST", "/v1/admin/pairing", "admin", "Issue a single-use pairing token for another browser", sess, func(w http.ResponseWriter, r *http.Request) error {
 		if err := decode(r, &struct{}{}); err != nil {
 			return err
@@ -511,6 +568,9 @@ func (s *Server) register() {
 	})
 
 	// Fixture controls (registered only in fixture mode).
+	s.handle("GET", "/v1/admin/view-proposals", "admin", "List broker-bound one-shot live view proposals", sess, s.viewProposals)
+	s.handle("POST", "/v1/admin/view-proposals/{id}/decide", "admin", "Decide one exact live view proposal once", sess, s.decideViewProposal)
+
 	s.handle("POST", "/v1/fixture/control", "fixture", "Change the simulated world (fixture mode only)", fx, s.fixtureControl)
 }
 
@@ -596,7 +656,7 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) error {
 		"views": views, "viewSummaries": summaries, "sources": descs, "states": states, "items": items,
 		"actions": s.app.Broker.Actions(), "grants": s.app.Broker.Grants(), "connections": s.app.Broker.Connections(),
 		"hooks": s.app.Hooks.List(), "org": s.app.Broker.Org(), "agent": s.app.Agent.Info(ctx), "agentExamples": examples,
-		"harnesses": agent.DetectHarnesses(), "counters": map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()},
+		"harnesses": agent.DetectHarnesses(), "counters": s.counters(),
 		"audit": s.app.Audit.List(50), "fixture": s.app.FixtureState(),
 	})
 	return nil
@@ -647,7 +707,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", s.app.Hub.WireID(ev.ID), ev.Type, ev.Data)
 			fl.Flush()
 		case <-counters.C:
-			b, _ := json.Marshal(map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()})
+			b, _ := json.Marshal(s.counters())
 			fmt.Fprintf(w, "event: counters\ndata: %s\n\n", b)
 			fl.Flush()
 		case <-keep.C:
@@ -729,4 +789,15 @@ func (s *Server) fixtureControl(w http.ResponseWriter, r *http.Request) error {
 	s.app.Hub.Publish("fixture", s.app.FixtureState())
 	writeJSON(w, 200, map[string]string{"detail": detail})
 	return nil
+}
+
+// counters reports activity totals. modelSubmissions appears only with a bound
+// live trial budget and counts broker-recorded transfers, not responses.
+// Preserve the last confirmed lower bound if a commit faults the broker.
+func (s *Server) counters() map[string]int64 {
+	c := map[string]int64{"agentCalls": s.app.Agent.Calls(), "refreshes": s.app.Sched.Refreshes()}
+	if used, ok := s.app.Broker.ModelSubmissions(); ok || used > 0 {
+		c["modelSubmissions"] = int64(used)
+	}
+	return c
 }

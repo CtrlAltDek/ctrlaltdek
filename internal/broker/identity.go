@@ -49,7 +49,7 @@ var errIdentity = errors.New("missing or invalid fixture authority")
 func (b *Broker) bind(cfg Config) error {
 	id := cfg.Identity
 	if !b.sim {
-		if len(cfg.Handlers) != 0 || len(b.org.Processors) != 0 || b.org.FixtureRequest != nil ||
+		if len(cfg.Handlers) != 0 || b.org.FixtureRequest != nil ||
 			id.Installation != "" || id.Principal != "" || id.ControlClient != "" || len(id.Workspaces) != 0 || id.Processor != (FixtureProcessor{}) {
 			return ErrReadOnly
 		}
@@ -60,6 +60,11 @@ func (b *Broker) bind(cfg Config) error {
 		}
 		// Only for the audit trail when enabling or disabling registered reads.
 		b.operator = Binding{Origin: "read-only", Principal: string(profile.LocalOperator)}
+		if len(b.org.Processors) != 0 && cfg.LiveTransfer == nil {
+			// Reject the profile only after the existing live ledger has been
+			// invalidated; otherwise restoring configuration revives consent.
+			b.liveConfigErr = ErrReadOnly
+		}
 		return nil
 	}
 	if b.org.Version <= 0 || schema.Text("installation", id.Installation, 1, 128) != nil {

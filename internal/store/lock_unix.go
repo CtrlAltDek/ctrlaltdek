@@ -26,6 +26,15 @@ func lockDir(dir string) (func(), error) {
 	}, nil
 }
 
+func syncDirectory(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
 func defaultDir() (string, error) {
 	if x := os.Getenv("XDG_DATA_HOME"); x != "" && filepath.IsAbs(x) {
 		return filepath.Join(x, "ctrlaltdek"), nil

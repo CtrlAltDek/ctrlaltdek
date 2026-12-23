@@ -1,10 +1,9 @@
 module github.com/ctrlaltdek/ctrlaltdek
 
-go 1.27.3
-
-toolchain go1.27.5
+go 1.27.5
 
 require (
+	github.com/ctrlaltdek/ctrlaltdek/research/copilot-adapter v0.0.0
 	github.com/zalando/go-keyring v0.2.9
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
@@ -24,3 +23,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace github.com/ctrlaltdek/ctrlaltdek/research/copilot-adapter => ./research/copilot-adapter

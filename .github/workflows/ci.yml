@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Must match the toolchain directive in go.mod.
+  # Must match the minimum Go version in go.mod.
   GO_VERSION: "1.27.5"
   GOTOOLCHAIN: local
 

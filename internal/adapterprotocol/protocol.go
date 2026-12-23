@@ -1,5 +1,5 @@
 // Package adapterprotocol defines the bounded, provider-neutral boundary
-// between the broker-controlled worker and an isolated model provider adapter.
+// between the trusted broker and an isolated model provider adapter.
 package adapterprotocol
 
 import (
@@ -99,7 +99,7 @@ type Usage struct {
 var requestLimits = schema.Limits{MaxBytes: MaxRequestBytes, MaxDepth: 6, MaxTokens: 64}
 var responseLimits = schema.Limits{MaxBytes: MaxResponseBytes, MaxDepth: 6, MaxTokens: 64}
 
-// EncodeRequest validates and serializes a worker-to-adapter request.
+// EncodeRequest validates and serializes a broker-to-adapter request.
 func EncodeRequest(req Request, now time.Time) ([]byte, error) {
 	if err := ValidateRequest(req, now); err != nil {
 		return nil, err
@@ -301,7 +301,11 @@ func optionalText(path, value string, max int) error {
 
 func validErrorCode(code string) bool {
 	switch code {
-	case "cancelled", "denied", "rate_limited", "unavailable", "invalid_response", "internal":
+	case "cancelled", "denied", "rate_limited", "unavailable", "invalid_response", "internal",
+		"runtime_start", "session_auth", "session_proxy", "session_network", "session_config", "session_other",
+		"session_network_no_resolve", "session_network_no_connect", "session_network_no_tunnel", "session_network_tunnel",
+		"session_auth_host", "session_auth_callback", "session_auth_expiry", "session_auth_401", "session_auth_403",
+		"session_auth_permission", "session_auth_entitlement":
 		return true
 	default:
 		return false

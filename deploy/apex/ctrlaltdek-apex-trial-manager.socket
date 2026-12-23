@@ -1,0 +1,13 @@
+[Unit]
+Description=CtrlAltDek Apex trial manager socket
+
+[Socket]
+ListenStream=/run/ctrlaltdek-apex-trial-manager.sock
+Accept=yes
+SocketMode=0660
+SocketUser=root
+SocketGroup=deks
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -43,6 +43,8 @@ type entry struct {
 	state   source.State
 	cached  bool
 	backoff int
+	cancel  context.CancelFunc
+	removed bool
 }
 
 // Scheduler runs collectors.
@@ -54,6 +56,7 @@ type Scheduler struct {
 	readable  ReadPolicy
 	persist   func(id string, snap Snapshot) error
 	now       func() time.Time
+	runCtx    context.Context
 	refreshes atomic.Int64
 	MaxItems  int
 }
@@ -75,7 +78,38 @@ func (s *Scheduler) Register(d source.Descriptor, fn CollectFunc) {
 	}
 	d.IntervalSec = int(d.Interval / time.Second)
 	s.order = append(s.order, d.ID)
-	s.entries[d.ID] = &entry{desc: d, fn: fn, items: map[string]source.Item{}, state: source.State{SourceID: d.ID, Freshness: source.Pending, Simulated: d.Simulated}}
+	e := &entry{desc: d, fn: fn, items: map[string]source.Item{}, state: source.State{SourceID: d.ID, Freshness: source.Pending, Simulated: d.Simulated}}
+	s.entries[d.ID] = e
+	if s.runCtx != nil {
+		ctx, cancel := context.WithCancel(s.runCtx)
+		e.cancel = cancel
+		go s.loop(ctx, e, 0)
+	}
+}
+
+// Unregister stops a source's collection and forgets its cached items. A
+// collection already in flight cannot publish or persist afterwards.
+func (s *Scheduler) Unregister(id string) bool {
+	s.mu.Lock()
+	e, ok := s.entries[id]
+	if !ok {
+		s.mu.Unlock()
+		return false
+	}
+	e.removed = true
+	delete(s.entries, id)
+	for i, o := range s.order {
+		if o == id {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+	cancel := e.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return true
 }
 
 // Seed loads a cached snapshot (e.g. from encrypted storage) shown as "cached"
@@ -213,6 +247,10 @@ func (s *Scheduler) collect(ctx context.Context, e *entry) {
 	now := s.now().UTC()
 
 	s.mu.Lock()
+	if e.removed {
+		s.mu.Unlock()
+		return
+	}
 	e.state.LastAttempt = now
 	if err != nil {
 		e.backoff++
@@ -263,6 +301,12 @@ func (s *Scheduler) collect(ctx context.Context, e *entry) {
 	s.mu.Unlock()
 
 	if len(upserts) > 0 || len(removed) > 0 || prevFresh != st.Freshness {
+		s.mu.RLock()
+		gone := e.removed
+		s.mu.RUnlock()
+		if gone {
+			return
+		}
 		s.hub.Publish("delta", Delta{SourceID: e.desc.ID, Upserts: upserts, Removed: removed, State: st})
 		_ = s.persist(e.desc.ID, snap)
 	}
@@ -270,14 +314,28 @@ func (s *Scheduler) collect(ctx context.Context, e *entry) {
 
 // Run starts a goroutine per source and a freshness monitor until ctx ends.
 func (s *Scheduler) Run(ctx context.Context) {
-	s.mu.RLock()
+	s.mu.Lock()
+	if s.runCtx != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.runCtx = ctx
 	list := make([]*entry, 0, len(s.order))
 	for _, id := range s.order {
 		list = append(list, s.entries[id])
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	for i, e := range list {
-		go s.loop(ctx, e, time.Duration(i%10)*150*time.Millisecond)
+		lctx, cancel := context.WithCancel(ctx)
+		s.mu.Lock()
+		e.cancel = cancel
+		gone := e.removed
+		s.mu.Unlock()
+		if gone {
+			cancel()
+			continue
+		}
+		go s.loop(lctx, e, time.Duration(i%10)*150*time.Millisecond)
 	}
 	go s.monitor(ctx)
 }

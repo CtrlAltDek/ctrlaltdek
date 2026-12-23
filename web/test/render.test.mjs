@@ -63,6 +63,29 @@ test("relTime and untilTime", () => {
   assert.equal(R.untilTime(NOW - 1000, NOW), "expired");
 });
 
+test("connectionModes expose only directions with registered operations", () => {
+  assert.deepEqual(R.connectionModes({ readOps: ["http.get"], writeOps: [] }), ["disabled", "read-only"]);
+  assert.deepEqual(R.connectionModes({ readOps: [], writeOps: ["publish"] }), ["disabled", "write-only"]);
+  assert.deepEqual(R.connectionModes({ readOps: ["read"], writeOps: ["write"] }), ["disabled", "read-only", "write-only", "read-write"]);
+  assert.deepEqual(R.connectionModes({}), ["disabled"]);
+});
+
+test("diagnosticText bounds and neutralizes control and bidi characters", () => {
+  assert.equal(R.diagnosticText("network\u202etext\nnext"), "network text next");
+  assert.equal(R.diagnosticText("x".repeat(300)).length, 240);
+  assert.equal(R.diagnosticText(null), "");
+});
+
+test("sourceHealth reports refresh, success and bounded error details", () => {
+  const state = { freshness: "error", lastAttempt: ago(60), lastSuccess: ago(300), error: "timeout\u202e\nretry" };
+  const health = R.sourceHealth(state, NOW);
+  assert.equal(health.freshness, "error");
+  assert.match(health.lastAttempt, /^1m ago \(.+\)$/);
+  assert.match(health.lastSuccess, /^5m ago \(.+\)$/);
+  assert.equal(health.error, "timeout retry");
+  assert.equal(R.sourceHealth(undefined, NOW).lastAttempt, "never");
+});
+
 test("freshness always pairs an icon with a word", () => {
   for (const f of ["live", "cached", "stale", "error", "disabled", "pending", "bogus"]) {
     const c = R.freshness({ freshness: f }, NOW);

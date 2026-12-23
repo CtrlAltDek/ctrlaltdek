@@ -15,9 +15,11 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/crypt"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/events"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/view"
 )
 
 // Errors.
@@ -53,56 +55,112 @@ type ItemLookup interface {
 
 // Config wires a Broker.
 type Config struct {
-	Identity    FixtureIdentity
-	Connections []Connection
-	Org         OrgPolicy
-	Handlers    []Handler
-	Hooks       *hooks.Registry
-	Vault       vault.Vault
-	Items       ItemLookup
-	Audit       *audit.Log
-	Persist     audit.PolicyStore
-	Hub         *events.Hub
-	Simulated   bool
+	Identity     FixtureIdentity
+	LiveTransfer *LiveTransferConfig
+	LiveViews    *view.Service
+	Connections  []Connection
+	Org          OrgPolicy
+	Handlers     []Handler
+	Hooks        *hooks.Registry
+	Vault        vault.Vault
+	Items        ItemLookup
+	Audit        *audit.Log
+	Persist      audit.PolicyStore
+	Hub          *events.Hub
+	Simulated    bool
 }
 
 // Broker is the trusted policy and execution component.
 type Broker struct {
-	operator   Binding
-	agent      Binding
-	workspaces []string
-	mu         sync.Mutex
-	handlers   map[string]Handler
-	conns      map[string]*Connection
-	connIDs    []string
-	org        OrgPolicy
-	actions    map[string]*Action
-	grants     map[string]*Grant
-	transfers  map[string]*processorGrant
-	hooks      *hooks.Registry
-	vault      vault.Vault
-	items      ItemLookup
-	audit      *audit.Log
-	persist    audit.PolicyStore
-	versions   map[slot][sha256.Size]byte
-	fault      error
-	dispatch   sync.RWMutex
-	modeEpoch  uint64
-	hub        *events.Hub
-	now        func() time.Time
-	sim        bool
+	operator      Binding
+	agent         Binding
+	workspaces    []string
+	mu            sync.Mutex
+	handlers      map[string]Handler
+	conns         map[string]*Connection
+	connIDs       []string
+	org           OrgPolicy
+	actions       map[string]*Action
+	grants        map[string]*Grant
+	transfers     map[string]*processorGrant
+	trial         *trialBudget
+	liveTransfer  *LiveTransferConfig
+	hooks         *hooks.Registry
+	vault         vault.Vault
+	items         ItemLookup
+	audit         *audit.Log
+	persist       audit.PolicyStore
+	versions      map[slot][sha256.Size]byte
+	fault         error
+	liveConfigErr error
+	adapterWaits  map[string]adapterWait
+	liveViews     *view.Service
+	modelReceipts map[string]modelReceipt
+	viewProposals map[string]*viewProposal
+	viewClaims    map[string]viewClaim
+	dispatch      *sync.RWMutex
+	initializing  bool
+	modeEpoch     uint64
+	hub           *events.Hub
+	now           func() time.Time
+	sim           bool
 	// ExecTimeout bounds a provider call.
 	ExecTimeout time.Duration
 }
 
 // New creates a broker and loads persisted state.
 func New(cfg Config) (*Broker, error) {
+	return newBroker(cfg, nil)
+}
+
+// NewLiveTrial binds this trusted entrypoint to one explicitly selected,
+// persistent live profile. It does not configure or launch a worker.
+func NewLiveTrial(cfg Config, selected profile.Identity) (*Broker, error) {
+	if cfg.LiveTransfer == nil || !cfg.LiveTransfer.LiveTrial || cfg.LiveTransfer.UserRequested {
+		return nil, ErrReadOnly
+	}
+	return newLiveProfileBroker(cfg, selected)
+}
+
+// NewLiveInference binds normal user-requested inference to the actual live
+// profile without imposing the experimental trial's expiry or debit ceiling.
+func NewLiveInference(cfg Config, selected profile.Identity) (*Broker, error) {
+	if cfg.LiveTransfer == nil || cfg.LiveTransfer.LiveTrial || !cfg.LiveTransfer.UserRequested {
+		return nil, ErrReadOnly
+	}
+	return newLiveProfileBroker(cfg, selected)
+}
+
+func newLiveProfileBroker(cfg Config, selected profile.Identity) (*Broker, error) {
+	store, ok := cfg.Persist.(interface{ Profile() profile.Identity })
+	if !ok || cfg.Audit == nil || !cfg.Audit.Uses(cfg.Persist) ||
+		selected.Validate() != nil || selected.Mode != profile.Live ||
+		selected.Operator != profile.LocalOperator || !selected.Persistent ||
+		store.Profile() != selected || cfg.Simulated || cfg.LiveTransfer == nil ||
+		cfg.LiveTransfer.Installation != string(selected.Installation) ||
+		cfg.LiveTransfer.ProfileID != string(selected.Profile) {
+		return nil, ErrReadOnly
+	}
+	return newBroker(cfg, &selected)
+}
+
+func newBroker(cfg Config, selected *profile.Identity) (*Broker, error) {
+	if cfg.LiveTransfer != nil && (cfg.LiveTransfer.LiveTrial || cfg.LiveTransfer.UserRequested) {
+		if selected == nil {
+			return nil, ErrReadOnly
+		}
+	}
 	if !cfg.Audit.Uses(cfg.Persist) {
 		return nil, errors.New("broker: policy and audit require the same transactional store")
 	}
 	b := &Broker{handlers: map[string]Handler{}, conns: map[string]*Connection{}, org: cfg.Org.clone(), actions: map[string]*Action{}, grants: map[string]*Grant{},
 		hooks: cfg.Hooks, vault: cfg.Vault, items: cfg.Items, audit: cfg.Audit, persist: cfg.Persist, hub: cfg.Hub, now: time.Now, sim: cfg.Simulated, ExecTimeout: 10 * time.Second}
 	b.versions = make(map[slot][sha256.Size]byte)
+	b.dispatch = brokerAuthorityLock(cfg)
+	b.initializing = true
+	b.liveViews = cfg.LiveViews
+	b.modelReceipts = make(map[string]modelReceipt)
+	b.viewProposals = make(map[string]*viewProposal)
 	if err := b.bind(cfg); err != nil {
 		return nil, err
 	}
@@ -120,12 +178,33 @@ func New(cfg Config) (*Broker, error) {
 		b.conns[c.ID] = &c
 		b.connIDs = append(b.connIDs, c.ID)
 	}
+	if cfg.LiveTransfer != nil {
+		if err := b.bindLiveTransfer(cfg.LiveTransfer); err != nil {
+			b.liveConfigErr = err
+		}
+	}
+	if b.liveConfigErr != nil && selected != nil {
+		return nil, b.liveConfigErr
+	}
+	if err := b.loadTrialBudget(selected); err != nil {
+		return nil, err
+	}
 	if err := b.load(); err != nil {
 		return nil, err
+	}
+	if err := b.loadViewClaims(); err != nil {
+		return nil, err
+	}
+	if b.liveConfigErr != nil {
+		return nil, b.liveConfigErr
 	}
 	if err := b.bindFixtureRequest(cfg.Identity); err != nil {
 		return nil, err
 	}
+	if err := b.bindLiveTransferConsent(); err != nil {
+		return nil, err
+	}
+	b.initializing = false
 	return b, nil
 }
 

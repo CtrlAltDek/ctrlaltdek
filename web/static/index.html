@@ -19,8 +19,9 @@
     <img src="/assets/brand/logo-dark.svg" alt="Ctrl Alt Dek" class="pairing-logo theme-dark-only" width="210" height="56">
     <img src="/assets/brand/logo.svg" alt="Ctrl Alt Dek" class="pairing-logo theme-light-only" width="210" height="56">
     <h1>Pair this browser</h1>
-    <p>Open the pairing link in your browser, or paste only the code after <code>#pair=</code> below. Codes work once and expire after 15 minutes.</p>
-    <p>For a fresh link from the development container, run <code>./scripts/container.sh token</code> on the host.</p>
+    <p>Open the pairing link in your browser, or paste only the code after <code>#pair=</code> below. Codes work once and expire after 24 hours or a server restart. Keep them private.</p>
+    <p>For a development container, run <code>./scripts/container.sh token</code> on the host from the CtrlAltDek repository root (the directory containing <code>README.md</code> and <code>scripts/</code>).</p>
+    <p>For a native service, run the installed CtrlAltDek binary with <code>pairing-token &lt;pairing-socket&gt;</code> on the host, using its configured pairing socket path.</p>
     <form id="pair-form" class="pair-form">
       <label for="pair-token">Pairing code</label>
       <input id="pair-token" name="token" type="text" autocomplete="off" spellcheck="false" required>
@@ -55,13 +56,36 @@
       <section class="rail-section" aria-labelledby="agent-h">
         <h2 id="agent-h" class="section-h">Ask the agent <span id="agent-name" class="mono"></span></h2>
         <form id="prompt-form" class="prompt-form">
+          <label for="agent-source" id="agent-source-label" class="small" hidden>Optional public source for a one-column proposal (metadata only)</label>
+          <select id="agent-source" hidden>
+            <option value="">No new source</option>
+          </select>
           <label for="prompt" class="sr-only">Prompt</label>
-          <textarea id="prompt" rows="3" maxlength="1000" placeholder="e.g. Create a temporary view of failing checks" required></textarea>
+          <textarea id="prompt" rows="3" maxlength="4000" placeholder="e.g. Create a temporary view of failing checks" required></textarea>
           <div class="prompt-actions">
             <button type="submit" class="btn btn-secondary" id="prompt-send">Send</button>
-            <span class="muted small">The agent edits views and proposes actions. It cannot approve them.</span>
+            <span id="agent-hint" class="muted small">The agent edits views and proposes actions. It cannot approve them.</span>
           </div>
         </form>
+        <p id="agent-availability" class="small" role="status" aria-live="polite" hidden></p>
+        <button id="agent-refresh" type="button" class="btn btn-sm" hidden>Check availability</button>
+        <details id="copilot-credential-setup" hidden>
+          <summary>Set up Copilot credential</summary>
+          <p class="small">Inference is currently disabled; saving a token does not enable it.</p>
+          <p class="small">Your token is sent to GitHub to identify your account and obtain its expiration, then saved in the OS keychain. Use a token that expires more than one hour from now. GitHub does not verify its permissions for CtrlAltDek.</p>
+          <p class="small">Current consent permits a limited number of additional inference requests; the broker enforces the budget. Prompts and selected-view metadata are sent; only authorized public/synthetic source items matching the view are included. Copilot traffic is opaque and downstream processing and costs may be unknown. Provider writes are disabled; view changes need your separate approval.</p>
+          <form id="copilot-credential-form">
+            <label for="copilot-token">Fine-grained GitHub token</label>
+            <input id="copilot-token" type="password" maxlength="8192" autocomplete="off" spellcheck="false" required>
+            <label><input id="copilot-accept" type="checkbox" required> I accept this trial and its limitations, and confirm this dedicated token grants Copilot Requests only, without operational write permissions.</label>
+            <button type="submit" class="btn btn-sm">Save in keychain</button>
+          </form>
+          <form id="copilot-revoked-form">
+            <label><input id="copilot-revoked-confirm" type="checkbox" required> I have revoked the token at GitHub.</label>
+            <button type="submit" class="btn btn-sm">Acknowledge revocation</button>
+          </form>
+          <p id="copilot-credential-status" class="small" role="status" aria-live="polite"></p>
+        </details>
         <div id="examples" class="chips" role="group" aria-label="Example prompts"></div>
         <div id="agent-result" class="agent-result" aria-live="polite"></div>
       </section>

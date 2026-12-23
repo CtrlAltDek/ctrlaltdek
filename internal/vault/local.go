@@ -139,6 +139,9 @@ func NewLocal(runtimeDir string, id profile.Identity) (*Local, error) {
 	return &Local{path: filepath.Join(dir, "vault.json"), binding: id, persist: writeAtomicLocal}, nil
 }
 
+// ProfileID returns the immutable profile bound to this vault.
+func (l *Local) ProfileID() profile.ProfileID { return l.binding.Profile }
+
 // Initialize creates a new local vault protected by passphrase. The
 // passphrase must be supplied by trusted operator code, never from argv/env.
 func (l *Local) Initialize(ctx context.Context, passphrase []byte) error {

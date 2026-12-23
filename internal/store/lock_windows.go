@@ -28,6 +28,8 @@ func lockDir(dir string) (func(), error) {
 	}, nil
 }
 
+func syncDirectory(string) error { return nil }
+
 func defaultDir() (string, error) {
 	if d := os.Getenv("LOCALAPPDATA"); d != "" {
 		return filepath.Join(d, "CtrlAltDek"), nil

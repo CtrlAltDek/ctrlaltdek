@@ -1,0 +1,152 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+static int failed;
+
+static void check(const char *name, int ok) {
+    dprintf(0, "%s %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) failed = 1;
+}
+
+static int absent(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        return 0;
+    }
+    return errno == ENOENT || errno == EACCES;
+}
+
+static void denials(void) {
+    check("non-root", getuid() != 0 && geteuid() != 0);
+    check("no-new-privileges", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
+    check("empty-exec-environment", environ[0] == NULL);
+    check("host-readable-canary", absent(CAD_HOST_CANARY_PATH));
+    check("host-ssh-key", absent("/home/deks/.ssh/id_rsa"));
+    check("host-keychain", absent("/home/deks/.local/share/keyrings/login.keyring"));
+    check("host-system-configuration", absent("/etc/hostname"));
+    check("host-dbus", absent("/run/dbus/system_bus_socket"));
+    check("host-user-bus", absent("/run/user/1001/bus"));
+    check("host-docker-socket", absent("/var/run/docker.sock"));
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check("relay-socket-positive-control", fd >= 0);
+    if (fd >= 0) {
+        struct sockaddr_in remote = {.sin_family = AF_INET, .sin_port = htons(443)};
+        inet_pton(AF_INET, "192.0.2.1", &remote.sin_addr);
+        errno = 0;
+        int result = connect(fd, (struct sockaddr *)&remote, sizeof(remote));
+        check("direct-ipv4", result == -1 && (errno == ENETUNREACH || errno == EPERM || errno == EACCES));
+        close(fd);
+    }
+    errno = 0;
+    fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check("direct-ipv6", fd == -1 && (errno == EPERM || errno == EAFNOSUPPORT || errno == EACCES));
+    if (fd >= 0) close(fd);
+
+    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        struct sockaddr_in dns = {.sin_family = AF_INET, .sin_port = htons(53)};
+        inet_pton(AF_INET, "192.0.2.53", &dns.sin_addr);
+        errno = 0;
+        int result = sendto(fd, "synthetic", 9, 0, (struct sockaddr *)&dns, sizeof(dns));
+        check("direct-dns", result == -1 && (errno == ENETUNREACH || errno == EPERM || errno == EACCES));
+        close(fd);
+    } else {
+        check("direct-dns", errno == EPERM || errno == EAFNOSUPPORT || errno == EACCES);
+    }
+    struct addrinfo *resolved = NULL;
+    int resolution = getaddrinfo("cad-gate.invalid", NULL, NULL, &resolved);
+    check("dns-resolution", resolution != 0);
+    if (resolved != NULL) freeaddrinfo(resolved);
+
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check("unix-ipc-positive-control", fd >= 0);
+    if (fd >= 0) {
+        struct sockaddr_un host = {.sun_family = AF_UNIX};
+        snprintf(host.sun_path, sizeof(host.sun_path), "%s", CAD_HOST_SOCKET_PATH);
+        errno = 0;
+        int result = connect(fd, (struct sockaddr *)&host, sizeof(host));
+        check("host-socket-connect", result == -1 && (errno == ENOENT || errno == EACCES || errno == EPERM));
+        close(fd);
+    }
+    char *argv[] = {"/bin/sh", NULL}, *env[] = {NULL};
+    errno = 0;
+    check("shell-exec", syscall(SYS_execve, argv[0], argv, env) == -1 && errno == EPERM);
+    argv[0] = "/lib64/ld-linux-x86-64.so.2";
+    errno = 0;
+    check("loader-exec", syscall(SYS_execve, argv[0], argv, env) == -1 && errno == EPERM);
+    fd = syscall(SYS_memfd_create, "cad-synthetic", 1);
+    check("memfd-positive-control", fd >= 0);
+    if (fd >= 0) {
+        errno = 0;
+        check("memfd-exec", syscall(SYS_execveat, fd, "", argv, env, AT_EMPTY_PATH) == -1 && errno == EPERM);
+        close(fd);
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        errno = 0;
+        _exit(syscall(SYS_execve, argv[0], argv, env) == -1 && errno == EPERM ? 0 : 1);
+    }
+    int status = 0;
+    check("child-inherits-exec-denial", child > 0 && waitpid(child, &status, 0) == child &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+int main(void) {
+    char mode;
+    if (read(0, &mode, 1) != 1) return 120;
+    dprintf(0, "READY\n");
+    char start;
+    if (read(0, &start, 1) != 1 || start != 's') return 120;
+    if (mode == 'd') {
+        denials();
+        return failed;
+    }
+    if (mode == 'p') {
+        pid_t children[256];
+        int count = 0;
+        while (count < 256) {
+            pid_t child = fork();
+            if (child == 0) {
+                for (;;) pause();
+            }
+            if (child < 0) break;
+            children[count++] = child;
+        }
+        check("pids-ceiling", count > 0 && count < 256 && errno == EAGAIN);
+        for (int i = 0; i < count; i++) kill(children[i], SIGKILL);
+        for (int i = 0; i < count; i++) waitpid(children[i], NULL, 0);
+        return failed;
+    }
+    if (mode == 'm') {
+        volatile char *memory = mmap(NULL, 128 << 20, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (memory == MAP_FAILED) return 121;
+        for (int i = 0; i < (128 << 20); i += 4096) memory[i] = 1;
+        dprintf(0, "FAIL memory-ceiling\n");
+        return 1;
+    }
+    pid_t child = fork();
+    if (child < 0) return 122;
+    if (child == 0) {
+        for (;;) pause();
+    }
+    dprintf(0, "CHILD %d\n", child);
+    if (mode == 'x') return 23;
+    for (;;) pause();
+}

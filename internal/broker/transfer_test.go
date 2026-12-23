@@ -19,6 +19,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/collect"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/fixture"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/hooks"
+	"github.com/ctrlaltdek/ctrlaltdek/internal/profile"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/source"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/store"
 	"github.com/ctrlaltdek/ctrlaltdek/internal/vault"
@@ -502,5 +503,578 @@ func TestReleaseFailureWithholdsResponse(t *testing.T) {
 				t.Fatalf("ledger and audit diverged: %+v", last)
 			}
 		})
+	}
+}
+
+type liveSourceItems struct {
+	desc  source.Descriptor
+	items []source.Item
+}
+
+func (l *liveSourceItems) Item(sourceID, itemID string) (source.Item, bool) {
+	if sourceID != l.desc.ID {
+		return source.Item{}, false
+	}
+	for _, it := range l.items {
+		if it.ID == itemID {
+			return it, true
+		}
+	}
+	return source.Item{}, false
+}
+
+func (l *liveSourceItems) Descriptor(id string) (source.Descriptor, bool) {
+	return l.desc, id == l.desc.ID
+}
+
+func (l *liveSourceItems) Snapshot() ([]source.Descriptor, []source.State, map[string][]source.Item) {
+	return []source.Descriptor{l.desc}, nil, map[string][]source.Item{l.desc.ID: slices.Clone(l.items)}
+}
+
+func liveTransferConfig(items *liveSourceItems) broker.Config {
+	operator := string(profile.LocalOperator)
+	scope := broker.TransferScope{
+		ID: "copilot-auto-consent", Operation: broker.ModelRequestOp,
+		Workspaces: []string{"live-workspace"}, Sources: []string{items.desc.ID},
+		Ceiling: source.Internal, TTL: time.Hour, MaxItems: 100, MaxFields: 2048,
+		Fields: []string{
+			"protocolVersion", "provider", "modelPolicy", "parameters", "parameters.maxOutputBytes",
+			"prompt", "responseFormat", "workspaceId", "sources", "sources.id", "sources.title", "sources.kind",
+			"items", "items.sourceId", "items.itemId", "items.kind", "items.title", "items.status",
+			"items.severity", "items.repo", "items.number", "items.ref", "count",
+		},
+	}
+	cfg := broker.Config{
+		Connections: []broker.Connection{{ID: "github-read", Provider: "github", Mode: broker.ModeReadOnly,
+			ReadOps: []string{"forge.prs"}, Targets: []string{"repo:fixture/live"}, Simulated: false}},
+		Org:   broker.OrgPolicy{Version: 1, Processors: map[string]source.Classification{"copilot-adapter-a": source.Internal}},
+		Hooks: hooks.NewRegistry(), Items: items, Persist: &memPolicy{}, Simulated: false,
+	}
+	cfg.Audit, _ = audit.Open(cfg.Persist)
+	cfg.LiveTransfer = &broker.LiveTransferConfig{
+		Installation: "live-installation", ControlClient: "trusted-control",
+		Provider: broker.CopilotProvider, ModelPolicy: broker.ModelPolicyAuto,
+		Processor: broker.LiveProcessorIdentity{
+			Registration: "copilot-adapter-a", Provider: broker.CopilotProvider, Host: "trusted-adapter-host",
+			Client: "copilot-sdk", Principal: "operator-account", Account: "copilot-account",
+			Workspace: "live-workspace", TrustProfile: "opaque-native-v1", HandlingPolicy: "no-retention",
+			Evidence: "operator-asserted",
+		},
+		Scope: scope,
+		Consent: broker.LiveTransferConsent{
+			ID: "consent-live-1", ApprovedBy: operator, Provider: broker.CopilotProvider,
+			ModelPolicy: broker.ModelPolicyAuto, Purpose: "synthetic broker contract test",
+			ApprovedAt: time.Now().UTC(), AllowUnknownDownstream: true, AcceptOpaqueNativeTraffic: true,
+		},
+		MaxOutputBytes: 4096, MaxReleases: 1,
+	}
+	return cfg
+}
+
+func newLiveBroker(t *testing.T, cfg broker.Config) *broker.Broker {
+	t.Helper()
+	log, err := audit.Open(cfg.Persist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Audit = log
+	b, err := broker.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func liveAudit(t *testing.T, cfg broker.Config) *audit.Log {
+	t.Helper()
+	log, err := audit.Open(cfg.Persist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return log
+}
+
+func liveItems() *liveSourceItems {
+	desc := source.Descriptor{ID: "live-issues", Title: "Live issues", Kind: source.KindForge,
+		Provider: "github", ConnectionID: "github-read", Classification: source.Internal, Simulated: false}
+	it := source.Item{ID: "issue-1", Kind: "pr", Title: "Review this change", Repo: "fixture/live",
+		Provenance: source.Provenance{Method: "http", Collector: "github-read"}}
+	it.Normalise(desc)
+	return &liveSourceItems{desc: desc, items: []source.Item{it}}
+}
+
+func TestCopilotAutoAcceptsDigitLedInstallation(t *testing.T) {
+	cfg := liveTransferConfig(liveItems())
+	cfg.LiveTransfer.Installation = "0123456789abcdef01234567"
+	b := newLiveBroker(t, cfg)
+	if _, ok := b.CopilotAutoTransfer(); !ok {
+		t.Fatal("valid installation ID rejected")
+	}
+}
+
+func TestCopilotAutoProjectionIsBrokerBoundAndDurablyAudited(t *testing.T) {
+	items := liveItems()
+	cfg := liveTransferConfig(items)
+	var hookDestination string
+	cfg.Hooks = hooks.NewRegistry()
+	cfg.Hooks.Add(hooks.Hook{ID: "copilot-guard", Operations: []string{"model.transfer"}, Required: true, Approved: true},
+		func(_ context.Context, req hooks.Request) (string, string) {
+			hookDestination = req.Destination
+			return hooks.Pass, ""
+		})
+	b := newLiveBroker(t, cfg)
+	adapter, ok := b.CopilotAutoTransfer()
+	if !ok {
+		t.Fatal("explicit trusted consent did not create the broker adapter handoff")
+	}
+	if got := b.TransferTo("copilot-auto-consent", nil).Response(t.Context(), "live-workspace", broker.ModelRequestOp, []byte("{}")); string(got) != denied {
+		t.Fatal("generic fixture transfer path exposed live consent")
+	}
+	if got := b.AgentProposals().FixtureRequests(nil, items, liveAudit(t, cfg)).Response(t.Context(), "live-workspace", broker.ModelRequestOp, []byte("{}")); string(got) != denied {
+		t.Fatal("fixture runner obtained live transfer authority")
+	}
+	called := false
+	const prompt = "Summarize the approved live issue."
+	if err := adapter.Release(t.Context(), prompt, func(req broker.CopilotAutoRequest) {
+		called = true
+		if req.ProtocolVersion != 1 || req.Provider != broker.CopilotProvider ||
+			req.ModelPolicy != broker.ModelPolicyAuto || req.Parameters.MaxOutputBytes != 4096 ||
+			req.WorkspaceID != "live-workspace" || req.Prompt != prompt || req.Count != 1 ||
+			len(req.Sources) != 1 || req.Sources[0].ID != items.desc.ID ||
+			len(req.Items) != 1 || req.Items[0].ItemID != "issue-1" {
+			t.Fatalf("unexpected broker projection: %+v", req)
+		}
+		raw, _ := json.Marshal(req)
+		r := liveAudit(t, cfg).List(1)[0]
+		if r.Kind != "model.transfer" || r.Simulated || r.Destination != broker.CopilotProvider ||
+			r.Decision != broker.ModelPolicyAuto || r.Outcome != "released" ||
+			r.Registration != "copilot-adapter-a" || r.GrantID != "copilot-auto-consent" ||
+			r.GrantDigest == "" || r.TransferState == "" || r.EffectiveDigest == "" ||
+			r.PayloadLength != len(raw) || r.PayloadDigest != fmt.Sprintf("%x", sha256.Sum256(raw)) ||
+			r.Classification != string(source.Internal) ||
+			!slices.Contains(r.Reasons, "unknown downstream explicitly accepted") ||
+			!slices.Contains(r.Reasons, "opaque provider traffic explicitly accepted") {
+			t.Fatalf("incomplete live transfer audit: %+v", r)
+		}
+		ledger, err := cfg.Persist.LoadPolicy("processor-grant")
+		history, _ := json.Marshal(liveAudit(t, cfg).List(10))
+		if err != nil || len(ledger) != 1 || bytes.Contains(history, []byte(prompt)) ||
+			bytes.Contains(ledger[0], []byte(prompt)) {
+			t.Fatal("live payload was not durably audited without storing plaintext")
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !called || hookDestination != broker.CopilotProvider || liveAudit(t, cfg).Verify() != nil {
+		t.Fatal("projection was not handed off after a valid audit commit")
+	}
+	if _, ok := b.CopilotAutoTransfer(); ok {
+		t.Fatal("single-release consent was not consumed")
+	}
+
+	reopened := newLiveBroker(t, cfg)
+	if _, ok := reopened.CopilotAutoTransfer(); ok {
+		t.Fatal("broker reinitialization reset the durable release limit")
+	}
+	fixtureCfg := setup(t).cfg
+	fixtureCfg.Persist = cfg.Persist
+	fixtureCfg.Audit = liveAudit(t, cfg)
+	if _, err := broker.New(fixtureCfg); !errors.Is(err, broker.ErrReadOnly) {
+		t.Fatalf("fixture profile loaded live transfer state: %v", err)
+	}
+}
+
+func TestCopilotAutoFailsClosedWithoutConsentOrOnPolicyDenial(t *testing.T) {
+	items := liveItems()
+	cfg := liveTransferConfig(items)
+	cfg.LiveTransfer = nil
+	cfg.Org.Processors = nil
+	b := newLiveBroker(t, cfg)
+	if _, ok := b.CopilotAutoTransfer(); ok {
+		t.Fatal("read-only profile acquired live transfer authority without trusted consent")
+	}
+	if err := b.GrantFixtureTransfer(liveTransferConfig(items).LiveTransfer.Scope); !errors.Is(err, broker.ErrTransferDenied) {
+		t.Fatalf("live read-only profile acquired fixture authority: %v", err)
+	}
+
+	cfg = liveTransferConfig(items)
+	cfg.Org.DenyOperations = []string{"model.transfer"}
+	b = newLiveBroker(t, cfg)
+	if _, ok := b.CopilotAutoTransfer(); ok {
+		t.Fatal("current organization deny was overridden by saved consent")
+	}
+	if len(liveAudit(t, cfg).List(10)) != 0 {
+		t.Fatal("denied policy created a transfer grant")
+	}
+}
+
+func TestLiveTrialDisabledWithoutMutatingExistingGrants(t *testing.T) {
+	cfg := liveTransferConfig(liveItems())
+	_ = newLiveBroker(t, cfg)
+	before, err := cfg.Persist.LoadPolicy("processor-grant")
+	if err != nil || len(before) != 1 {
+		t.Fatal("expected existing processor grant")
+	}
+	auditBefore := len(liveAudit(t, cfg).List(100))
+	const attempts = 8
+	results := make(chan error, attempts)
+	for i := 0; i < attempts; i++ {
+		go func(i int) {
+			local := cfg
+			trial := *cfg.LiveTransfer
+			trial.Scope = cfg.LiveTransfer.Scope
+			trial.Scope.ID = fmt.Sprintf("replacement-%d", i)
+			trial.LiveTrial = true
+			local.LiveTransfer = &trial
+			_, err := broker.New(local)
+			results <- err
+		}(i)
+	}
+	for i := 0; i < attempts; i++ {
+		if err := <-results; !errors.Is(err, broker.ErrReadOnly) {
+			t.Fatalf("disabled trial accepted: %v", err)
+		}
+	}
+	after, err := cfg.Persist.LoadPolicy("processor-grant")
+	if err != nil || len(after) != 1 || !bytes.Equal(before[0], after[0]) ||
+		len(liveAudit(t, cfg).List(100)) != auditBefore {
+		t.Fatal("rejected trial changed existing grant or audit state")
+	}
+}
+
+func TestCopilotAutoRequiresUnknownProcessorConsentAndCompleteProjection(t *testing.T) {
+	for name, change := range map[string]func(*broker.Config){
+		"unknown downstream": func(c *broker.Config) { c.LiveTransfer.Consent.AllowUnknownDownstream = false },
+		"opaque traffic":     func(c *broker.Config) { c.LiveTransfer.Consent.AcceptOpaqueNativeTraffic = false },
+		"provider mismatch":  func(c *broker.Config) { c.LiveTransfer.Consent.Provider = "other-provider" },
+		"policy mismatch":    func(c *broker.Config) { c.LiveTransfer.ModelPolicy = "fixed-model" },
+		"unknown identity":   func(c *broker.Config) { c.LiveTransfer.Processor.Evidence = "unknown" },
+		"trial entrypoint":   func(c *broker.Config) { c.LiveTransfer.LiveTrial = true },
+		"product limit":      func(c *broker.Config) { c.LiveTransfer.LiveTrial = false; c.LiveTransfer.MaxReleases = 10001 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := liveTransferConfig(liveItems())
+			change(&cfg)
+			if _, err := broker.New(cfg); !errors.Is(err, broker.ErrReadOnly) {
+				t.Fatalf("invalid trusted authority accepted: %v", err)
+			}
+		})
+	}
+
+	items := liveItems()
+	cfg := liveTransferConfig(items)
+	cfg.LiveTransfer.Scope.Fields = slices.DeleteFunc(cfg.LiveTransfer.Scope.Fields, func(field string) bool {
+		return field == "modelPolicy"
+	})
+	b := newLiveBroker(t, cfg)
+	adapter, ok := b.CopilotAutoTransfer()
+	if !ok {
+		t.Fatal("valid consent was not bound")
+	}
+	called := false
+	err := adapter.Release(t.Context(), "Summarize this.", func(broker.CopilotAutoRequest) { called = true })
+	if !errors.Is(err, broker.ErrTransferDenied) || called {
+		t.Fatalf("incomplete projection escaped scope: called=%v err=%v", called, err)
+	}
+	for _, r := range liveAudit(t, cfg).List(10) {
+		if r.Kind == "model.transfer" {
+			t.Fatal("denied projection acquired a release audit record")
+		}
+	}
+}
+
+func TestCopilotAutoRevocationAndIdentityChangesInvalidateConsent(t *testing.T) {
+	for _, change := range []string{"revoke", "registration", "account", "policy", "remove-config"} {
+		t.Run(change, func(t *testing.T) {
+			items := liveItems()
+			cfg := liveTransferConfig(items)
+			original := cfg
+			originalLive := *cfg.LiveTransfer
+			original.LiveTransfer = &originalLive
+			b := newLiveBroker(t, cfg)
+			if _, ok := b.CopilotAutoTransfer(); !ok {
+				t.Fatal("missing initial adapter handoff")
+			}
+			if change == "revoke" {
+				if err := b.RevokeProcessor(cfg.LiveTransfer.Scope.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				switch change {
+				case "registration":
+					cfg.LiveTransfer.Processor.Registration = "copilot-adapter-b"
+					cfg.Org.Processors = map[string]source.Classification{"copilot-adapter-b": source.Internal}
+				case "account":
+					cfg.LiveTransfer.Processor.Account = "different-account"
+				case "policy":
+					cfg.Org.Version++
+				case "remove-config":
+					cfg.LiveTransfer = nil
+					cfg.Org.Processors = nil
+				}
+			}
+			reopened := newLiveBroker(t, cfg)
+			if _, ok := reopened.CopilotAutoTransfer(); ok {
+				t.Fatal("revoked or changed identity/policy reused persisted consent")
+			}
+			if change == "revoke" {
+				found := false
+				for _, r := range liveAudit(t, cfg).List(10) {
+					if r.Kind == "processor.revoked" && r.GrantID == "copilot-auto-consent" && !r.Simulated {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("revocation was not durably audited")
+				}
+			} else {
+				found := false
+				for _, r := range liveAudit(t, cfg).List(10) {
+					if r.Kind == "processor.invalidated" && r.GrantID == "copilot-auto-consent" && !r.Simulated {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("identity or policy invalidation was not durably audited")
+				}
+				reverted := newLiveBroker(t, original)
+				if _, ok := reverted.CopilotAutoTransfer(); ok {
+					t.Fatal("restoring prior configuration revived invalidated consent")
+				}
+			}
+		})
+	}
+}
+
+func TestCopilotAutoConsentReductionInvalidatesBeforeFailingStartup(t *testing.T) {
+	items := liveItems()
+	cfg := liveTransferConfig(items)
+	originalLive := *cfg.LiveTransfer
+	b := newLiveBroker(t, cfg)
+	if _, ok := b.CopilotAutoTransfer(); !ok {
+		t.Fatal("missing initial adapter handoff")
+	}
+	cfg.LiveTransfer.Consent.AllowUnknownDownstream = false
+	cfg.Audit = liveAudit(t, cfg)
+	if _, err := broker.New(cfg); !errors.Is(err, broker.ErrReadOnly) {
+		t.Fatalf("reduced consent unexpectedly initialized a live profile: %v", err)
+	}
+	cfg.LiveTransfer = &originalLive
+	reopened := newLiveBroker(t, cfg)
+	if _, ok := reopened.CopilotAutoTransfer(); ok {
+		t.Fatal("restoring consent revived the grant after an invalid configuration")
+	}
+	found := false
+	for _, r := range liveAudit(t, cfg).List(10) {
+		if r.Kind == "processor.invalidated" && r.GrantID == "copilot-auto-consent" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("reduced consent did not durably invalidate the prior grant")
+	}
+}
+
+func TestCopilotAutoRequiresNamedOrgCeiling(t *testing.T) {
+	for _, ceiling := range []source.Classification{"", source.Public, "unknown"} {
+		t.Run(string(ceiling), func(t *testing.T) {
+			cfg := liveTransferConfig(liveItems())
+			cfg.Org.Processors = map[string]source.Classification{"other-registration": source.Restricted}
+			if ceiling != "" {
+				cfg.Org.Processors[cfg.LiveTransfer.Processor.Registration] = ceiling
+			}
+			if _, err := broker.New(cfg); !errors.Is(err, broker.ErrReadOnly) {
+				t.Fatalf("absent or insufficient named processor ceiling accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestCopilotAutoMinimalAndRestrictedPayloads(t *testing.T) {
+	for _, minimal := range []bool{true, false} {
+		t.Run(fmt.Sprint(minimal), func(t *testing.T) {
+			items := liveItems()
+			cfg := liveTransferConfig(items)
+			cfg.LiveTransfer.MaxReleases = 100
+			cfg.LiveTransfer.LiveTrial = false
+			if minimal {
+				cfg.LiveTransfer.Scope.Sources = nil
+			} else {
+				cfg.LiveTransfer.Scope.Ceiling = source.Restricted
+				cfg.Org.Processors[cfg.LiveTransfer.Processor.Registration] = source.Restricted
+				items.desc.Classification = source.Restricted
+				items.items[0].Normalise(items.desc)
+			}
+			b := newLiveBroker(t, cfg)
+			a, ok := b.CopilotAutoTransfer()
+			if !ok {
+				t.Fatal("missing authorized handoff")
+			}
+			if err := a.Release(t.Context(), "Synthetic request.", func(req broker.CopilotAutoRequest) {
+				if minimal && (len(req.Sources) != 0 || len(req.Items) != 0 || req.Count != 0) {
+					t.Fatal("zero-source consent disclosed source records")
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !minimal && liveAudit(t, cfg).List(1)[0].Classification != string(source.Restricted) {
+				t.Fatal("restricted disclosure not classified in audit")
+			}
+		})
+	}
+}
+
+func TestCopilotAutoRemovingOnlyTransferConfigInvalidatesSQLiteConsent(t *testing.T) {
+	s, err := store.Open(t.Context(), store.Config{Mode: store.Memory, Vault: vault.NewFixture(),
+		Profile: profile.Identity{Installation: "live-installation", Profile: "live-profile",
+			Mode: profile.Live, Operator: profile.LocalOperator}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg := liveTransferConfig(liveItems())
+	cfg.Persist = s
+	original := cfg.LiveTransfer
+	if _, ok := newLiveBroker(t, cfg).CopilotAutoTransfer(); !ok {
+		t.Fatal("missing initial authorized handoff")
+	}
+	cfg.LiveTransfer = nil
+	cfg.Audit = liveAudit(t, cfg)
+	if _, err := broker.New(cfg); !errors.Is(err, broker.ErrReadOnly) {
+		t.Fatalf("processor-only read-only configuration was not rejected: %v", err)
+	}
+	records := liveAudit(t, cfg).List(10)
+	found := false
+	for _, r := range records {
+		if r.Kind == "processor.invalidated" && r.GrantID == original.Scope.ID && !r.Simulated {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("rejected startup did not durably audit removed-config invalidation")
+	}
+	raws, err := s.LoadPolicy("processor-grant")
+	var state struct{ Revoked bool }
+	if err != nil || len(raws) != 1 || json.Unmarshal(raws[0], &state) != nil || !state.Revoked {
+		t.Fatal("rejected startup left its SQLite grant active")
+	}
+	cfg.LiveTransfer = original
+	if _, ok := newLiveBroker(t, cfg).CopilotAutoTransfer(); ok {
+		t.Fatal("restoring only LiveTransfer revived invalidated consent")
+	}
+}
+
+func TestCopilotAutoSQLiteSupersessionRollbackAndReleaseLedger(t *testing.T) {
+	storage := store.Config{Mode: store.Memory, Vault: vault.NewFixture(),
+		Profile: profile.Identity{Installation: "live-installation", Profile: "live-profile",
+			Mode: profile.Live, Operator: profile.LocalOperator}}
+	s, err := store.Open(t.Context(), storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	open := func(cfg *broker.Config) *store.Store {
+		t.Helper()
+		cfg.Persist = s
+		cfg.Audit = liveAudit(t, *cfg)
+		return s
+	}
+	cfg := liveTransferConfig(liveItems())
+	original := *cfg.LiveTransfer
+	open(&cfg)
+	newLiveBroker(t, cfg)
+	cfg.LiveTransfer.Scope.ID = "replacement-scope"
+	cfg.LiveTransfer.Consent.ID = "replacement-consent"
+	s = open(&cfg)
+	b := newLiveBroker(t, cfg)
+	a, ok := b.CopilotAutoTransfer()
+	if !ok {
+		t.Fatal("fresh replacement consent rejected")
+	}
+	if err := a.Release(t.Context(), "Synthetic replacement request.", func(broker.CopilotAutoRequest) {}); err != nil {
+		t.Fatal(err)
+	}
+	s = open(&cfg)
+	if _, ok := newLiveBroker(t, cfg).CopilotAutoTransfer(); ok {
+		t.Fatal("broker/audit reinitialization against in-memory SQLite reset release debit")
+	}
+	cfg.LiveTransfer = &original
+	if _, ok := newLiveBroker(t, cfg).CopilotAutoTransfer(); ok {
+		t.Fatal("new consent and scope IDs allowed rollback revival")
+	}
+	states, err := s.LoadPolicy("processor-grant")
+	if err != nil || len(states) != 2 {
+		t.Fatalf("expected both durable grants: %v, count %d", err, len(states))
+	}
+	for _, raw := range states {
+		var state struct{ Revoked bool }
+		if json.Unmarshal(raw, &state) != nil || !state.Revoked {
+			t.Fatal("superseded grant remained active in SQLite")
+		}
+	}
+	s = open(&cfg)
+	if _, ok := newLiveBroker(t, cfg).CopilotAutoTransfer(); ok {
+		t.Fatal("broker reinitialization against in-memory SQLite revived invalidated original grant")
+	}
+}
+func TestCopilotAutoHonorsLiveClassificationAndRequiredHooks(t *testing.T) {
+	for _, mode := range []string{"classification", "hook"} {
+		t.Run(mode, func(t *testing.T) {
+			items := liveItems()
+			cfg := liveTransferConfig(items)
+			if mode == "classification" {
+				items.desc.Classification = source.Restricted
+				items.items[0].Normalise(items.desc)
+				cfg.LiveTransfer.Scope.Ceiling = source.Internal
+				if _, err := broker.New(cfg); !errors.Is(err, broker.ErrReadOnly) {
+					t.Fatalf("restricted source exceeded the configured ceiling: %v", err)
+				}
+				return
+			} else {
+				cfg.Org.RequireHooks = map[string][]string{"model.transfer": {"live-transfer-check"}}
+			}
+			b := newLiveBroker(t, cfg)
+			adapter, ok := b.CopilotAutoTransfer()
+			if !ok {
+				t.Fatal("missing trusted adapter handoff")
+			}
+			called := false
+			err := adapter.Release(t.Context(), "Summarize approved data.", func(broker.CopilotAutoRequest) { called = true })
+			if !errors.Is(err, broker.ErrTransferDenied) || called {
+				t.Fatalf("denied transfer escaped: called=%v err=%v", called, err)
+			}
+			for _, r := range liveAudit(t, cfg).List(10) {
+				if r.Kind == "model.transfer" {
+					t.Fatal("denied transfer created release evidence")
+				}
+			}
+		})
+	}
+}
+
+func TestCopilotAutoWithholdsProjectionWhenAuditCommitFails(t *testing.T) {
+	items := liveItems()
+	cfg := liveTransferConfig(items)
+	b := newLiveBroker(t, cfg)
+	adapter, ok := b.CopilotAutoTransfer()
+	if !ok {
+		t.Fatal("missing adapter handoff")
+	}
+	policy := cfg.Persist.(*memPolicy)
+	policy.fail = func(r audit.Record) error {
+		if r.Kind == "model.transfer" {
+			return errUnavailable
+		}
+		return nil
+	}
+	called := false
+	err := adapter.Release(t.Context(), "Synthetic prompt.", func(broker.CopilotAutoRequest) { called = true })
+	if !errors.Is(err, broker.ErrTransferDenied) || called {
+		t.Fatalf("uncommitted transfer escaped: called=%v err=%v", called, err)
+	}
+	for _, r := range liveAudit(t, cfg).List(10) {
+		if r.Kind == "model.transfer" {
+			t.Fatal("failed commit produced transfer evidence")
+		}
 	}
 }

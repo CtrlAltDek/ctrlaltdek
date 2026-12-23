@@ -179,6 +179,21 @@ func TestExpiredRequestAllowsUnknownButNotLateResult(t *testing.T) {
 	}
 }
 
+func TestNetworkDiagnosticResponseCodes(t *testing.T) {
+	req := testRequest(time.Now())
+	for _, code := range []string{"session_network_no_resolve", "session_network_no_connect", "session_network_no_tunnel", "session_network_tunnel"} {
+		response := withError(testResponse(req, OutcomeFailed), code)
+		wire, err := EncodeResponse(req, response)
+		if err != nil {
+			t.Fatalf("encode %s: %v", code, err)
+		}
+		decoded, err := DecodeResponse(wire, req)
+		if err != nil || decoded.ErrorCode != code {
+			t.Fatalf("decode %s: %v", code, err)
+		}
+	}
+}
+
 func withResult(resp Response, result string) Response {
 	resp.ResultJSON = result
 	return resp

@@ -13,7 +13,7 @@ import (
 const (
 	sessionCookie  = "cad_session"
 	sessionIdle    = 12 * time.Hour
-	pairingTTL     = 15 * time.Minute
+	pairingTTL     = 24 * time.Hour
 	maxPairFailure = 20
 )
 

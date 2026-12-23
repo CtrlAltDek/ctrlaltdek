@@ -73,16 +73,21 @@ const (
 
 // Store is the encrypted persistence layer.
 type Store struct {
-	mu          sync.Mutex
-	installID   string
-	runtime     *sql.DB
-	policy      *sql.DB
-	policyFault error
-	keys        map[string]*crypt.Key
-	unlock      func()
-	profile     profile.Identity
-	Dir         string
-	Mode        Mode
+	brokerAuthority sync.RWMutex
+	mu              sync.Mutex
+	installID       string
+	runtime         *sql.DB
+	policy          *sql.DB
+	policyFault     error
+	viewFault       error
+	viewHeads       map[viewKey]viewHead
+	viewSequence    int64
+	viewDataVersion int64
+	keys            map[string]*crypt.Key
+	unlock          func()
+	profile         profile.Identity
+	Dir             string
+	Mode            Mode
 }
 
 // installMeta is the store's own record of which profile it belongs to. Its
@@ -139,6 +144,13 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 		s.unlock = unlock
 		s.Dir = dir
+		if _, err := os.Lstat(filepath.Join(dir, keyRestoreMarker)); err == nil {
+			unlock()
+			return nil, ErrRootKeyRestoreUncertain
+		} else if !errors.Is(err, os.ErrNotExist) {
+			unlock()
+			return nil, err
+		}
 		meta, isNew, err := loadOrCreateMeta(dir, cfg.Profile)
 		if err != nil {
 			unlock()
@@ -185,7 +197,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 }
 
 // storeFiles are every file the store creates or SQLite may create beside it.
-var storeFiles = []string{"install.json", "broker.lock", "runtime.db", "runtime.db-wal", "runtime.db-shm", "runtime.db-journal", "policy.db", "policy.db-wal", "policy.db-shm", "policy.db-journal"}
+var storeFiles = []string{"install.json", "broker.lock", keyRestoreMarker, "runtime.db", "runtime.db-wal", "runtime.db-shm", "runtime.db-journal", "policy.db", "policy.db-wal", "policy.db-shm", "policy.db-journal"}
 
 // ensureFilesPrivate verifies existing store files before use (see privfs).
 func ensureFilesPrivate(dir string) error {
@@ -228,11 +240,7 @@ func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*cr
 	var wrapped []byte
 	err := db.QueryRow(`SELECT wrapped FROM keys WHERE partition = ?`, partition).Scan(&wrapped)
 	if err == nil {
-		k, err := root.Unwrap(wrapped, s.installID, partition)
-		if err != nil {
-			return nil, fmt.Errorf("store: cannot unwrap %s key (wrong root key or tampered data)", partition)
-		}
-		return k, nil
+		return unwrapPartitionKey(root, s.installID, partition, wrapped)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -247,6 +255,14 @@ func (s *Store) partitionKey(db *sql.DB, root *crypt.Key, partition string) (*cr
 	}
 	_, err = db.Exec(`INSERT INTO keys(partition, key_id, wrapped, created_at) VALUES(?,?,?,?)`, partition, k.IDHex(), w, time.Now().UTC().Format(time.RFC3339))
 	return k, err
+}
+
+func unwrapPartitionKey(root *crypt.Key, installID, partition string, wrapped []byte) (*crypt.Key, error) {
+	k, err := root.Unwrap(wrapped, installID, partition)
+	if err != nil {
+		return nil, fmt.Errorf("store: cannot unwrap %s key (wrong root key or tampered data)", partition)
+	}
+	return k, nil
 }
 
 func loadOrCreateMeta(dir string, id profile.Identity) (installMeta, bool, error) {
@@ -315,6 +331,10 @@ func (s *Store) InstallID() string { return s.installID }
 // Profile returns the identity this store belongs to.
 func (s *Store) Profile() profile.Identity { return s.profile }
 
+// BrokerAuthorityLock serializes trusted dispatch and revocation across
+// brokers sharing this store, including transparent store decorators.
+func (s *Store) BrokerAuthorityLock() *sync.RWMutex { return &s.brokerAuthority }
+
 // Close releases resources.
 func (s *Store) Close() error {
 	var errs []error
@@ -353,39 +373,14 @@ func (s *Store) open(part string, blob []byte, v any, aad ...string) error {
 func (s *Store) AppendViewRevision(r view.Revision) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var seq int64
-	if err := s.runtime.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM view_revisions`).Scan(&seq); err != nil {
-		return err
-	}
-	blob, err := s.seal(partViews, r, "view_revisions", strconv.FormatInt(seq, 10), "1")
-	if err != nil {
-		return err
-	}
-	_, err = s.runtime.Exec(`INSERT INTO view_revisions(seq, blob) VALUES(?,?)`, seq, blob)
-	return err
+	return s.appendIndexedViewRevisionLocked(r)
 }
 
 // LoadViewRevisions implements view.Store.
 func (s *Store) LoadViewRevisions() ([]view.Revision, error) {
-	rows, err := s.runtime.Query(`SELECT seq, blob FROM view_revisions ORDER BY seq`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []view.Revision
-	for rows.Next() {
-		var seq int64
-		var blob []byte
-		if err := rows.Scan(&seq, &blob); err != nil {
-			return nil, err
-		}
-		var r view.Revision
-		if err := s.open(partViews, blob, &r, "view_revisions", strconv.FormatInt(seq, 10), "1"); err != nil {
-			return nil, fmt.Errorf("view revision %d: %w", seq, err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadIndexedViewHistoryLocked()
 }
 
 // PutObservations stores an encrypted snapshot for one source.
@@ -396,6 +391,13 @@ func (s *Store) PutObservations(sourceID string, snapshot any) error {
 		return err
 	}
 	_, err = s.runtime.Exec(`INSERT INTO observations(key, blob) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET blob=excluded.blob`, key, blob)
+	return err
+}
+
+// DeleteObservations removes the cached snapshot of one source.
+func (s *Store) DeleteObservations(sourceID string) error {
+	key := s.keys[partObs].Blind("obs", sourceID)
+	_, err := s.runtime.Exec(`DELETE FROM observations WHERE key=?`, key)
 	return err
 }
 

@@ -1,0 +1,75 @@
+#!/usr/bin/env bpftrace
+/*
+ * Root-run, observation-only evidence for the experimental Apex adapter.
+ * Usage: bpftrace apex-runtime-trace.bt /opt/ctrlaltdek/
+ * Only numeric identities and fixed event labels are printed: no argv,
+ * environment values, request text, credentials or unrelated process data.
+ * File-map proves a successful file-backed mmap, not the file's identity.
+ * This script does not inspect environment memory or enforce containment.
+ */
+
+BEGIN
+{
+  printf("TRACE_READY\n");
+}
+
+tracepoint:sched:sched_process_exec
+/@tracked[pid] || strcontains(str(args->filename), str($1))/
+{
+  @tracked[pid] = 1;
+  printf("exec-success time=%llu pid=%d uid=%d cgroup=%llu\n", nsecs, pid, uid, cgroup);
+}
+
+tracepoint:syscalls:sys_exit_execve,
+tracepoint:syscalls:sys_exit_execveat
+/@tracked[pid] && args->ret < 0/
+{
+  printf("exec-failed time=%llu pid=%d errno=%d cgroup=%llu\n",
+         nsecs, pid, -args->ret, cgroup);
+}
+
+tracepoint:sched:sched_process_fork
+/@tracked[pid]/
+{
+  @tracked[args->child_pid] = 1;
+  printf("fork time=%llu parent=%d child=%d cgroup=%llu\n",
+         nsecs, args->parent_pid, args->child_pid, cgroup);
+}
+
+tracepoint:syscalls:sys_enter_mmap
+/@tracked[pid] && args->fd >= 0 && !(args->flags & 32)/
+{
+  @mapping[tid] = 1;
+  @mapfd[tid] = args->fd;
+  @mapprot[tid] = args->prot;
+}
+
+tracepoint:syscalls:sys_exit_mmap
+/@mapping[tid]/
+{
+  if (args->ret >= 0) {
+    printf("file-map time=%llu pid=%d fd=%d prot=%d cgroup=%llu\n",
+           nsecs, pid, @mapfd[tid], @mapprot[tid], cgroup);
+  } else {
+    printf("file-map-failed time=%llu pid=%d cgroup=%llu\n", nsecs, pid, cgroup);
+  }
+  delete(@mapping[tid]);
+  delete(@mapfd[tid]);
+  delete(@mapprot[tid]);
+}
+
+tracepoint:sched:sched_process_exit
+/@tracked[pid] && pid == tid/
+{
+  printf("exit time=%llu pid=%d cgroup=%llu\n", nsecs, pid, cgroup);
+  delete(@tracked[pid]);
+}
+
+END
+{
+  clear(@tracked);
+  clear(@mapping);
+  clear(@mapfd);
+  clear(@mapprot);
+  printf("TRACE_STOPPED\n");
+}
