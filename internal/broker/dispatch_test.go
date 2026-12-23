@@ -151,7 +151,7 @@ func TestDispatchCommitFailures(t *testing.T) {
 			if got, _ := e.b.Action(a.ID); (tc.committed || tc.effects != 0) && got.State != broker.StateUnknown {
 				t.Fatalf("uncertain state: %s", got.State)
 			}
-			if _, err := e.b.SetConnectionMode("discord-fixture", broker.ModeReadWrite); !errors.Is(err, wantErr) {
+			if _, err := e.b.SetConnectionMode("discord-fixture", broker.ModeWriteOnly); !errors.Is(err, wantErr) {
 				t.Fatalf("failed store remained usable: %v", err)
 			}
 			e.cfg.Persist = s

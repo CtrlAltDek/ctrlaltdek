@@ -59,6 +59,41 @@ func TestAgentCannotSaveOrInheritConsent(t *testing.T) {
 	check(t, e.publish(t, "fx-releases", "same"), broker.StateSucceeded)
 }
 
+func TestConnectionModeCannotExceedRegisteredOperations(t *testing.T) {
+	e := setup(t)
+	cfg := e.cfg
+	cfg.Connections = []broker.Connection{{
+		ID: "http-read", Provider: "http", Title: "HTTP read", Mode: broker.ModeReadOnly,
+		ReadOps: []string{"http.get"}, Simulated: true,
+	}}
+	badCfg := cfg
+	badCfg.Connections = slices.Clone(cfg.Connections)
+	badCfg.Connections[0].Mode = broker.ModeReadWrite
+	if _, err := broker.New(badCfg); err == nil {
+		t.Fatal("initial mode exceeded registered operations")
+	}
+	b, err := broker.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{broker.ModeWriteOnly, broker.ModeReadWrite} {
+		if _, err := b.SetConnectionMode("http-read", mode); err == nil {
+			t.Fatalf("read-only connector accepted %q", mode)
+		}
+	}
+	current := b.Connections()
+	if len(current) != 1 || current[0].Mode != broker.ModeReadOnly {
+		t.Fatal("refused mode change modified the connection")
+	}
+	if _, err := b.SetConnectionMode("http-read", broker.ModeDisabled); err != nil {
+		t.Fatalf("could not disable connection: %v", err)
+	}
+	e.pol.PutPolicy("connection-mode", "http-read", map[string]string{"ID": "http-read", "Mode": broker.ModeWriteOnly})
+	if _, err := broker.New(cfg); err == nil {
+		t.Fatal("persisted mode exceeded registered operations")
+	}
+}
+
 func TestReviewProposalCannotUseOperatorExactGrant(t *testing.T) {
 	e := setup(t)
 	a := e.approve(t, "fixture-org/evaxis", 7)
