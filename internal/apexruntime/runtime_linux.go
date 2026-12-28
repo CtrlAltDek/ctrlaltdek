@@ -20,7 +20,7 @@ import (
 	"github.com/ctrlaltdek/ctrlaltdek/internal/schema"
 )
 
-var ErrDisabled = errors.New("Apex provider runtime is disabled pending independent verification")
+var ErrDisabled = errors.New("the Apex provider runtime is disabled pending independent verification")
 
 const verifiedApexLive = runtime.GOARCH == "amd64"
 

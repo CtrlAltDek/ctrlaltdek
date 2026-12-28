@@ -24,7 +24,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          # Preserve the existing check name while pinning the last known
+          # working macOS image after repeated pre-execution cancellations.
+          - os: macos-latest
+            runner: macos-26
+    runs-on: ${{ matrix.runner || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,7 +86,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -94,9 +98,26 @@ jobs:
         run: go vet ./...
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: web unit tests
+        run: node --test web/test/*.test.mjs
+
+  security:
+    name: dependency and secret scans
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: setup
+        with:
+          go-version: ${{ env.GO_VERSION }}
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: gitleaks
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' }}
         run: |
           set +e
           go run github.com/zricethezav/gitleaks/v8@v8.30.1 git . --no-banner --redact --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"
@@ -106,8 +127,6 @@ jobs:
             jq -r '.[] | "\(.RuleID) \(.File):\(.StartLine) commit \(.Commit)"' "$RUNNER_TEMP/gitleaks.json"
           fi
           exit "$status"
-      - name: web unit tests
-        run: node --test web/test/*.test.mjs
 
   reproducible:
     runs-on: ubuntu-latest

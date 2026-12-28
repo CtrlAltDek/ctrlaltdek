@@ -124,8 +124,17 @@ func TestRootKeyBackupRoundTripAndRefusals(t *testing.T) {
 	if bytes.Contains(raw, keyBytes) || bytes.Contains(raw, []byte("must-not-leak")) {
 		t.Fatal("backup contains plaintext key or unrelated secret")
 	}
-	if fi, err := os.Stat(file); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("backup mode/info: %v, %v", fi, err)
+	fi, err := os.Lstat(file)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("backup file/info: %v, %v", fi, err)
+	}
+	// Windows' POSIX mode bits do not describe its file access control.
+	// Keep the exact Unix mode assertion and verify platform privacy on both.
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode: %o", fi.Mode().Perm())
+	}
+	if err := privfs.EnsurePrivateFile(file); err != nil {
+		t.Fatalf("backup not private: %v", err)
 	}
 
 	dst := vault.NewFixture()

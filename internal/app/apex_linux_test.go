@@ -415,6 +415,7 @@ func TestApexAppEntryPointIsDisabledAndRequiresTrustedBinding(t *testing.T) {
 		t.Fatal("zero trusted launch was accepted")
 	}
 	var decoded TrustedApexLaunch
+	//lint:ignore SA9005 Deliberate negative test: untrusted JSON cannot populate the private launch fields.
 	if err := json.Unmarshal([]byte(`{"lifecycle":{},"credentials":{},"proxy":{}}`), &decoded); err != nil {
 		t.Fatal(err)
 	}

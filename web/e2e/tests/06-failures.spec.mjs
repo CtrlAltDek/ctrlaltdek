@@ -1,4 +1,4 @@
-import { test, expect, openApp, ask, inboxCard, recent, labSet, effects } from "./helpers.mjs";
+import { test, expect, openApp, ask, inboxCard, recent, labSet, effects, apiCsrf } from "./helpers.mjs";
 
 const posts = (page) => effects(page, "message.publish → fx-releases").then((e) => e.length);
 
@@ -6,7 +6,7 @@ test.describe("failure modes fail closed and are explained", () => {
   test("missing credential blocks execution; recheck succeeds once restored", async ({ page }) => {
     await openApp(page);
     await labSet(page, "lab-vault", "missing");
-    await expect(page.locator("#vault-line .warn")).toContainText("fixture-simulated vault missing");
+    await expect(page.locator("#vault-line .warn")).toContainText("Provider credential custody: fixture-simulated · missing (simulated)");
     const before = await posts(page);
     await ask(page, "Draft a Discord release update");
     const c = inboxCard(page, "Post message to channel");
@@ -62,24 +62,55 @@ test.describe("failure modes fail closed and are explained", () => {
     await expect(recent(page).first()).toContainText("Failed");
   });
 
-  test("connection capability is enforced: disabled and read-only connections cannot publish", async ({ page }) => {
+  test("write-only Discord exposes only supported modes and disabled cannot publish", async ({ page, baseURL }) => {
     await openApp(page);
     const conn = page.locator("#panel-connections .card", { hasText: "Discord (fixture)" });
-    for (const [mode, reason] of [
-      ["disabled", "Connection Discord (fixture) is disabled."],
-      ["read-only", "Connection Discord (fixture) is read-only; it cannot perform write operations."],
-    ]) {
-      await page.getByRole("tab", { name: "Connections" }).click();
-      await conn.getByLabel("Capability").selectOption(mode);
-      await expect(page.locator("#toast")).toContainText(`Discord (fixture): ${mode}`);
-      await ask(page, "Draft a Discord release update");
-      await page.getByRole("tab", { name: /^Inbox/ }).click();
-      await expect(page.locator("#inbox-count")).toHaveText("0");
-      await expect(recent(page).first()).toContainText("Denied");
-      await expect(recent(page).first()).toContainText(reason);
-    }
     await page.getByRole("tab", { name: "Connections" }).click();
-    await conn.getByLabel("Capability").selectOption("write-only");
+    const capability = conn.getByLabel("Capability");
+    await expect(capability.locator("option")).toHaveText(["disabled", "write-only"]);
+    await expect(capability).toHaveValue("write-only");
+
+    // A direct authenticated request cannot expand the registered capabilities.
+    const rejected = await page.request.post("/v1/admin/connections/discord-fixture/mode", {
+      data: { mode: "read-only" },
+      headers: { Origin: baseURL, "X-CAD-CSRF": await apiCsrf(page) },
+    });
+    expect(rejected.status()).toBe(422);
+    const snapshot = await (await page.request.get("/v1/read/snapshot?workspace=personal")).json();
+    expect(snapshot.connections.find((c) => c.id === "discord-fixture").mode).toBe("write-only");
+
+    const before = await posts(page);
+    await capability.selectOption("disabled");
+    await expect(page.locator("#toast")).toContainText("Discord (fixture): disabled");
+    await ask(page, "Draft a Discord release update");
+    await page.getByRole("tab", { name: /^Inbox/ }).click();
+    await expect(page.locator("#inbox-count")).toHaveText("0");
+    await expect(recent(page).first()).toContainText("Denied");
+    await expect(recent(page).first()).toContainText("Connection Discord (fixture) is disabled.");
+    expect(await posts(page)).toBe(before);
+
+    await page.getByRole("tab", { name: "Connections" }).click();
+    await capability.selectOption("write-only");
     await expect(page.locator("#toast")).toContainText("Discord (fixture): write-only");
+  });
+
+  test("read-only GitHub cannot approve a pull request", async ({ page }) => {
+    await openApp(page);
+    const conn = page.locator("#panel-connections .card", { hasText: "GitHub (fixture)" });
+    const capability = conn.getByLabel("Capability");
+    const before = (await effects(page, "review.approve")).length;
+    await page.getByRole("tab", { name: "Connections" }).click();
+    await capability.selectOption("read-only");
+    await expect(page.locator("#toast")).toContainText("GitHub (fixture): read-only");
+    await ask(page, "Approve PR #7");
+    await page.getByRole("tab", { name: /^Inbox/ }).click();
+    await expect(page.locator("#inbox-count")).toHaveText("0");
+    await expect(recent(page).first()).toContainText("Denied");
+    await expect(recent(page).first()).toContainText("Connection GitHub (fixture) is read-only; it cannot perform write operations.");
+    expect(await effects(page, "review.approve")).toHaveLength(before);
+
+    await page.getByRole("tab", { name: "Connections" }).click();
+    await capability.selectOption("read-write");
+    await expect(page.locator("#toast")).toContainText("GitHub (fixture): read-write");
   });
 });
