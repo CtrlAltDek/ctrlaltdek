@@ -105,6 +105,41 @@ and again, at first attempt, in the
 The corrected suite passed under both Windows parents above. None of these
 results is an independent security review.
 
+## 28 December 2026 — CI remediation
+
+The [23 December main run](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/51394638954)
+failed staticcheck, eight Windows recovery tests and three desktop browser tests.
+The Windows errors reported an invalid SQLite URI authority (`C:`) during
+read-only authentication of the existing store. This was a recovery
+availability defect; the operation refused rather than accepting an
+unauthenticated root key. The remediation converts an absolute Windows drive
+path to the SQLite URI path form `/C:/...`, retaining escaped filename
+characters and `mode=ro` ([SQLite URI rules](https://sqlite.org/uri.html)).
+New fixture regressions check successful reads, refused writes and refusal to
+create a missing database. The existing profile lock, private-file checks,
+wrapped-key authentication and no-overwrite recovery requirements are unchanged.
+
+The browser assertions now distinguish provider credential custody, storage
+encryption and disabled live effects. The write-only Discord fixture no
+longer offers read-only mode: the test checks both the restricted UI and the
+broker refusing a direct authenticated request for that unsupported mode.
+A separate read-only GitHub fixture test checks denied approval and unchanged
+simulated provider effects. The disabled Discord publish test also requires
+zero new simulated effects. No provider access or real credential was used.
+
+Staticcheck error string corrections preserve the original conditions, and the
+deliberate private-struct JSON negative test has a single explained SA9005
+annotation; the test still rejects any request-derived launch authority.
+Dependency and redacted history-secret scans run in an independent job, and
+the latter runs even if the dependency scan fails, provided checkout and Go
+setup succeeded. Neither scan is allowed to fail silently.
+
+Local evidence: 36 browser-library unit tests, JavaScript syntax, YAML parsing
+and diff checks passed. Go 1.27.5 and Docker were unavailable in the local
+workspace; the hosted Linux/macOS/Windows, staticcheck, scanner, reproducibility,
+native vault containers and Playwright results must be reviewed before merge.
+This change does not establish new live capability or platform qualification.
+
 ## Personal hosted evidence
 
 **Operator-reported, not independently replicated, and not broker or remote

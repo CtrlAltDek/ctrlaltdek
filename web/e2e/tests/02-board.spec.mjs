@@ -16,7 +16,9 @@ test.describe("board", () => {
     await expect(column(page, "CI checks").locator(".st-failing").first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "Needs you" })).toBeVisible();
     await expect(page.locator(".trusted-note")).toContainText("Agents and views cannot change this panel");
-    await expect(page.locator("#vault-line")).toContainText("Credentials: fixture-simulated vault available (simulated)");
+    await expect(page.locator("#vault-line")).toContainText("Provider credential custody: fixture-simulated · available (simulated)");
+    await expect(page.locator("#vault-line")).toContainText("Storage encryption: fixture-simulated available · memory");
+    await expect(page.locator("#vault-line")).toContainText("Live operations: disabled");
     await expect(page.locator("#sources")).toContainText("Threat model");
     await expect(page.locator("#stat-sources")).toContainText("sources live");
   });

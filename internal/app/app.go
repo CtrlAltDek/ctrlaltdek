@@ -201,11 +201,11 @@ func (cfg *Config) resolve() error {
 		return errors.New("disk storage needs a runtime directory")
 	}
 	if cfg.ApexTrial != nil && cfg.ApexTrialSetup != nil {
-		return errors.New("Apex trial configuration and setup are mutually exclusive")
+		return errors.New("the Apex trial configuration and setup are mutually exclusive")
 	}
 	if (cfg.ApexTrial != nil || cfg.ApexTrialSetup != nil) && (cfg.Mode != profile.Live || cfg.Store != store.Disk ||
 		cfg.StorageVault != "os" || cfg.ApexTrial != nil && !cfg.ApexTrial.Transfer.LiveTrial && !cfg.ApexTrial.Transfer.UserRequested) {
-		return errors.New("Apex trial requires a persistent live profile with OS key custody")
+		return errors.New("the Apex trial requires a persistent live profile with OS key custody")
 	}
 	return nil
 }
@@ -276,13 +276,13 @@ func (a *App) wire(ctx context.Context) error {
 	if a.Cfg.ApexTrialSetup != nil {
 		trial, err := a.Cfg.ApexTrialSetup(ctx, a.Profile, a.Store, a.Audit)
 		if err != nil {
-			return fmt.Errorf("Apex trial setup: %w", err)
+			return fmt.Errorf("set up Apex trial: %w", err)
 		}
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("Apex trial setup: %w", err)
+			return fmt.Errorf("set up Apex trial: %w", err)
 		}
 		if trial == nil || !trial.Transfer.LiveTrial && !trial.Transfer.UserRequested {
-			return errors.New("Apex trial setup returned invalid trial configuration")
+			return errors.New("the Apex trial setup returned invalid trial configuration")
 		}
 		a.Cfg.ApexTrial, a.Cfg.ApexTrialSetup = trial, nil
 	}
@@ -329,7 +329,7 @@ func (a *App) wire(ctx context.Context) error {
 		}
 		if trialSource {
 			if _, exists := a.Sched.Descriptor(ApexSyntheticSourceID); exists {
-				return errors.New("Apex synthetic trial source ID is already registered")
+				return errors.New("the Apex synthetic trial source ID is already registered")
 			}
 			a.Sched.Register(source.Descriptor{ID: ApexSyntheticSourceID, Title: "Synthetic trial (local, empty)",
 				Kind: source.KindStatus, Provider: "synthetic-trial", ConnectionID: ApexSyntheticSourceID,
@@ -422,7 +422,7 @@ func (a *App) seedApexSyntheticView() error {
 		return err
 	}
 	if len(history) == 0 || history[len(history)-1].Revision != 1 || history[len(history)-1].Actor != apexSyntheticActor {
-		return errors.New("Apex synthetic trial view ID is already in use")
+		return errors.New("the Apex synthetic trial view ID is already in use")
 	}
 	return nil
 }

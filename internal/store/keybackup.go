@@ -315,6 +315,10 @@ func clearRestoreMarker(marker, profileDir string) error {
 }
 
 func validateRootKeyAgainstStore(ctx context.Context, dir string, id profile.Identity, raw []byte) error {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	root, err := crypt.KeyFromBytes(raw)
 	if err != nil {
 		return ErrKeyBackupInvalid
@@ -406,8 +410,14 @@ func verifyStoreFilesPrivate(dir string) error {
 }
 
 func readOnlySQLiteDSN(path string) string {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	return u.String() + "?mode=ro"
+	uriPath := filepath.ToSlash(path)
+	// SQLite treats /C:/... as a Windows drive path. Without the leading
+	// slash, net/url serialises C:/... as the (invalid) authority C:.
+	if volume := filepath.VolumeName(path); len(volume) == 2 && volume[1] == ':' {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
+	return u.String()
 }
 
 func lockRecoveryProfile(ctx context.Context, id profile.Identity, dir string) (func(), error) {

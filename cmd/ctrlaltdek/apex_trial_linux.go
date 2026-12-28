@@ -127,7 +127,7 @@ func newApexTrialStartup(path string) (*apexTrialStartup, error) {
 
 func validateApexTrialCurrent(raw []byte, digest [32]byte, now time.Time) error {
 	if sha256.Sum256(raw) != digest {
-		return errors.New("Apex trial configuration changed")
+		return errors.New("the Apex trial configuration changed")
 	}
 	_, err := decodeApexTrialFile(raw, now)
 	return err
@@ -154,14 +154,14 @@ type apexTrialLifecycle struct {
 
 func (l apexTrialLifecycle) RunWithSupervisor(ctx context.Context, action func(context.Context, *net.UnixConn) error) error {
 	if ctx == nil || ctx.Err() != nil || l.lifecycle == nil || l.validate == nil || action == nil {
-		return errors.New("Apex trial lifecycle unavailable")
+		return errors.New("the Apex trial lifecycle is unavailable")
 	}
 	if err := l.validate(); err != nil {
 		return err
 	}
 	return l.lifecycle.RunWithSupervisor(ctx, func(ctx context.Context, conn *net.UnixConn) error {
 		if ctx == nil || ctx.Err() != nil {
-			return errors.New("Apex trial lifecycle cancelled")
+			return errors.New("the Apex trial lifecycle was cancelled")
 		}
 		if err := l.validate(); err != nil {
 			return err
@@ -172,7 +172,7 @@ func (l apexTrialLifecycle) RunWithSupervisor(ctx context.Context, action func(c
 
 func (s *apexTrialStartup) bind(ctx context.Context, id profile.Identity, storage *store.Store, log *audit.Log) (*app.ApexTrialConfig, error) {
 	if s == nil || s.bound {
-		return nil, errors.New("Apex trial setup unavailable")
+		return nil, errors.New("the Apex trial setup is unavailable")
 	}
 	credentials, err := copilotauth.NewOperatorCredentials(id, storage, log)
 	if err != nil {
@@ -180,7 +180,7 @@ func (s *apexTrialStartup) bind(ctx context.Context, id profile.Identity, storag
 	}
 	manager, generation, subject, _, err := credentials.ReadySelection(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("Apex trial credential is not ready: %w", err)
+		return nil, fmt.Errorf("the Apex trial credential is not ready: %w", err)
 	}
 	launch, err := app.NewTrustedApexLaunch(apexTrialLifecycle{lifecycle: s.lifecycle, validate: s.validateCurrent}, manager, s.proxy)
 	if err != nil {
@@ -292,7 +292,7 @@ func (s *apexTrialStartup) server(a *app.App, static fs.FS, opts server.Options)
 		return server.New(a, static, opts), nil
 	}
 	if !s.bound {
-		return nil, errors.New("Apex trial launch is not bound")
+		return nil, errors.New("the Apex trial launch is not bound")
 	}
 	return server.NewWithTrustedApexLaunch(a, static, opts, s.launch), nil
 }
