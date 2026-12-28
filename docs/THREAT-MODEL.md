@@ -140,6 +140,16 @@ workspace; the hosted Linux/macOS/Windows, staticcheck, scanner, reproducibility
 native vault containers and Playwright results must be reviewed before merge.
 This change does not establish new live capability or platform qualification.
 
+The [first PR run](https://github.com/CtrlAltDek/ctrlaltdek/actions/runs/52341058211)
+passed Linux Go tests, staticcheck, both scanners, reproducibility, the provider
+adapter fixture harness and the container/browser checks. The Windows recovery
+suite passed the new URI regressions; its remaining failure was the backup
+round-trip test's Unix-only mode assertion. The corrected test requires an
+existing regular file, retains exact 0600 permissions on Unix, and checks
+platform-specific privacy (including Windows DACLs) on every platform. No
+production permission checks were relaxed. The macOS job was cancelled; its
+result and the corrected Windows result remain unverified until rerun.
+
 ## Personal hosted evidence
 
 **Operator-reported, not independently replicated, and not broker or remote
