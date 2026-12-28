@@ -24,7 +24,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          # Preserve the existing check name while pinning the last known
+          # working macOS image after repeated pre-execution cancellations.
+          - os: macos-latest
+            runner: macos-26
+    runs-on: ${{ matrix.runner || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
